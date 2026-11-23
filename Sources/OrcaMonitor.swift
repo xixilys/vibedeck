@@ -785,13 +785,15 @@ final class OrcaMonitor: ObservableObject {
         defer { stateLock.unlock() }
         guard started else { return }
         nextPollTimer?.cancel()
+        // Each poll spawns five Orca CLI processes (~0.25 s CPU each); poll at full speed only while the board is open.
+        let watching = MainlineMonitor.shared.isVisible
         let interval: TimeInterval
         if !snapshot.reachable {
             interval = 30.0
         } else if snapshot.activeTaskCount > 0 || snapshot.pendingCount > 0 {
-            interval = 10.0
+            interval = watching ? 10.0 : 20.0
         } else {
-            interval = 20.0
+            interval = watching ? 20.0 : 30.0
         }
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + interval)

@@ -36,3 +36,21 @@
 - `VibeDeck --debug-quota`：同一份缓存下账号累计与重构前一致
   （openai `466863 req / 66,983,913,198 tok`，Codex `35213 req / 6,634,313,164 tok`）。
 - `VibeDeck --render-panel`：总览、订阅、账号详情均正常渲染，账号详情仍显示终身累计。
+
+## 任务观测主线看板（2026-11-23）
+
+看板由 `Resources/vibedeck-mainline.py` 生成：VibeDeck 把已经拉到的 Orca / WSL 数据经 stdin 交给它，不额外调用 Orca CLI。
+看板在屏幕上时每 30 秒跑一次，没人看时每 120 秒跑一次；单次约 0.13 s CPU（`/usr/bin/python3 -I`，rounds.jsonl 按大小+修改时间缓存）。
+WSL 车道分组复用 `--tasks` 的同一次 `/proc` 遍历，CPU% 用两次采样的差值（缓存在 WSL 的 `/tmp/vibedeck-lane-cpu.json`）。
+
+抵消：Orca 本地轮询每次起 5 个 CLI 进程（各约 0.25 s CPU），现在只有看板打开时才按 10/20 秒轮询，收起时改为 20/30 秒。
+
+实测（同一台 Mac，120 秒窗口，`ps` 读 VibeDeck 进程 CPU 时间，另数它起的子进程）：
+
+| 构建 | 状态 | VibeDeck 进程 CPU | 子进程数 |
+| --- | --- | ---: | ---: |
+| agy 快照版（改前） | 面板收起 | 13.95 s | 84 |
+| 本版 | 看板打开（最坏情况） | 2.06 s | 85 |
+| 本版 | 看板收起 | 1.17 s | 58 |
+
+改前那次 VibeDeck 已运行 36 分钟，本版刚启动几分钟，进程自身 CPU 受用量历史扫描节奏影响较大，主要看子进程数。

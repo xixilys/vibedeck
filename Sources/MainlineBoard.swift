@@ -226,6 +226,13 @@ final class MainlineMonitor: ObservableObject {
     private let queue = DispatchQueue(label: "io.github.xixilys.vibedeck.mainline", qos: .utility)
     private var timer: DispatchSourceTimer?
     private var visibleCount = 0
+    private let visibleLock = NSLock()
+    private var visibleFlag = false
+    /// Whether a board view is on screen; OrcaMonitor polls Orca half as often when nobody is looking.
+    var isVisible: Bool {
+        visibleLock.lock(); defer { visibleLock.unlock() }
+        return visibleFlag
+    }
     private var running = false
     private var lastRunAt: TimeInterval = 0
 
@@ -248,8 +255,13 @@ final class MainlineMonitor: ObservableObject {
         queue.async { [weak self] in
             guard let self else { return }
             self.visibleCount = max(0, self.visibleCount + (visible ? 1 : -1))
+            self.visibleLock.lock()
+            self.visibleFlag = self.visibleCount > 0
+            self.visibleLock.unlock()
             if visible, Date().timeIntervalSince1970 - self.lastRunAt > 10 {
-                self.schedule(after: 0.2)
+                // Orca was polled slowly while hidden: refresh it, then rebuild the board once that data is in.
+                OrcaMonitor.shared.refreshNow(includeRemote: false)
+                self.schedule(after: 1.5)
             } else if self.timer == nil {
                 self.schedule(after: self.interval)
             }
@@ -869,7 +881,7 @@ private struct LaneDetailView: View {
                 }
                 ForEach(wl.procs ?? []) { p in
                     HStack(spacing: 6) {
-                        Text("\(p.pid)").frame(width: 62, alignment: .leading)
+                        Text(verbatim: String(p.pid)).frame(width: 62, alignment: .leading)
                         Text(String(format: "%5.0f%%", p.cpuPct ?? 0)).frame(width: 48, alignment: .trailing)
                         Text(String(format: "%6.0f MB", p.rssMb ?? 0)).frame(width: 70, alignment: .trailing)
                         Text(p.startedAt.map { MBFormat.elapsed(now - $0) } ?? "—").frame(width: 92, alignment: .leading)
@@ -901,6 +913,7 @@ private struct LaneDetailView: View {
 final class MainlineWindowController {
     static let shared = MainlineWindowController()
     private var window: NSWindow?
+    private var closeObserver: NSObjectProtocol?
 
     func show() {
         if window == nil {
@@ -917,6 +930,14 @@ final class MainlineWindowController {
             w.contentView = NSHostingView(rootView: root)
             w.center()
             window = w
+            // Drop the SwiftUI tree on close so the board's onDisappear runs and polling slows down again.
+            closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                self.window?.contentView = nil
+                self.window = nil
+                if let o = self.closeObserver { NotificationCenter.default.removeObserver(o) }
+                self.closeObserver = nil
+            }
         }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)

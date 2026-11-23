@@ -1105,6 +1105,11 @@ final class NotchHUDController: NSObject {
             if self.state.visualExpandedScreenID == nil { self.toggleDrawerOnActiveScreen() }
         }
 
+        DistributedNotificationCenter.default().addObserver(forName: Notification.Name("io.github.xixilys.vibedeck.openBoardWindow"),
+                                                            object: nil, queue: .main) { _ in
+            MainlineWindowController.shared.show()
+        }
+
         let cfg = NotchConfig.shared
 
         OrcaMonitor.shared.$snapshot
