@@ -2,9 +2,43 @@ import Foundation
 
 /// 纯数字的响应计时；可选字段让已有历史缓存继续可读。
 public struct PerformanceTiming: Codable, Equatable {
-    public var seconds: Double? = nil
-    public var ttftMS: Double? = nil
-    public var status: Int? = nil
+    private var rawSeconds: Double
+    private var rawTTFT: Double
+    private var rawStatus: Int32
+
+    public var seconds: Double? {
+        get { rawSeconds.isNaN ? nil : rawSeconds }
+        set { rawSeconds = newValue ?? .nan }
+    }
+    public var ttftMS: Double? {
+        get { rawTTFT.isNaN ? nil : rawTTFT }
+        set { rawTTFT = newValue ?? .nan }
+    }
+    public var status: Int? {
+        get { rawStatus == Int32.min ? nil : Int(rawStatus) }
+        set { rawStatus = newValue.map { Int32(clamping: $0) } ?? Int32.min }
+    }
+    public init(seconds: Double? = nil, ttftMS: Double? = nil, status: Int? = nil) {
+        self.rawSeconds = seconds ?? .nan
+        self.rawTTFT = ttftMS ?? .nan
+        self.rawStatus = status.map { Int32(clamping: $0) } ?? Int32.min
+    }
+    private enum CodingKeys: String, CodingKey { case seconds, ttftMS, status }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(seconds: try c.decodeIfPresent(Double.self, forKey: .seconds),
+                  ttftMS: try c.decodeIfPresent(Double.self, forKey: .ttftMS),
+                  status: try c.decodeIfPresent(Int.self, forKey: .status))
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(seconds, forKey: .seconds)
+        try c.encodeIfPresent(ttftMS, forKey: .ttftMS)
+        try c.encodeIfPresent(status, forKey: .status)
+    }
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.seconds == rhs.seconds && lhs.ttftMS == rhs.ttftMS && lhs.status == rhs.status
+    }
     static func estimated(output: Int64, seconds: Double) -> Double? {
         guard output >= 50, seconds.isFinite, seconds >= 1, seconds <= 600 else { return nil }
         return Double(output) / seconds

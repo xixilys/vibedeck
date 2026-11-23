@@ -27,6 +27,7 @@ for ARCH in ${ARCHS}; do
         -framework UserNotifications \
         -framework IOKit \
         -framework Security \
+        -framework Carbon \
         -import-objc-header Sources/FanSMC.h \
         -lsqlite3 \
         Sources/UITheme.swift \
@@ -71,6 +72,7 @@ for ARCH in ${ARCHS}; do
         Sources/PricingViews.swift \
         Sources/DashboardView.swift \
         Sources/DevicePicker.swift Sources/MenuBarPet.swift \
+        Sources/OrcaMonitor.swift Sources/NotchHUD.swift \
         Sources/AppDelegate.swift \
         Sources/main.swift \
         "${OUTPUT_DIR}/FanSMC-${ARCH}.o" \

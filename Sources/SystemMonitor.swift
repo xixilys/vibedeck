@@ -78,12 +78,20 @@ final class SystemMonitor: ObservableObject {
 
     @Published private(set) var latest = SystemSample()
     @Published private(set) var series = SystemSeries()
+    /// Lightweight CPU stream for the menu-bar pup so background samples do not fire SwiftUI's
+    /// `objectWillChange` on `VitalsStrip` / `SystemTabView` while the panel is closed.
+    let cpuSample = PassthroughSubject<Double, Never>()
+    private(set) var isPanelVisible = false
+
+    private static let efficiencyCoreCount = sysctlInt("hw.perflevel1.logicalcpu") ?? 0
 
     private let queue = DispatchQueue(label: "io.github.xixilys.vibedeck.system-monitor", qos: .utility)
     private var timer: DispatchSourceTimer?
     private var visible = false
     private var thermostat = false
     private var started = false
+    private var pendingLatest = SystemSample()
+    private var pendingSeries = SystemSeries()
 
     // Previous counters, owned by `queue`.
     private var lastTicks: [[UInt32]] = []
@@ -102,6 +110,14 @@ final class SystemMonitor: ObservableObject {
     }
 
     func setVisible(_ shown: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.isPanelVisible = shown
+            if shown {
+                if self.pendingLatest.at > 0, self.latest != self.pendingLatest { self.latest = self.pendingLatest }
+                if self.series != self.pendingSeries { self.series = self.pendingSeries }
+            }
+        }
         queue.async { [weak self] in
             guard let self, self.visible != shown else { return }
             self.visible = shown
@@ -134,22 +150,28 @@ final class SystemMonitor: ObservableObject {
     private func sample() {
         var s = SystemSample()
         let now = Date().timeIntervalSince1970
+        let full = visible || history.cpu.isEmpty
         s.at = now
         readCPU(into: &s)
         readMemory(into: &s)
         s.gpu = Self.gpuUtilization()
         readNetwork(into: &s)
         readDisk(into: &s, now: now)
-        readSensors(into: &s)
-        readBattery(into: &s)
+        readSensors(into: &s, includeDetails: full)
+        if full { readBattery(into: &s) }
         var load = [Double](repeating: 0, count: 3)
         if getloadavg(&load, 3) > 0 { s.load1 = load[0] }
         history.append(s)
         let snapshot = history
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if self.latest != s { self.latest = s }
-            self.series = snapshot
+            self.pendingLatest = s
+            self.pendingSeries = snapshot
+            if let cpu = s.cpu { self.cpuSample.send(cpu) }
+            if self.isPanelVisible || self.latest.at == 0 {
+                if self.latest != s { self.latest = s }
+                self.series = snapshot
+            }
             FanThermostat.shared.tick(s)
         }
     }
@@ -160,10 +182,13 @@ final class SystemMonitor: ObservableObject {
         var count: natural_t = 0
         var info: processor_info_array_t?
         var infoCount: mach_msg_type_number_t = 0
-        guard host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &count, &info, &infoCount) == KERN_SUCCESS,
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
+        guard host_processor_info(host, PROCESSOR_CPU_LOAD_INFO, &count, &info, &infoCount) == KERN_SUCCESS,
               let info else { return }
         defer { vm_deallocate(mach_task_self_, vm_address_t(bitPattern: info), vm_size_t(Int(infoCount) * MemoryLayout<integer_t>.stride)) }
         var ticks: [[UInt32]] = []
+        ticks.reserveCapacity(Int(count))
         for core in 0..<Int(count) {
             let base = core * Int(CPU_STATE_MAX)
             ticks.append((0..<Int(CPU_STATE_MAX)).map { UInt32(bitPattern: info[base + $0]) })
@@ -171,12 +196,16 @@ final class SystemMonitor: ObservableObject {
         defer { lastTicks = ticks }
         guard lastTicks.count == ticks.count else { return }
         var cores: [Double] = []
+        cores.reserveCapacity(ticks.count)
         var user: UInt64 = 0, system: UInt64 = 0, total: UInt64 = 0
         for (now, before) in zip(ticks, lastTicks) {
-            let d = (0..<Int(CPU_STATE_MAX)).map { UInt64(now[$0] &- before[$0]) }
-            let busyUser = d[Int(CPU_STATE_USER)] + d[Int(CPU_STATE_NICE)]
-            let busySystem = d[Int(CPU_STATE_SYSTEM)]
-            let all = d.reduce(0, +)
+            let d0 = UInt64(now[Int(CPU_STATE_USER)] &- before[Int(CPU_STATE_USER)])
+            let d1 = UInt64(now[Int(CPU_STATE_SYSTEM)] &- before[Int(CPU_STATE_SYSTEM)])
+            let d2 = UInt64(now[Int(CPU_STATE_IDLE)] &- before[Int(CPU_STATE_IDLE)])
+            let d3 = UInt64(now[Int(CPU_STATE_NICE)] &- before[Int(CPU_STATE_NICE)])
+            let busyUser = d0 + d3
+            let busySystem = d1
+            let all = busyUser + busySystem + d2
             cores.append(all > 0 ? Double(busyUser + busySystem) / Double(all) : 0)
             user += busyUser; system += busySystem; total += all
         }
@@ -185,7 +214,7 @@ final class SystemMonitor: ObservableObject {
         s.cpuUser = Double(user) / Double(total)
         s.cpuSystem = Double(system) / Double(total)
         s.cpu = min(1, s.cpuUser + s.cpuSystem)
-        s.efficiencyCores = Self.sysctlInt("hw.perflevel1.logicalcpu") ?? 0
+        s.efficiencyCores = Self.efficiencyCoreCount
     }
 
     // MARK: Memory
@@ -194,9 +223,11 @@ final class SystemMonitor: ObservableObject {
         s.memTotal = Double(ProcessInfo.processInfo.physicalMemory)
         var stats = vm_statistics64()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.stride / MemoryLayout<integer_t>.stride)
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
         let result = withUnsafeMutablePointer(to: &stats) {
             $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+                host_statistics64(host, HOST_VM_INFO64, $0, &count)
             }
         }
         if result == KERN_SUCCESS {
@@ -270,16 +301,17 @@ final class SystemMonitor: ObservableObject {
 
     // MARK: SMC sensors (read-only; the fan helper alone writes)
 
-    private func readSensors(into s: inout SystemSample) {
+    private func readSensors(into s: inout SystemSample, includeDetails: Bool = true) {
         if sensorKeys == nil { sensorKeys = Self.discoverSensorKeys() }
         guard let keys = sensorKeys else { return }
         let cpu = keys.cpu.compactMap(Self.temperature)
         if !cpu.isEmpty { s.cpuTemp = cpu.reduce(0, +) / Double(cpu.count); s.cpuTempMax = Self.robustMax(cpu) }
+        if let watts = Self.float("PSTR"), watts > 0, watts < 2000 { s.power = watts }
+        guard includeDetails else { return }
         let gpu = keys.gpu.compactMap(Self.temperature)
         if !gpu.isEmpty { s.gpuTemp = gpu.reduce(0, +) / Double(gpu.count) }
         let ssd = keys.ssd.compactMap(Self.temperature)
         if !ssd.isEmpty { s.ssdTemp = ssd.max() }
-        if let watts = Self.float("PSTR"), watts > 0, watts < 2000 { s.power = watts }
         s.fans = (0..<keys.fans).compactMap { FanSMC.readRPM("F\($0)Ac") }
     }
 

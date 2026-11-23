@@ -454,7 +454,7 @@ struct FanControlCard: View {
             if fans.isEmpty { fans = [sample]; target = 1100; installation = .installed; checkingInstallation = false }
             return
         }
-        guard !busy else { return }
+        guard !busy, (force || SystemMonitor.shared.isPanelVisible) else { return }
         let now = Date()
         if !force, now.timeIntervalSince(lastRead) < 2.5 { return }
         lastRead = now

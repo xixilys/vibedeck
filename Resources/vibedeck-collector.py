@@ -9,7 +9,7 @@
 import argparse, json, os, sys
 import calendar, datetime, re, time
 import base64, collections, zlib
-import math, shlex, subprocess, stat, uuid, selectors, shutil
+import math, shlex, subprocess, stat, uuid, selectors, shutil, glob
 
 try:
     import sqlite3
@@ -471,29 +471,90 @@ def _agy_quota_file(home):
                 best, best_at = obj, at
     return best
 
+def _agy_newer(a, b):
+    if b is None:
+        return a
+    if a is None:
+        return b
+    return b if (b.get("captured_at") or 0) >= (a.get("captured_at") or 0) else a
+
+def _agy_parse_bridge_windows(windows, captured_at):
+    out = {"five_hour": None, "seven_day": None, "secondary_five_hour": None, "secondary_seven_day": None}
+    if not isinstance(windows, list):
+        return out
+    for w in windows:
+        if not isinstance(w, dict):
+            continue
+        name = re.sub(r"^\[[^\]]+\]\s*", "", str(w.get("name") or "")).strip().lower()
+        used = _finite_number(w.get("used"))
+        if not name or used is None:
+            continue
+        reset = _iso_epoch(w.get("resetsAt")) or _finite_number(w.get("resetsAt"))
+        is_5h = "5 hour" in name or "5h" in name or "five" in name
+        is_7d = "7 day" in name or "7d" in name or "week" in name
+        if not (is_5h or is_7d):
+            continue
+        win = _window(max(0.0, min(100.0, used)), reset, captured_at, 5 * 3600 if is_5h else 7 * 86400)
+        if name.startswith("gemini · ") or name in ("gemini 5h", "gemini 7d"):
+            key = "five_hour" if is_5h else "seven_day"
+            out[key] = _agy_newer(out[key], win)
+        elif "claude" in name or "gpt" in name or name.startswith("3p"):
+            key = "secondary_five_hour" if is_5h else "secondary_seven_day"
+            out[key] = _agy_newer(out[key], win)
+    return out
+
 def _agy_quotas(home):
-    obj = _agy_quota_file(home)
-    if obj is None:
+    merged = {"five_hour": None, "seven_day": None, "secondary_name": "3p",
+              "secondary_five_hour": None, "secondary_seven_day": None}
+    for parts in _AGY_QUOTA_FILES:
+        obj = _read_json_bounded([os.path.join(home, *parts)], 1024 * 1024)
+        if not (isinstance(obj, dict) and isinstance(obj.get("pools"), dict)):
+            continue
+        pools = obj["pools"]
+        captured_default = _finite_number(obj.get("updated_at"))
+        for pool_name, field, target, secs in (
+            ("gemini", "5h", "five_hour", 5 * 3600),
+            ("gemini", "weekly", "seven_day", 7 * 86400),
+            ("3p", "5h", "secondary_five_hour", 5 * 3600),
+            ("3p", "weekly", "secondary_seven_day", 7 * 86400),
+        ):
+            pool = pools.get(pool_name)
+            value = pool.get(field) if isinstance(pool, dict) else None
+            if not isinstance(value, dict):
+                continue
+            remaining = _finite_number(value.get("remaining_fraction"))
+            if remaining is None:
+                continue
+            used = max(0.0, min(100.0, (1.0 - remaining) * 100.0))
+            reset = _finite_number(value.get("reset_at")) or _iso_epoch(value.get("reset_time"))
+            win = _window(used, reset, _finite_number(value.get("recorded_at")) or captured_default, secs)
+            merged[target] = _agy_newer(merged[target], win)
+    magpie = _read_json_bounded([os.path.join(home, ".config", "magpie", "quotas.json")], 2 * 1024 * 1024)
+    if isinstance(magpie, dict):
+        for k, entry in magpie.items():
+            if not isinstance(entry, dict):
+                continue
+            quota = entry.get("quota") if isinstance(entry.get("quota"), dict) else entry
+            if not (str(k).lower().startswith("antigravity") or quota.get("provider") == "antigravity-bridge"):
+                continue
+            cap = _iso_epoch(quota.get("readAt")) or _iso_epoch(entry.get("at")) or _finite_number(quota.get("readAt"))
+            parsed = _agy_parse_bridge_windows(quota.get("windows"), cap)
+            for key, val in parsed.items():
+                merged[key] = _agy_newer(merged[key], val)
+    sched = _read_json_bounded([os.path.join(home, ".cache", "sched-quota", "quota-snapshot.json")], 2 * 1024 * 1024)
+    if isinstance(sched, dict) and isinstance(sched.get("providers"), list):
+        root_at = _iso_epoch(sched.get("updatedAt"))
+        for p in sched["providers"]:
+            if isinstance(p, dict) and p.get("provider") == "antigravity-bridge":
+                cap = _iso_epoch(p.get("at")) or root_at
+                parsed = _agy_parse_bridge_windows(p.get("windows"), cap)
+                for key, val in parsed.items():
+                    merged[key] = _agy_newer(merged[key], val)
+    win_keys = ("five_hour", "seven_day", "secondary_five_hour", "secondary_seven_day")
+    if not any(merged[k] is not None for k in win_keys):
         return None, None
-    pools = obj["pools"]
-    captured_default = _finite_number(obj.get("updated_at"))
-    def parse(pool_name, field, default_seconds):
-        pool = pools.get(pool_name)
-        value = pool.get(field) if isinstance(pool, dict) else None
-        if not isinstance(value, dict):
-            return None
-        remaining = _finite_number(value.get("remaining_fraction"))
-        if remaining is None:
-            return None
-        used = max(0.0, min(100.0, (1.0 - remaining) * 100.0))
-        seconds = default_seconds
-        return _window(used, _finite_number(value.get("reset_at")),
-                       _finite_number(value.get("recorded_at")) or captured_default, seconds)
-    return {"five_hour": parse("gemini", "5h", 5 * 3600),
-            "seven_day": parse("gemini", "weekly", 7 * 86400),
-            "secondary_name": "3p",
-            "secondary_five_hour": parse("3p", "5h", 5 * 3600),
-            "secondary_seven_day": parse("3p", "weekly", 7 * 86400)}, captured_default
+    captures = [merged[k].get("captured_at") for k in win_keys if isinstance(merged[k], dict) and merged[k].get("captured_at") is not None]
+    return merged, (max(captures) if captures else None)
 
 def _glm_keys(home):
     """(host, key) pairs for GLM Coding Plan keys opencode already uses; env vars as fallback."""
@@ -1215,6 +1276,729 @@ def collect_account_presence(home, now=None, environment=None):
         result.append(_presence_row("Claude", now))
     return result
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_SHELL_BASES = frozenset(("sh", "bash", "zsh", "dash", "fish"))
+_TRIVIAL_CHILD_BASES = frozenset(("sleep", "cat", "head", "tail", "true", "false", "echo", "wc", "tee"))
+_DAEMON_CMD_TOKENS = (
+    "sched.hub", "server.py --port", "paperclipai", "postgres:", "orcad.js",
+    "daemon-entry.js", "orca-daemon-scope-watch", "dsh web", "codex app-server",
+    "app-server proxy", "runner.listener", "runnerservice.js", "paseo",
+    "c2c.js serve", "devspace serve", "memguard.sh", "mcp-proxy", "mcp/server.mjs",
+    "agent-comms", "cloudflared", "sshfs", "esbuild --service", "unattended-upgrade",
+    "vibedeck-collector",
+)
+_WORKSPACE_MARKER_TOKENS = ("/orca/workspaces/", "/wsl-scratch/", "/.sched/")
+
+def _parse_iso_epoch(val):
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return float(val) / 1000.0 if val > 10000000000 else float(val)
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+0000"
+    elif len(s) >= 6 and s[-3] == ":" and s[-6] in "+-":
+        s = s[:-3] + s[-2:]
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        try:
+            d = datetime.datetime.strptime(s, fmt)
+            if d.tzinfo is None:
+                return d.replace(tzinfo=datetime.timezone.utc).timestamp()
+            return d.timestamp()
+        except ValueError:
+            continue
+    return None
+
+def _read_tail_lines(path, max_lines=6, max_bytes=8192, max_chars=600):
+    if not path:
+        return ""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - max_bytes), os.SEEK_SET)
+            raw = fh.read()
+    except OSError:
+        return ""
+    text = _ANSI_RE.sub("", raw.decode("utf-8", "replace"))
+    lines = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    joined = "\n".join(lines[-max_lines:])
+    if len(joined) > max_chars:
+        joined = "…" + joined[-(max_chars - 1):]
+    return joined
+
+def _linux_boot_time(proc_root="/proc"):
+    try:
+        with open(os.path.join(proc_root, "stat"), "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("btime "):
+                    return float(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+def _parse_proc_stat(stat_text, clk_tck=100, btime=None):
+    rparen = stat_text.rfind(")")
+    if rparen < 0:
+        return None
+    rest = stat_text[rparen + 1:].split()
+    if len(rest) <= 19:
+        return None
+    try:
+        ppid = int(rest[1])
+        utime = int(rest[11])
+        stime = int(rest[12])
+        starttime = int(rest[19])
+    except (ValueError, IndexError):
+        return None
+    hz = float(clk_tck) if clk_tck and clk_tck > 0 else 100.0
+    started_at = (btime + starttime / hz) if btime is not None else None
+    return {
+        "state": rest[0],
+        "ppid": ppid,
+        "cpu_s": round((utime + stime) / hz, 1),
+        "started_at": started_at,
+    }
+
+def _read_proc_rss_mb(pid_dir):
+    try:
+        with open(os.path.join(pid_dir, "status"), "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return round(int(parts[1]) / 1024.0, 1)
+    except (OSError, ValueError):
+        pass
+    return None
+
+def _collect_host_vitals(home, proc_root="/proc", scratch_root="/mnt/wsl/wsl-scratch"):
+    vitals = {}
+    meminfo = {}
+    try:
+        with open(os.path.join(proc_root, "meminfo"), "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                parts = line.split(":")
+                if len(parts) == 2:
+                    num = parts[1].strip().split()[0]
+                    if num.isdigit():
+                        meminfo[parts[0]] = int(num)
+    except (OSError, IndexError, ValueError):
+        pass
+    if "MemTotal" in meminfo:
+        vitals["mem_total_gb"] = round(meminfo["MemTotal"] / (1024.0 * 1024.0), 1)
+    if "MemAvailable" in meminfo:
+        vitals["mem_free_gb"] = round(meminfo["MemAvailable"] / (1024.0 * 1024.0), 1)
+    try:
+        st = os.statvfs("/")
+        vitals["root_disk_free_gb"] = round((st.f_bavail * st.f_frsize) / (1024.0 ** 3), 1)
+    except OSError:
+        pass
+    if scratch_root and os.path.isdir(scratch_root):
+        try:
+            st = os.statvfs(scratch_root)
+            vitals["scratch_disk_free_gb"] = round((st.f_bavail * st.f_frsize) / (1024.0 ** 3), 1)
+        except OSError:
+            pass
+    try:
+        with open(os.path.join(proc_root, "loadavg"), "r", encoding="utf-8", errors="replace") as fh:
+            first = fh.read().strip().split()[0]
+            vitals["load_1m"] = round(float(first), 2)
+    except (OSError, IndexError, ValueError):
+        pass
+    cpus = os.cpu_count()
+    if cpus:
+        vitals["cpu_count"] = int(cpus)
+    return vitals
+
+def _extract_model_and_effort(argv):
+    model = ""
+    effort = ""
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        nxt = argv[i + 1] if i + 1 < len(argv) else ""
+        if tok in ("-m", "--model") and nxt:
+            model = nxt.strip().strip('"\'')
+            i += 2
+            continue
+        if tok.startswith("--model="):
+            model = tok.split("=", 1)[1].strip().strip('"\'')
+        elif tok == "--effort" and nxt:
+            effort = nxt.strip().strip('"\'')
+            i += 2
+            continue
+        elif tok.startswith("--effort="):
+            effort = tok.split("=", 1)[1].strip().strip('"\'')
+        elif tok in ("-c", "--config") and nxt:
+            if "=" in nxt:
+                k, v = nxt.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"\'')
+                if k == "model_reasoning_effort":
+                    effort = v
+                elif k == "model" and not model:
+                    model = v
+            i += 2
+            continue
+        i += 1
+    return model, effort
+
+def _workspace_label(cwd):
+    if not cwd:
+        return ""
+    clean = cwd.rstrip("/")
+    if not clean:
+        return "/"
+    for marker in ("/workspaces/", "/wsl-scratch/", "/projects/"):
+        if marker in clean:
+            tail = clean.split(marker, 1)[1]
+            parts = [p for p in tail.split("/") if p]
+            if len(parts) >= 2:
+                return parts[0] + "/" + parts[1]
+            if parts:
+                return parts[0]
+    return os.path.basename(clean) or clean
+
+def _is_wsl_daemon_cmd(cmd_lower, argv):
+    for tok in _DAEMON_CMD_TOKENS:
+        if tok in cmd_lower:
+            return True
+    if argv:
+        base0 = os.path.basename(argv[0]).lower()
+        if base0.startswith("python") and "--tasks" in argv:
+            return True
+        if base0 == "sshd":
+            return True
+    return False
+
+def _classify_wsl_proc(argv, cwd):
+    if not argv:
+        return None
+    cmd = " ".join(argv)
+    cmd_lower = cmd.lower()
+    if _is_wsl_daemon_cmd(cmd_lower, argv):
+        return None
+    for arg in argv:
+        m = re.search(r"/agydisp/([^/]+)\.sh$", arg)
+        if m:
+            return {"kind": "agydisp", "agent": "agydisp", "tag": m.group(1), "script": arg}
+    base0 = os.path.basename(argv[0]).lower()
+    if base0 == "claude" or argv[0].endswith("/claude"):
+        return {"kind": "claude", "agent": "claude"}
+    if base0 == "codex" or argv[0].endswith("/codex"):
+        if "app-server" not in cmd_lower:
+            return {"kind": "codex", "agent": "codex"}
+        return None
+    if base0 == "dsh" or argv[0].endswith("/dsh"):
+        head = [x.lower() for x in argv[1:3]]
+        if "web" not in head and "mcp" not in head:
+            return {"kind": "dsh", "agent": "dsh"}
+        return None
+    if "multipool_swarm.py" in cmd_lower:
+        return {"kind": "swarm", "agent": "swarm"}
+    if base0 in ("pytest", "cargo") or (base0.startswith("python") and len(argv) >= 3 and argv[1] == "-m" and argv[2] == "pytest"):
+        return {"kind": "runner", "agent": "pytest" if "pytest" in cmd_lower else base0}
+    if base0 == "node" and len(argv) >= 2 and (os.path.basename(argv[1]).lower() == "dsh" or argv[1].endswith("/bin/dsh")):
+        head = [x.lower() for x in argv[2:4]]
+        if "web" not in head and "mcp" not in head:
+            return {"kind": "dsh", "agent": "dsh"}
+        return None
+    if base0 in ("python", "python3", "node", "cargo"):
+        if any(m in cmd for m in _WORKSPACE_MARKER_TOKENS) or any(m in (cwd or "") for m in _WORKSPACE_MARKER_TOKENS):
+            return {"kind": "runner", "agent": base0}
+    return None
+
+def _parse_agydisp_script(script_path):
+    cwd_hint = ""
+    agent_hint = ""
+    model_hint = ""
+    effort_hint = ""
+    try:
+        text = open(script_path, "r", encoding="utf-8", errors="replace").read(4096)
+    except OSError:
+        return cwd_hint, agent_hint, model_hint, effort_hint
+    m_cd = re.search(r"\bcd\s+([^\s&;|)]+)", text)
+    if m_cd:
+        cwd_hint = m_cd.group(1).strip().strip('"\'')
+    for cand in ("claude", "codex", "dsh"):
+        if re.search(r"(?:^|[\s/])" + cand + r"(?:\s|$)", text):
+            agent_hint = cand
+            break
+    m_mod = re.search(r"(?:-m|--model)\s+([^\s'\"]+)", text)
+    if m_mod:
+        model_hint = m_mod.group(1)
+    m_eff = re.search(r"(?:--effort|model_reasoning_effort=)['\"]?([A-Za-z0-9_-]+)", text)
+    if m_eff:
+        effort_hint = m_eff.group(1)
+    return cwd_hint, agent_hint, model_hint, effort_hint
+
+def _format_step_duration(seconds):
+    sec = max(0, int(seconds))
+    if sec < 60:
+        return "%ds" % sec
+    if sec < 3600:
+        return "%dm%02ds" % (sec // 60, sec % 60)
+    return "%dh%02dm" % (sec // 3600, (sec % 3600) // 60)
+
+def _shorten_cmd(argv, limit=64):
+    if not argv:
+        return ""
+    base = os.path.basename(argv[0])
+    if base in _SHELL_BASES and len(argv) >= 3 and argv[1] == "-c":
+        body = " ".join(argv[2:]).strip()
+        if "&&" in body:
+            body = body.split("&&")[-1].strip()
+        return body[:limit]
+    parts = [base] + [a for a in argv[1:6] if a and not a.startswith("--append-system-prompt")]
+    joined = " ".join(parts)
+    return joined[:limit]
+
+def _collect_wsl_proc_tasks(now, proc_root="/proc", scratch_root="/mnt/wsl/wsl-scratch"):
+    btime = _linux_boot_time(proc_root)
+    try:
+        clk_tck = int(os.sysconf("SC_CLK_TCK"))
+    except (OSError, ValueError, AttributeError):
+        clk_tck = 100
+
+    procs = {}
+    children = collections.defaultdict(list)
+    hub_info = {"alive": False, "pid": None, "started_at": None}
+
+    try:
+        entries = list(os.scandir(proc_root))
+    except OSError:
+        entries = []
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        pid_dir = entry.path
+        try:
+            raw_cmd = open(os.path.join(pid_dir, "cmdline"), "rb").read()
+        except OSError:
+            continue
+        if not raw_cmd:
+            continue
+        argv = [x.decode("utf-8", "replace") for x in raw_cmd.split(b"\0") if x]
+        if not argv:
+            continue
+        try:
+            stat_text = open(os.path.join(pid_dir, "stat"), "r", encoding="utf-8", errors="replace").read()
+        except OSError:
+            continue
+        pstat = _parse_proc_stat(stat_text, clk_tck=clk_tck, btime=btime)
+        if not pstat:
+            continue
+        cmd = " ".join(argv)
+        if "sched.hub" in cmd:
+            hub_info = {"alive": True, "pid": pid, "started_at": pstat["started_at"]}
+        try:
+            cwd = os.readlink(os.path.join(pid_dir, "cwd"))
+        except OSError:
+            cwd = ""
+        rss_mb = _read_proc_rss_mb(pid_dir)
+        cls = _classify_wsl_proc(argv, cwd)
+        procs[pid] = {
+            "pid": pid,
+            "ppid": pstat["ppid"],
+            "argv": argv,
+            "cmd": cmd,
+            "cwd": cwd,
+            "started_at": pstat["started_at"],
+            "cpu_s": pstat["cpu_s"],
+            "rss_mb": rss_mb,
+            "cls": cls,
+        }
+        children[pstat["ppid"]].append(pid)
+
+    candidates = set(pid for pid, p in procs.items() if p["cls"] is not None)
+    roots = []
+    for pid in sorted(candidates):
+        cur = procs[pid]["ppid"]
+        depth = 0
+        has_cand_ancestor = False
+        while cur > 1 and cur in procs and depth < 16:
+            if cur in candidates:
+                has_cand_ancestor = True
+                break
+            cur = procs[cur]["ppid"]
+            depth += 1
+        if not has_cand_ancestor:
+            roots.append(pid)
+
+    priority = {"claude": 0, "codex": 1, "swarm": 2, "dsh": 3, "agydisp": 4, "runner": 5}
+    tasks = []
+    active_tags = set()
+
+    for root_pid in roots:
+        tree_pids = []
+        depths = {root_pid: 0}
+        queue = collections.deque([root_pid])
+        while queue:
+            cur = queue.popleft()
+            if cur not in procs:
+                continue
+            tree_pids.append(cur)
+            for ch in children.get(cur, ()):
+                if ch not in depths and depths[cur] < 12:
+                    depths[ch] = depths[cur] + 1
+                    queue.append(ch)
+
+        total_rss = round(sum(procs[p]["rss_mb"] or 0.0 for p in tree_pids), 1)
+        starts = [procs[p]["started_at"] for p in tree_pids if procs[p]["started_at"] is not None]
+        started_at = min(starts) if starts else now
+
+        ranked = [p for p in tree_pids if procs[p]["cls"] is not None]
+        ranked.sort(key=lambda p: (priority.get(procs[p]["cls"]["kind"], 9), depths.get(p, 9), p))
+        primary_pid = ranked[0] if ranked else root_pid
+        primary = procs[primary_pid]
+        p_cls = primary["cls"] or {"kind": "runner", "agent": os.path.basename(primary["argv"][0])}
+
+        agy_proc = next((procs[p] for p in tree_pids if (procs[p]["cls"] or {}).get("kind") == "agydisp"), None)
+        model, effort = _extract_model_and_effort(primary["argv"])
+        cwd = primary["cwd"] or procs[root_pid]["cwd"]
+
+        # Deepest non-shell, non-daemon, non-trivial descendant below primary for child_step
+        child_step = ""
+        descendants = [
+            p for p in tree_pids
+            if p != primary_pid and p != root_pid
+            and os.path.basename(procs[p]["argv"][0]).lower() not in _TRIVIAL_CHILD_BASES
+            and not _is_wsl_daemon_cmd(procs[p]["cmd"].lower(), procs[p]["argv"])
+        ]
+        # Prefer actual leaf/working executables over intermediate shells or agydisp wrapper
+        non_shell_desc = [
+            p for p in descendants
+            if os.path.basename(procs[p]["argv"][0]).lower() not in _SHELL_BASES
+            and (procs[p]["cls"] or {}).get("kind") != "agydisp"
+        ]
+        step_pool = non_shell_desc if non_shell_desc else [
+            p for p in descendants if (procs[p]["cls"] or {}).get("kind") != "agydisp"
+        ]
+        if step_pool:
+            step_pool.sort(key=lambda p: (depths.get(p, 0), p), reverse=True)
+            ch = procs[step_pool[0]]
+            ch_short = _shorten_cmd(ch["argv"], 58)
+            ch_elapsed = _format_step_duration(now - ch["started_at"]) if ch["started_at"] else ""
+            child_step = ("%s (%s)" % (ch_short, ch_elapsed)) if ch_elapsed else ch_short
+
+        out_bytes = 0
+        last_output_at = started_at
+        log_path = None
+        log_tail = ""
+        task_id = "wsl-proc:%d" % primary_pid
+        agent_name = p_cls["agent"]
+
+        if agy_proc is not None:
+            agy_cls = agy_proc["cls"]
+            tag = agy_cls["tag"]
+            active_tags.add(tag)
+            task_id = "agydisp:%s" % tag
+            script_path = agy_cls["script"]
+            base = script_path[:-3] if script_path.endswith(".sh") else script_path
+            cwd_hint, agent_hint, mod_hint, eff_hint = _parse_agydisp_script(script_path)
+            if cwd_hint and (not cwd or cwd == os.path.expanduser("~") or cwd == "/home/xixilys"):
+                cwd = cwd_hint
+            if agent_name == "agydisp" and agent_hint:
+                agent_name = agent_hint
+            if not model and mod_hint:
+                model = mod_hint
+            if not effort and eff_hint:
+                effort = eff_hint
+            out_file = base + ".out"
+            err_file = base + ".err"
+            best_ts = None
+            for lf in (out_file, err_file):
+                try:
+                    st = os.stat(lf)
+                    if st.st_size > 0:
+                        if log_path is None:
+                            log_path = lf
+                        if best_ts is None or st.st_mtime > best_ts:
+                            best_ts = st.st_mtime
+                    if lf == out_file:
+                        out_bytes = int(st.st_size)
+                except OSError:
+                    pass
+            if log_path is None:
+                log_path = out_file
+            if best_ts is not None:
+                last_output_at = best_ts
+            log_tail = _read_tail_lines(out_file) or _read_tail_lines(err_file)
+
+        project = _workspace_label(cwd) or (os.path.basename(os.path.dirname(os.path.dirname(agy_proc["cls"]["script"]))) if agy_proc else "wsl")
+        title = "%s · %s" % (agent_name, project)
+        if p_cls["kind"] == "agydisp":
+            kind = "agydisp"
+        elif agy_proc is not None:
+            kind = "agydisp"
+        else:
+            kind = p_cls["kind"]
+
+        tasks.append({
+            "id": task_id,
+            "kind": kind,
+            "agent": agent_name,
+            "model": model,
+            "effort": effort,
+            "project": project,
+            "title": title,
+            "cwd": cwd,
+            "status": "running",
+            "started_at": round(started_at, 1) if started_at else None,
+            "last_output_at": round(last_output_at, 1) if last_output_at else None,
+            "pid": primary_pid,
+            "rss_mb": total_rss,
+            "out_bytes": out_bytes,
+            "child_step": child_step,
+            "log_path": log_path,
+            "log_tail": log_tail,
+            "command": _shorten_cmd(primary["argv"], 100),
+        })
+
+    recent_tasks = []
+    if scratch_root and os.path.isdir(scratch_root):
+        rc_files = glob.glob(os.path.join(scratch_root, "*", "agydisp", "*.rc"))
+        scored = []
+        for rc_path in rc_files:
+            tag = os.path.basename(rc_path)[:-3]
+            if tag in active_tags:
+                continue
+            try:
+                rc_mtime = os.path.getmtime(rc_path)
+            except OSError:
+                continue
+            if now - rc_mtime <= 900.0:
+                scored.append((rc_mtime, rc_path, tag))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        for rc_mtime, rc_path, tag in scored[:6]:
+            try:
+                rc_val = int(open(rc_path, "r", encoding="utf-8", errors="replace").read().strip().split()[0])
+            except (OSError, ValueError, IndexError):
+                continue
+            base = rc_path[:-3]
+            sh_path = base + ".sh"
+            cwd_hint, agent_hint, mod_hint, eff_hint = _parse_agydisp_script(sh_path)
+            try:
+                sh_mtime = os.path.getmtime(sh_path)
+            except OSError:
+                sh_mtime = rc_mtime
+            out_file = base + ".out"
+            err_file = base + ".err"
+            out_bytes = 0
+            try:
+                out_bytes = int(os.path.getsize(out_file))
+            except OSError:
+                pass
+            log_path = out_file if out_bytes > 0 or os.path.exists(out_file) else None
+            log_tail = _read_tail_lines(out_file) or _read_tail_lines(err_file)
+            project = _workspace_label(cwd_hint) or "wsl"
+            recent_tasks.append({
+                "id": "agydisp:%s" % tag,
+                "kind": "agydisp",
+                "agent": agent_hint or "agydisp",
+                "model": mod_hint,
+                "effort": eff_hint,
+                "project": project,
+                "title": "%s · %s (rc=%d)" % (agent_hint or "agydisp", project, rc_val),
+                "cwd": cwd_hint,
+                "status": "done" if rc_val == 0 else "failed",
+                "started_at": round(sh_mtime, 1),
+                "last_output_at": round(rc_mtime, 1),
+                "out_bytes": out_bytes,
+                "exit_code": rc_val,
+                "child_step": "耗时 %s · rc=%d" % (_format_step_duration(max(0.0, rc_mtime - sh_mtime)), rc_val),
+                "log_path": log_path,
+                "log_tail": log_tail,
+                "command": os.path.basename(sh_path),
+            })
+
+    tasks.sort(key=lambda t: t.get("started_at") or 0, reverse=True)
+    return tasks, recent_tasks, hub_info
+
+def _collect_sched_summary(home, now, cache_path="/tmp/vibedeck-sched-summary-cache.json", hub_info=None):
+    state_path = os.path.join(home, ".sched", "state.json")
+    hub_alive = bool((hub_info or {}).get("alive"))
+    try:
+        st = os.stat(state_path)
+    except OSError:
+        return {"present": False, "hub_alive": hub_alive}
+
+    mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))
+    sig = [mtime_ns, int(st.st_size)]
+    state_age_s = max(0, int(now - st.st_mtime))
+
+    cached_summary = None
+    if cache_path:
+        try:
+            cobj = json.loads(open(cache_path, "r", encoding="utf-8").read())
+            if cobj.get("v") == 2 and cobj.get("sig") == sig and isinstance(cobj.get("summary"), dict):
+                cached_summary = cobj["summary"]
+        except (OSError, ValueError):
+            cached_summary = None
+
+    if cached_summary is not None:
+        out = dict(cached_summary)
+        out["present"] = True
+        out["hub_alive"] = hub_alive
+        out["state_age_s"] = state_age_s
+        return out
+
+    try:
+        doc = json.loads(open(state_path, "r", encoding="utf-8", errors="replace").read())
+    except (OSError, ValueError):
+        return {"present": True, "hub_alive": hub_alive, "state_age_s": state_age_s, "warnings": ["state.json 读取或解析失败"]}
+
+    resources_wsl = (doc.get("resources") or {}).get("wsl") or {}
+    budget = doc.get("budget") or {}
+    spent = budget.get("spent_cny")
+    cap = budget.get("cap_cny")
+    period = budget.get("period") or ""
+    budget_text = None
+    if isinstance(spent, (int, float)) and isinstance(cap, (int, float)):
+        budget_text = "¥%.1f/%.0f %s" % (float(spent), float(cap), period)
+
+    active_statuses = frozenset(("running", "starting", "dispatched", "verifying", "reviewing", "queued"))
+    open_ask_statuses = frozenset(("open", "pending", "waiting", "unanswered"))
+    active_runs = []
+    recent_runs = []
+    open_asks = []
+    warnings = []
+    if doc.get("disk_full"):
+        warnings.append("sched 磁盘空间不足: %s" % str(doc.get("disk_full"))[:80])
+    if doc.get("draining"):
+        warnings.append("sched 处于 draining: %s" % str(doc.get("draining"))[:80])
+
+    for pid, proj in sorted((doc.get("projects") or {}).items()):
+        if not isinstance(proj, dict):
+            continue
+        proj_has_active = False
+
+        for rk, r in (proj.get("runs") or {}).items():
+            if not isinstance(r, dict):
+                continue
+            status = str(r.get("status") or "").lower()
+            st_ts = _parse_iso_epoch(r.get("started_at"))
+            end_ts = _parse_iso_epoch(r.get("ended_at"))
+            if status in active_statuses:
+                proj_has_active = True
+                node = r.get("node") or r.get("kind") or rk
+                line = r.get("line") or ""
+                active_runs.append({
+                    "id": "sched:%s" % rk,
+                    "kind": "sched",
+                    "agent": str(r.get("channel") or "sched"),
+                    "model": str(r.get("model") or ""),
+                    "effort": str(r.get("effort") or ""),
+                    "project": pid,
+                    "title": "%s · %s" % (line or pid, node),
+                    "cwd": "",
+                    "status": "running",
+                    "started_at": st_ts,
+                    "last_output_at": end_ts or st_ts,
+                    "pid": r.get("pid") if isinstance(r.get("pid"), int) else None,
+                    "child_step": str(r.get("kind") or ""),
+                    "command": str(r.get("model") or ""),
+                })
+            elif status == "uncertain":
+                u_ts = end_ts or st_ts or _parse_iso_epoch(r.get("updated_at"))
+                if u_ts and now - u_ts <= 21600:
+                    warnings.append("%s uncertain run: %s" % (pid, str(r.get("node") or rk)))
+            elif end_ts and now - end_ts <= 7200:
+                recent_runs.append({
+                    "id": "sched:%s" % rk,
+                    "kind": "sched",
+                    "agent": str(r.get("channel") or "sched"),
+                    "model": str(r.get("model") or ""),
+                    "effort": str(r.get("effort") or ""),
+                    "project": pid,
+                    "title": "%s · %s" % (r.get("line") or pid, r.get("node") or r.get("kind") or rk),
+                    "status": "failed" if status in ("failed", "error", "abandoned") else "done",
+                    "started_at": st_ts,
+                    "last_output_at": end_ts,
+                    "child_step": status,
+                })
+
+        qg = proj.get("quota_gate")
+        if isinstance(qg, dict):
+            for scope, entry in qg.items():
+                if isinstance(entry, dict) and entry.get("state") == "unavailable":
+                    entry_ts = _parse_iso_epoch(entry.get("at"))
+                    is_fresh = (entry_ts is not None and now - entry_ts <= 21600.0)
+                    if proj_has_active or is_fresh:
+                        reason = entry.get("reason") or entry.get("summary") or "unavailable"
+                        warnings.append("%s quota_gate[%s]: %s" % (pid, scope, str(reason)[:60]))
+
+        for aid, ask in (proj.get("asks") or {}).items():
+            if not isinstance(ask, dict):
+                continue
+            status = str(ask.get("status") or "").lower()
+            if status not in open_ask_statuses:
+                continue
+            open_asks.append({
+                "id": str(ask.get("ask_id") or aid),
+                "project": pid,
+                "line": str(ask.get("line") or ""),
+                "category": str(ask.get("category") or ""),
+                "question": str(ask.get("question") or "")[:240],
+            })
+
+    recent_runs.sort(key=lambda x: x.get("last_output_at") or 0, reverse=True)
+    summary = {
+        "present": True,
+        "hub_alive": hub_alive,
+        "state_age_s": state_age_s,
+        "budget_text": budget_text,
+        "resources": {
+            "mem_free_mb": resources_wsl.get("mem_free_mb"),
+            "disk_free_gb": resources_wsl.get("disk_free_gb"),
+            "cores_free": resources_wsl.get("cores_free"),
+        },
+        "active_runs": active_runs[:16],
+        "recent_runs": recent_runs[:5],
+        "open_asks": open_asks[:8],
+        "warnings": warnings[:8],
+    }
+    if cache_path:
+        try:
+            tmp_path = "%s.tmp.%d" % (cache_path, os.getpid())
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump({"v": 2, "sig": sig, "summary": summary}, fh, separators=(",", ":"), ensure_ascii=False)
+            os.replace(tmp_path, cache_path)
+        except OSError:
+            pass
+    return summary
+
+def collect_tasks(home, now=None, proc_root="/proc", scratch_root="/mnt/wsl/wsl-scratch", cache_path="/tmp/vibedeck-sched-summary-cache.json"):
+    ts_now = time.time() if now is None else float(now)
+    vitals = _collect_host_vitals(home, proc_root=proc_root, scratch_root=scratch_root)
+    tasks, recent_tasks, hub_info = _collect_wsl_proc_tasks(ts_now, proc_root=proc_root, scratch_root=scratch_root)
+    sched = _collect_sched_summary(home, ts_now, cache_path=cache_path, hub_info=hub_info)
+    return {
+        "sampled_at": round(ts_now, 1),
+        "host_vitals": vitals,
+        "tasks": tasks,
+        "recent_tasks": recent_tasks,
+        "sched": sched,
+    }
+
+def run_tasks():
+    try:
+        payload = collect_tasks(os.path.expanduser("~"))
+        sys.stdout.write(json.dumps({"__tasks__": payload}, separators=(",", ":"), ensure_ascii=False) + "\n")
+        sys.stdout.write(json.dumps({"__ok__": True, "count": len(payload.get("tasks") or [])}, separators=(",", ":")) + "\n")
+        sys.stdout.flush()
+        return 0
+    except Exception as exc:
+        emit_fail("%s: %s" % (type(exc).__name__, exc))
+        return 1
+
 def run_summary():
     # 只打一行 __summary__ + 哨兵；任何异常转失败哨兵，绝不写文件
     try:
@@ -1633,6 +2417,59 @@ def _cpa_records(home, since_ms, now=None):
         db.close()
     return out, max_m
 
+def _agy_records(home, since_ms):
+    """Antigravity (GUI + CLI) per-step telemetry from transcript.jsonl under brain/."""
+    out, max_m = [], 0
+    for sub in ("antigravity", "antigravity-cli"):
+        brain_dir = os.path.join(home, ".gemini", sub, "brain")
+        try:
+            entries = os.listdir(brain_dir)
+        except OSError:
+            continue
+        for conv_id in entries:
+            p = os.path.join(brain_dir, conv_id, ".system_generated", "logs", "transcript.jsonl")
+            if os.path.islink(p) or not os.path.isfile(p):
+                continue
+            mt = _mtime_ms(p)
+            max_m = max(max_m, mt)
+            if mt <= since_ms:
+                continue
+            for idx, line in enumerate(_read_lines(p)):
+                if '"input_tokens"' not in line and '"output_tokens"' not in line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(o, dict):
+                    continue
+                ts = _iso_epoch(o.get("created_at"))
+                if ts is None:
+                    continue
+                inp = to_num(o.get("input_tokens"))
+                cr = to_num(o.get("cache_read_tokens"))
+                cw = to_num(o.get("cache_write_tokens"))
+                outp = to_num(o.get("output_tokens"))
+                th = max(to_num(o.get("thinking_tokens")), to_num(o.get("reasoning_tokens")))
+                if inp + cr + cw + outp + th <= 0:
+                    continue
+                raw_step = o.get("step_index")
+                step = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else idx
+                model = to_str(o.get("model")).strip() or "?"
+                out.append({
+                    "k": "agy",
+                    "id": "%s:%s" % (conv_id, step),
+                    "t": ts,
+                    "m": model,
+                    "s": conv_id,
+                    "in": inp + cr + cw,
+                    "cr": cr,
+                    "cw": cw,
+                    "out": outp + th,
+                    "th": th,
+                })
+    return out, max_m
+
 def collect_records(home, since_ms, include_metadata=False, include_identity_backfill=False, tools_since_ms=None):
     """返回 (记录列表, 最大 mtime 毫秒)。只看 mtime > since_ms 的文件。"""
     out, max_m = [], 0
@@ -1700,7 +2537,7 @@ def collect_records(home, since_ms, include_metadata=False, include_identity_bac
                 if account: out.append(dict(account, k="account_session", cli="codex", s=os.path.basename(p)))
             continue
         out.extend(_codex_file_records(p, include_metadata=include_metadata))
-    for collect in (_dsh_records, _grok_records, _cpa_records):
+    for collect in (_dsh_records, _grok_records, _cpa_records, _agy_records):
         try:
             recs, newest = collect(home, since_ms if tools_since_ms is None else tools_since_ms)
         except Exception:
@@ -1714,7 +2551,7 @@ def run_records(since, gz, include_identity_backfill=False, tools_since=None):
         recs, max_m = collect_records(os.path.expanduser("~"), since, include_metadata=True, include_identity_backfill=include_identity_backfill,
                                       tools_since_ms=tools_since)
         lines = [json.dumps(r, separators=(",", ":")) for r in recs]
-        lines.append(json.dumps({"__ok__": True, "count": sum(r.get("k") in ("claude", "codex", "dsh", "grok", "cpa") for r in recs), "max_mtime": max_m}, separators=(",", ":")))
+        lines.append(json.dumps({"__ok__": True, "count": sum(r.get("k") in ("claude", "codex", "dsh", "grok", "cpa", "agy") for r in recs), "max_mtime": max_m}, separators=(",", ":")))
         text = "\n".join(lines) + "\n"
         if gz:
             co = zlib.compressobj(6, zlib.DEFLATED, -15)     # 原始 DEFLATE，Mac 端用 Foundation 直接解
@@ -2336,14 +3173,153 @@ def selftest():
                 assert run_records(0, True) == 1
             assert json.loads(failed_output.getvalue())["__ok__"] is False
         finally: globals()["collect_records"] = old_records
+        # Antigravity transcript.jsonl backfill + cursor
+        agy_tx = os.path.join(isolated, ".gemini", "antigravity-cli", "brain", "conv-fixture-1", ".system_generated", "logs", "transcript.jsonl")
+        os.makedirs(os.path.dirname(agy_tx))
+        with open(agy_tx, "w") as fh:
+            fh.write(json.dumps({"step_index": 2, "created_at": "2026-09-18T12:00:05Z", "model": "gemini-4-hydrogen-high",
+                                 "input_tokens": 100, "cache_read_tokens": 400, "output_tokens": 25}) + "\n")
+            fh.write(json.dumps({"step_index": 3, "created_at": "2026-09-18T12:00:06Z", "model": "gemini-4-hydrogen-high",
+                                 "input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}) + "\n")
+        agy_recs, agy_max = _agy_records(isolated, 0)
+        assert len(agy_recs) == 1 and agy_recs[0]["k"] == "agy" and agy_recs[0]["id"] == "conv-fixture-1:2"
+        assert agy_recs[0]["in"] == 500 and agy_recs[0]["cr"] == 400 and agy_recs[0]["out"] == 25
+        assert _agy_records(isolated, agy_max)[0] == []
+        # --tasks 探针 fixtures: 进程树折叠 + daemon 过滤 + agydisp rc + sched 缓存与状态过滤
+        _tasks_selftest(tmp)
         # 压缩往返
         co = zlib.compressobj(6, zlib.DEFLATED, -15)
         blob = co.compress(b"hello") + co.flush()
         assert zlib.decompress(blob, -15) == b"hello"
-        print("collector selftest OK: 记录去重/游标/压缩 + Claude/Codex/OpenCode 计时 + 账号元数据/turn TTFT + 四平台额度窗口/缺失与脱敏 + Codex 进程元数据 + 当前登录 presence fixtures")
+        print("collector selftest OK: 记录去重/游标/压缩 + Claude/Codex/OpenCode 计时 + 账号元数据/turn TTFT + 四平台额度窗口/缺失与脱敏 + Codex 进程元数据 + 当前登录 presence + --tasks fixtures")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+def _tasks_selftest(tmp):
+    import contextlib, io
+    troot = os.path.join(tmp, "tasks-fx")
+    proc_root = os.path.join(troot, "proc")
+    scratch_root = os.path.join(troot, "scratch")
+    agy_dir = os.path.join(scratch_root, "dse-tmp", "agydisp")
+    ws_dir = os.path.join(troot, "workspaces", "dse-harness", "eval-int")
+    home_dir = os.path.join(troot, "home")
+    sched_dir = os.path.join(home_dir, ".sched")
+    cache_path = os.path.join(troot, "sched-cache.json")
+    for d in (proc_root, agy_dir, ws_dir, sched_dir):
+        os.makedirs(d, exist_ok=True)
+    with open(os.path.join(proc_root, "stat"), "w") as fh:
+        fh.write("cpu 0 0 0 0\nbtime 1795400000\n")
+    with open(os.path.join(proc_root, "meminfo"), "w") as fh:
+        fh.write("MemTotal:       49152000 kB\nMemAvailable:   33554432 kB\n")
+    with open(os.path.join(proc_root, "loadavg"), "w") as fh:
+        fh.write("1.25 1.10 0.95 2/500 103\n")
+    try:
+        clk_tck = int(os.sysconf("SC_CLK_TCK"))
+    except (OSError, ValueError, AttributeError):
+        clk_tck = 100
+
+    sh_active = os.path.join(agy_dir, "1795_active.sh")
+    out_active = os.path.join(agy_dir, "1795_active.out")
+    with open(sh_active, "w") as fh:
+        fh.write("#!/usr/bin/env bash\ncd %s && claude -p --model claude-opus-5-5\n" % ws_dir)
+    with open(out_active, "w") as fh:
+        fh.write("running step 1\nstep 2 pytest ok\n")
+
+    sh_done = os.path.join(agy_dir, "1795_done.sh")
+    out_done = os.path.join(agy_dir, "1795_done.out")
+    rc_done = os.path.join(agy_dir, "1795_done.rc")
+    with open(sh_done, "w") as fh:
+        fh.write("#!/usr/bin/env bash\ncd %s && codex exec -m gpt-6.2-astra -c model_reasoning_effort=\"high\"\n" % ws_dir)
+    with open(out_done, "w") as fh:
+        fh.write("AssertionError in test_foo\n")
+    with open(rc_done, "w") as fh:
+        fh.write("1\n")
+
+    def mkproc(pid, ppid, comm, argv, rss_kb=102400, start_s=100, cwd_target=ws_dir):
+        pd = os.path.join(proc_root, str(pid))
+        os.makedirs(pd, exist_ok=True)
+        with open(os.path.join(pd, "cmdline"), "wb") as fh:
+            fh.write(b"\0".join(a.encode("utf-8") for a in argv) + b"\0")
+        fields = ["S", str(ppid)] + ["0"] * 9 + ["10", "5"] + ["0"] * 6 + [str(int(start_s * clk_tck)), "0"]
+        with open(os.path.join(pd, "stat"), "w") as fh:
+            fh.write("%d (%s) %s\n" % (pid, comm, " ".join(fields)))
+        with open(os.path.join(pd, "status"), "w") as fh:
+            fh.write("Name:\t%s\nVmRSS:\t%d kB\n" % (comm, rss_kb))
+        if cwd_target:
+            os.symlink(cwd_target, os.path.join(pd, "cwd"))
+
+    mkproc(10, 1, "python3 (hub)", ["/usr/bin/python3", "-u", "-m", "sched.hub"], rss_kb=204800, start_s=10)
+    mkproc(20, 1, "node", ["node", "/usr/bin/dsh", "web", "--no-open"])
+    mkproc(21, 1, "codex", ["/opt/codex", "app-server", "--listen", "unix://"])
+    mkproc(100, 1, "bash", ["bash", sh_active], rss_kb=4096, start_s=500, cwd_target=home_dir)
+    mkproc(101, 100, "claude", ["claude", "-p", "--model", "claude-opus-5-5", "--effort", "high"], rss_kb=204800, start_s=501)
+    mkproc(102, 101, "zsh", ["/usr/bin/zsh", "-c", "python3 -m pytest tests/test_eval.py"], rss_kb=8192, start_s=502)
+    mkproc(103, 102, "python3", ["python3", "-m", "pytest", "tests/test_eval.py"], rss_kb=307200, start_s=510)
+    mkproc(104, 101, "sleep", ["sleep", "5"], rss_kb=1024, start_s=511)
+    mkproc(105, 1, "node", ["node", "/home/xixilys/.npm-global/bin/dsh", "--patch", os.path.join(scratch_root, "p.patch")], rss_kb=122880, start_s=515, cwd_target=ws_dir)
+
+    state_doc = {
+        "schema": "sched-state/v2",
+        "budget": {"spent_cny": 12.5, "cap_cny": 50.0, "period": "peak"},
+        "resources": {"wsl": {"mem_free_mb": 32768.0, "disk_free_gb": 99.5, "cores_free": 24.0}},
+        "projects": {
+            "dse-be": {
+                "runs": {
+                    "dse-be:r1": {"run_key": "dse-be:r1", "line": "BE", "node": "s1", "kind": "dev", "channel": "codex",
+                                  "model": "gpt-6.2-sol", "effort": "high", "status": "running", "started_at": "2026-11-23T07:00:00Z"}
+                },
+                "asks": {
+                    "a-withdrawn": {"ask_id": "a-withdrawn", "line": "BE", "status": "withdrawn", "question": "old withdrawn"},
+                    "a-open": {"ask_id": "a-open", "line": "BE", "category": "goal_change", "status": "open", "question": "need review?"}
+                },
+                "quota_gate": {"snapshot": {"state": "unavailable", "reason": "stale"}}
+            },
+            "old-proj": {
+                "runs": {},
+                "quota_gate": {"snapshot": {"state": "unavailable", "at": "2026-01-01T00:00:00Z", "reason": "ancient"}}
+            }
+        }
+    }
+    with open(os.path.join(sched_dir, "state.json"), "w") as fh:
+        json.dump(state_doc, fh)
+
+    now_ts = max(time.time(), 1795400800.0)
+    os.utime(rc_done, (now_ts - 120, now_ts - 120))
+    os.utime(out_active, (now_ts - 15, now_ts - 15))
+
+    res1 = collect_tasks(home_dir, now=now_ts, proc_root=proc_root, scratch_root=scratch_root, cache_path=cache_path)
+    assert len(res1["tasks"]) == 2, res1["tasks"]
+    by_id = {t["id"]: t for t in res1["tasks"]}
+    t0 = by_id["agydisp:1795_active"]
+    assert t0["agent"] == "claude" and t0["model"] == "claude-opus-5-5" and t0["effort"] == "high"
+    assert "pytest" in t0["child_step"] and "sleep" not in t0["child_step"] and t0["project"] == "dse-harness/eval-int"
+    assert t0["rss_mb"] > 450 and "step 2 pytest ok" in t0["log_tail"]
+    tdsh = by_id["wsl-proc:105"]
+    assert tdsh["agent"] == "dsh" and tdsh["kind"] == "dsh" and "sleep" not in tdsh["child_step"]
+    assert res1["host_vitals"]["mem_free_gb"] == 32.0 and res1["host_vitals"]["load_1m"] == 1.25
+    assert len(res1["recent_tasks"]) == 1 and res1["recent_tasks"][0]["status"] == "failed" and res1["recent_tasks"][0]["exit_code"] == 1
+    sched = res1["sched"]
+    assert sched["present"] and sched["hub_alive"]
+    assert len(sched["active_runs"]) == 1 and sched["active_runs"][0]["model"] == "gpt-6.2-sol"
+    assert len(sched["open_asks"]) == 1 and sched["open_asks"][0]["id"] == "a-open"
+    assert any("dse-be quota_gate[snapshot]: stale" in w for w in sched["warnings"]), sched["warnings"]
+    assert not any("old-proj" in w for w in sched["warnings"]), sched["warnings"]
+    assert os.path.exists(cache_path)
+    res2 = collect_tasks(home_dir, now=now_ts + 5, proc_root=proc_root, scratch_root=scratch_root, cache_path=cache_path)
+    assert res2["sched"]["open_asks"] == sched["open_asks"] and res2["sched"]["hub_alive"]
+    captured_out = io.StringIO()
+    old_expand = os.path.expanduser
+    old_collect_tasks = globals()["collect_tasks"]
+    globals()["collect_tasks"] = lambda *_a, **_k: res1
+    try:
+        with contextlib.redirect_stdout(captured_out):
+            assert run_tasks() == 0
+    finally:
+        globals()["collect_tasks"] = old_collect_tasks
+        os.path.expanduser = old_expand
+    lines = captured_out.getvalue().splitlines()
+    assert json.loads(lines[-1])["__ok__"] is True and "__tasks__" in json.loads(lines[0])
 
 def main(argv):
     parser = argparse.ArgumentParser(description="VibeDeck remote opencode usage collector")
@@ -2351,6 +3327,7 @@ def main(argv):
     parser.add_argument("--since", type=int, default=0, help="只输出 time_updated > MS 的行")
     parser.add_argument("--summary", action="store_true", help="输出今日各 CLI 用量汇总（单行 JSON）")
     parser.add_argument("--quotas", action="store_true", help="只输出平台额度与会话数，不扫描历史用量记录")
+    parser.add_argument("--tasks", action="store_true", help="输出远端实时运行任务、agydisp 与 sched 状态")
     parser.add_argument("--records", action="store_true", help="输出 Claude / Codex 逐条请求用量（mtime > --since 的文件）")
     parser.add_argument("--identity-backfill", action="store_true", help="另读 Codex session header 身份，不重拉旧用量")
     parser.add_argument("--gz", action="store_true", help="--records 输出压缩成一行 base64(raw deflate)")
@@ -2359,6 +3336,8 @@ def main(argv):
     args = parser.parse_args(argv)
     if args.selftest:
         return selftest()
+    if args.tasks:
+        return run_tasks()
     if args.records:
         return run_records(args.since, args.gz, args.identity_backfill, args.tools_since)
     if args.quotas:

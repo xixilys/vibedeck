@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import SQLite3
 import os
 import Darwin
 
@@ -517,6 +518,7 @@ public enum Fmt {
         return out.isEmpty ? raw : out
     }
 
+    private static let isoLock = NSLock()
     private static let isoFrac: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -528,13 +530,112 @@ public enum Fmt {
         return f
     }()
 
-    /// ISO8601 → epoch。ISO8601DateFormatter 只认 3 位小数秒，grok 写 6 位 → 先截到 3 位
+    /// Fast UTF-8 ISO8601 parser (`YYYY-MM-DD[T ]HH:MM:SS[.fff...](Z|[+-]HH:?MM)`), with fallback to Foundation.
+    /// Truncates fractional seconds to 3 digits (milliseconds) to match `ISO8601DateFormatter` semantics.
     public static func parseISODate(_ raw: String?) -> TimeInterval? {
-        guard var s = raw else { return nil }
-        if let r = s.range(of: #"\.\d{4,}"#, options: .regularExpression) {
-            s.replaceSubrange(r, with: s[r].prefix(4))
+        guard let s = raw, !s.isEmpty else { return nil }
+        if let fast = fastParseISO8601(s) { return fast }
+        var fallback = s
+        if let r = fallback.range(of: #"\.\d{4,}"#, options: .regularExpression) {
+            fallback.replaceSubrange(r, with: fallback[r].prefix(4))
         }
-        return (isoFrac.date(from: s) ?? isoPlain.date(from: s))?.timeIntervalSince1970
+        isoLock.lock()
+        defer { isoLock.unlock() }
+        return (isoFrac.date(from: fallback) ?? isoPlain.date(from: fallback))?.timeIntervalSince1970
+    }
+
+    private static func fastParseISO8601(_ s: String) -> TimeInterval? {
+        return s.utf8.withContiguousStorageIfAvailable { buf -> TimeInterval? in
+            parseISO8601Bytes(buf)
+        } ?? Array(s.utf8).withUnsafeBufferPointer { buf in
+            parseISO8601Bytes(buf)
+        }
+    }
+
+    private static func parseISO8601Bytes(_ buf: UnsafeBufferPointer<UInt8>) -> TimeInterval? {
+        let n = buf.count
+        guard n >= 19 else { return nil }
+        @inline(__always) func digit(_ i: Int) -> Int? {
+            let b = buf[i]
+            return (b >= 48 && b <= 57) ? Int(b - 48) : nil
+        }
+        @inline(__always) func two(_ i: Int) -> Int? {
+            guard let d1 = digit(i), let d2 = digit(i + 1) else { return nil }
+            return d1 * 10 + d2
+        }
+        @inline(__always) func four(_ i: Int) -> Int? {
+            guard let hi = two(i), let lo = two(i + 2) else { return nil }
+            return hi * 100 + lo
+        }
+        guard let year = four(0), year >= 1970, year <= 9999,
+              buf[4] == 45, // '-'
+              let month = two(5), month >= 1, month <= 12,
+              buf[7] == 45, // '-'
+              let day = two(8), day >= 1,
+              (buf[10] == 84 || buf[10] == 116 || buf[10] == 32), // 'T', 't', ' '
+              let hour = two(11), hour >= 0, hour <= 23,
+              buf[13] == 58, // ':'
+              let minute = two(14), minute >= 0, minute <= 59,
+              buf[16] == 58, // ':'
+              let second = two(17), second >= 0, second <= 60 else { return nil }
+
+        let maxDay: Int
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12: maxDay = 31
+        case 4, 6, 9, 11: maxDay = 30
+        case 2:
+            let leap = (year % 4 == 0) && (year % 100 != 0 || year % 400 == 0)
+            maxDay = leap ? 29 : 28
+        default: return nil
+        }
+        guard day <= maxDay else { return nil }
+
+        var idx = 19
+        var ms = 0
+        if idx < n && buf[idx] == 46 { // '.'
+            idx += 1
+            let fracStart = idx
+            var scale = 100
+            while idx < n, let d = digit(idx) {
+                if scale > 0 {
+                    ms += d * scale
+                    scale /= 10
+                }
+                idx += 1
+            }
+            guard idx > fracStart else { return nil }
+        }
+        guard idx < n else { return nil }
+        var tzOffset = 0
+        let tzChar = buf[idx]
+        if tzChar == 90 || tzChar == 122 { // 'Z' or 'z'
+            idx += 1
+        } else if tzChar == 43 || tzChar == 45 { // '+' or '-'
+            let sign = tzChar == 43 ? 1 : -1
+            idx += 1
+            guard idx + 2 <= n, let tzH = two(idx), tzH <= 23 else { return nil }
+            idx += 2
+            var tzM = 0
+            if idx < n && buf[idx] == 58 { idx += 1 }
+            if idx < n {
+                guard idx + 2 <= n, let m = two(idx), m <= 59 else { return nil }
+                tzM = m
+                idx += 2
+            }
+            tzOffset = sign * (tzH * 3600 + tzM * 60)
+        } else {
+            return nil
+        }
+        guard idx == n else { return nil }
+
+        let y = year - (month <= 2 ? 1 : 0)
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let days = era * 146097 + doe - 719468
+        let whole = days * 86400 + hour * 3600 + minute * 60 + second - tzOffset
+        return Double(whole) + Double(ms) / 1000.0
     }
 
     /// 距重置点倒计时："35m" / "1h49m" / "2d10h"；已过 → "已重置"；无数据 → nil
@@ -640,17 +741,44 @@ public final class ProcessScanner {
     /// （`vibedeck` 会被拆成 vibe/gauge），所以一律读文件。读到就缓存，不重复读盘。
     private var fileCwdCache: [String: String] = [:]
 
+    private static let cwdMarker = Data("\"cwd\":\"".utf8)
+
     private func sessionCwd(of path: String) -> String? {
         if let c = fileCwdCache[path] { return c.isEmpty ? nil : c }
         guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
         defer { try? fh.close() }
-        let head = String(decoding: (try? fh.read(upToCount: 16384)) ?? Data(), as: UTF8.self)
+        let rawHead = (try? fh.read(upToCount: 131_072)) ?? Data()
         var found = ""
-        for line in head.split(separator: "\n").prefix(12) {
-            guard let data = line.data(using: .utf8),
-                  let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-            if let c = j["cwd"] as? String, !c.isEmpty { found = c; break }
-            if let p = j["payload"] as? [String: Any], let c = p["cwd"] as? String, !c.isEmpty { found = c; break }
+        for lineSlice in rawHead.split(separator: 0x0A).prefix(12) {
+            guard lineSlice.range(of: Self.cwdMarker) != nil else { continue }
+            if let j = (try? JSONSerialization.jsonObject(with: Data(lineSlice))) as? [String: Any] {
+                if let c = j["cwd"] as? String, !c.isEmpty { found = c; break }
+                if let p = j["payload"] as? [String: Any], let c = p["cwd"] as? String, !c.isEmpty { found = c; break }
+            }
+        }
+        // Fallback when line 1 (e.g. Codex session_meta with huge base_instructions) exceeds 128 KB.
+        if found.isEmpty, let firstNL = rawHead.firstIndex(of: 0x0A) ?? Optional(rawHead.endIndex) {
+            let firstLine = rawHead[rawHead.startIndex..<firstNL]
+            var searchFrom = firstLine.startIndex
+            while let r = firstLine[searchFrom...].range(of: Self.cwdMarker) {
+                let isEscaped = r.lowerBound > firstLine.startIndex && firstLine[firstLine.index(before: r.lowerBound)] == 0x5C
+                searchFrom = r.upperBound
+                if isEscaped { continue }
+                var end = r.upperBound
+                var escaped = false
+                while end < firstLine.endIndex {
+                    let b = firstLine[end]
+                    if escaped { escaped = false }
+                    else if b == 0x5C { escaped = true }
+                    else if b == 0x22 { break }
+                    end = firstLine.index(after: end)
+                }
+                if end < firstLine.endIndex,
+                   let str = (try? JSONSerialization.jsonObject(with: Data(firstLine[firstLine.index(before: r.upperBound)...end]), options: [.fragmentsAllowed])) as? String,
+                   str.hasPrefix("/") {
+                    found = str
+                }
+            }
         }
         fileCwdCache[path] = found
         return found.isEmpty ? nil : found
@@ -725,34 +853,41 @@ public final class ProcessScanner {
 
     // MARK: 会话判定（用户交互终端 vs 子脚本/MCP）
 
-    private static func isShellWrapper(_ cmd: String) -> Bool {
+    private static func isShellWrapper(_ cmd: Substring) -> Bool {
         cmd.hasPrefix("/bin/zsh") || cmd.hasPrefix("/bin/bash") || cmd.hasPrefix("zsh") || cmd.hasPrefix("bash") || cmd.hasPrefix("sh ")
     }
 
-    private static func binName(_ cmd: String) -> String {
-        String(executablePath(cmd).split(separator: "/").last ?? "")
+    private static func binName(_ cmd: Substring) -> Substring {
+        let exe = executablePath(cmd)
+        if let slash = exe.lastIndex(of: "/") { return exe[exe.index(after: slash)...] }
+        return exe
     }
 
     /// 命令行的第一个 token = 可执行文件路径。
     /// 探测必须只看这个，不能在整条命令行里找子串：任何 shell 命令（包括别人 grep 这些名字）都会命中，造成误判。
-    private static func executablePath(_ cmd: String) -> String {
-        String(cmd.split(separator: " ").first ?? "")
+    private static func executablePath(_ cmd: Substring) -> Substring {
+        let trimmed = cmd.drop(while: { $0 == " " || $0 == "\t" })
+        if let space = trimmed.firstIndex(of: " ") { return trimmed[..<space] }
+        return trimmed
     }
 
     /// 某个 App/CLI 是否真的在跑：看可执行文件路径，且跳过 shell 包装器
     private static func isRunning(_ cmd: String, bundle: String, bins: [String]) -> Bool {
-        let t = cmd.trimmingCharacters(in: .whitespaces)
+        let t = cmd.drop(while: { $0 == " " || $0 == "\t" })
         if isShellWrapper(t) { return false }
         let exe = executablePath(t).lowercased()
         if !bundle.isEmpty, exe.contains(bundle) { return true }
-        let bin = String(exe.split(separator: "/").last ?? "")
-        return bins.contains(bin)
+        let bin: Substring
+        if let slash = exe.lastIndex(of: "/") { bin = exe[exe.index(after: slash)...] }
+        else { bin = exe[...] }
+        return bins.contains(String(bin))
     }
 
     public static func isClaudeCLISession(cmd: String) -> Bool {
-        let t = cmd.trimmingCharacters(in: .whitespaces)
+        let t = cmd.drop(while: { $0 == " " || $0 == "\t" })
+        guard binName(t) == "claude" else { return false }
         if isShellWrapper(t) || t.contains("mcp-server") || t.contains("grep") { return false }
-        return binName(t) == "claude"
+        return true
     }
 
     public static func isCodexCLISession(cmd: String) -> Bool {
@@ -760,16 +895,18 @@ public final class ProcessScanner {
     }
 
     public static func isAgyCLISession(cmd: String) -> Bool {
-        let t = cmd.trimmingCharacters(in: .whitespaces)
+        let t = cmd.drop(while: { $0 == " " || $0 == "\t" })
+        guard binName(t) == "agy" else { return false }
         if isShellWrapper(t) || t.contains("grep") { return false }
         for sub in ["agy-routed", "agy-batch", "agy-review", "agy-video"] where t.contains(sub) { return false }
-        return binName(t) == "agy"
+        return true
     }
 
     public static func isGrokCLISession(cmd: String) -> Bool {
-        let t = cmd.trimmingCharacters(in: .whitespaces)
+        let t = cmd.drop(while: { $0 == " " || $0 == "\t" })
+        guard binName(t) == "grok" else { return false }
         if isShellWrapper(t) || t.contains("mcp-server") || t.contains("grep") { return false }
-        return binName(t) == "grok"
+        return true
     }
 
     // MARK: 基础工具
@@ -1038,6 +1175,7 @@ public final class ProcessScanner {
             refreshRemoteSummaryIfDue()
         }  // 自测只扫描本机，不为验收触发远程 SSH；历史用量由 UsageHistory 独立采集。
         lock.lock(); defer { lock.unlock() }
+        allowBackgroundAgyPoll = refreshRemote
         let now = ProcessInfo.processInfo.systemUptime
         if forceSlow { listeningCache = nil }
         let refreshSlow = Self.slowScanDue(last: lastSlowScanAt, now: now, panelVisible: panelVisible, force: forceSlow)
@@ -1474,6 +1612,7 @@ public final class ProcessScanner {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
@@ -2008,6 +2147,7 @@ public final class ProcessScanner {
     private struct CodexSnapshot {
         var primary: CodexBucket?
         var plan: String
+        var buckets: [String: CodexBucket] = [:]
     }
 
     /// 只展示主桶 "codex"；其他桶（如 codex_bengalfox / Spark）解析出来只为了不被误当主桶，不显示
@@ -2031,7 +2171,7 @@ public final class ProcessScanner {
                 }
             }
         }
-        return CodexSnapshot(primary: primary, plan: plan)
+        return CodexSnapshot(primary: primary, plan: plan, buckets: merged.buckets)
     }
 
     /// Grok：grok CLI 自己在 ~/.grok/logs/unified.jsonl 记 "billing: fetched credits config"
@@ -2157,26 +2297,331 @@ public final class ProcessScanner {
         String(SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined().prefix(8))
     }
 
-    /// Gemini（Antigravity）：agy-hud 写的 quota_cache.json，两个池：gemini / 3p
-    private func readGeminiQuota() -> (native5h: QuotaWindow?, nativeW: QuotaWindow?, tp5h: QuotaWindow?, tpW: QuotaWindow?) {
-        // The statusline hook writes agy-quota.json (still under ~/.config/vibegauge when it was installed before
-        // the rename); agy-hud wrote quota_cache.json. Use whichever is freshest.
-        let candidates = ["\(home)/.config/vibedeck/agy-quota.json", "\(home)/.config/vibegauge/agy-quota.json",
-                          "\(home)/.cache/agy-hud/quota_cache.json"].compactMap { readJSON($0) }.filter { $0["pools"] is [String: Any] }
-        guard let json = candidates.max(by: { (($0["updated_at"] as? NSNumber)?.doubleValue ?? 0) < (($1["updated_at"] as? NSNumber)?.doubleValue ?? 0) }),
-              let pools = json["pools"] as? [String: Any] else { return (nil, nil, nil, nil) }
-        func win(_ pool: Any?, _ key: String) -> QuotaWindow? {
-            guard let p = pool as? [String: Any], let w = p[key] as? [String: Any],
-                  let rf = (w["remaining_fraction"] as? NSNumber)?.doubleValue else { return nil }
-            return QuotaWindow(
-                usedPct: max(0, min(100, Int(round((1.0 - rf) * 100.0)))),
-                resetsAt: (w["reset_at"] as? NSNumber)?.doubleValue,
-                capturedAt: (w["recorded_at"] as? NSNumber)?.doubleValue ?? (json["updated_at"] as? NSNumber)?.doubleValue,
-                windowSeconds: key.contains("five") || key.contains("5h") ? 5 * 3600 : 7 * 86400
-            )
+    // MARK: Antigravity (agy / Gemini + 三方 Claude & GPT)
+
+    public struct AgyQuotaReading {
+        public var native5h: QuotaWindow?
+        public var nativeW: QuotaWindow?
+        public var tp5h: QuotaWindow?
+        public var tpW: QuotaWindow?
+        public var extraPools: [(String, QuotaWindow)] = []
+        public var sources: [String] = []
+    }
+
+    private var agyLiveState: (at: TimeInterval, pools: [String: [String: [String: Any]]])? = nil
+    private var agyLastAttemptAt: TimeInterval = 0
+    private var agyFetching = false
+
+    public static func findAgyBinary(home: String, environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
+        let fm = FileManager.default
+        var candidates = [
+            "\(home)/.local/bin/agy",
+            "\(home)/.gemini/antigravity-cli/bin/agy",
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy"
+        ]
+        if let pathEnv = environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") where !dir.isEmpty {
+                candidates.append(String(dir) + "/agy")
+            }
         }
-        let g = pools["gemini"], tp = pools["3p"]
-        return (win(g, "5h"), win(g, "weekly"), win(tp, "5h"), win(tp, "weekly"))
+        return candidates.first { fm.isExecutableFile(atPath: $0) }
+    }
+
+    /// Parses `agy -p /usage --output-format json` stdout into `pools` dictionary (`gemini` / `3p` -> `5h` / `weekly`).
+    public static func parseAgyUsageCommandOutput(_ data: Data, now: TimeInterval) -> [String: [String: [String: Any]]]? {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              (root["status"] as? String) == "SUCCESS",
+              let command = root["command"] as? [String: Any],
+              (command["name"] as? String) == "usage",
+              let cmdData = command["data"] as? [String: Any],
+              let groups = cmdData["groups"] as? [[String: Any]] else { return nil }
+        var pools: [String: [String: [String: Any]]] = [:]
+        for group in groups {
+            let groupName = ((group["displayName"] as? String) ?? (group["display_name"] as? String) ?? (group["name"] as? String) ?? "").lowercased()
+            for bucket in (group["buckets"] as? [[String: Any]]) ?? [] {
+                if (bucket["disabled"] as? Bool) == true { continue }
+                let id = ((bucket["bucketId"] as? String) ?? (bucket["bucket_id"] as? String) ?? (bucket["id"] as? String) ?? "").lowercased()
+                let label = ((bucket["displayName"] as? String) ?? (bucket["display_name"] as? String) ?? (bucket["name"] as? String) ?? "").lowercased()
+                let winRaw = ((bucket["window"] as? String) ?? "\(id) \(label)").lowercased()
+                let winKey: String
+                if winRaw.contains("5h") || winRaw.contains("five") || winRaw.contains("session") {
+                    winKey = "5h"
+                } else if winRaw.contains("week") || winRaw.contains("7d") || winRaw.contains("seven") {
+                    winKey = "weekly"
+                } else {
+                    continue
+                }
+                let poolKey: String
+                if id.hasPrefix("3p") || groupName.contains("claude") || groupName.contains("gpt") || groupName.contains("3p") {
+                    poolKey = "3p"
+                } else if id.hasPrefix("gemini") || groupName.contains("gemini") {
+                    if id.contains("-argon") || id.contains("-hydrogen") || id.contains("-carbon") {
+                        continue
+                    }
+                    poolKey = "gemini"
+                } else {
+                    continue
+                }
+                let remObj = bucket["remaining"] as? [String: Any]
+                let rf = RemoteCollector.finiteNumber(bucket["remaining_fraction"])
+                    ?? RemoteCollector.finiteNumber(bucket["remainingFraction"])
+                    ?? RemoteCollector.finiteNumber(remObj?["remaining_fraction"])
+                    ?? RemoteCollector.finiteNumber(remObj?["remainingFraction"])
+                    ?? ((remObj?["case"] as? String) == "remainingFraction" ? RemoteCollector.finiteNumber(remObj?["value"]) : nil)
+                guard let rf, rf >= 0, rf <= 1 else { continue }
+                let resetRaw = bucket["reset_time"] ?? bucket["resetTime"]
+                let resetAt = Fmt.parseISODate(resetRaw as? String) ?? RemoteCollector.finiteNumber(resetRaw)
+                var entry: [String: Any] = ["remaining_fraction": rf, "recorded_at": now]
+                if let resetAt { entry["reset_at"] = resetAt }
+                pools[poolKey, default: [:]][winKey] = entry
+            }
+        }
+        return pools.isEmpty ? nil : pools
+    }
+
+    /// Parses Magpie (`~/.config/magpie/quotas.json`) or sched-quota (`~/.cache/sched-quota/quota-snapshot.json`)
+    /// `antigravity-bridge` window objects into `AgyQuotaReading`.
+    public static func parseAgyBridgeWindows(_ windows: [[String: Any]], capturedAt: TimeInterval?) -> AgyQuotaReading {
+        var out = AgyQuotaReading()
+        for w in windows {
+            guard let rawName = w["name"] as? String,
+                  let usedNum = RemoteCollector.finiteNumber(w["used"]) else { continue }
+            let cleanName = rawName.replacingOccurrences(of: #"^\[[^\]]+\]\s*"#, with: "", options: .regularExpression)
+            let lower = cleanName.lowercased()
+            let raw = max(0.0, min(100.0, usedNum))
+            let pct = Int(raw.rounded())
+            let reset = Fmt.parseISODate(w["resetsAt"] as? String) ?? RemoteCollector.finiteNumber(w["resetsAt"])
+            let is5h = lower.contains("5 hour") || lower.contains("5h") || lower.contains("five")
+            let isWeek = lower.contains("7 day") || lower.contains("7d") || lower.contains("week")
+            let span: Double = is5h ? 5 * 3600 : (isWeek ? 7 * 86400 : 0)
+            let win = QuotaWindow(usedPct: pct, resetsAt: reset, capturedAt: capturedAt, windowSeconds: span, rawUsedPercent: raw)
+            if lower.hasPrefix("gemini · ") || lower == "gemini 5h" || lower == "gemini 7d" {
+                if is5h { out.native5h = Self.newerWindow(out.native5h, win) }
+                else if isWeek { out.nativeW = Self.newerWindow(out.nativeW, win) }
+            } else if lower.contains("claude") || lower.contains("gpt") || lower.hasPrefix("3p") {
+                if is5h { out.tp5h = Self.newerWindow(out.tp5h, win) }
+                else if isWeek { out.tpW = Self.newerWindow(out.tpW, win) }
+            } else {
+                out.extraPools.append((cleanName, win))
+            }
+        }
+        return out
+    }
+
+    private static func newerWindow(_ a: QuotaWindow?, _ b: QuotaWindow?) -> QuotaWindow? {
+        guard let b else { return a }
+        guard let a else { return b }
+        return (b.capturedAt ?? 0) >= (a.capturedAt ?? 0) ? b : a
+    }
+
+    /// Pure multi-source merger for Antigravity (`agy`) quota files.
+    public static func mergeAgyQuotaSources(poolSnapshots: [([String: Any], String)],
+                                            magpieRoot: [String: Any]?,
+                                            schedRoot: [String: Any]?) -> AgyQuotaReading {
+        var out = AgyQuotaReading()
+        func addSource(_ label: String) {
+            if !out.sources.contains(label) { out.sources.append(label) }
+        }
+        for (json, label) in poolSnapshots {
+            guard let pools = json["pools"] as? [String: Any] else { continue }
+            let defaultAt = RemoteCollector.finiteNumber(json["updated_at"])
+            func win(_ pool: Any?, _ key: String) -> QuotaWindow? {
+                guard let p = pool as? [String: Any], let w = p[key] as? [String: Any],
+                      let rf = RemoteCollector.finiteNumber(w["remaining_fraction"]),
+                      rf >= 0, rf <= 1 else { return nil }
+                let raw = max(0.0, min(100.0, (1.0 - rf) * 100.0))
+                let reset = RemoteCollector.finiteNumber(w["reset_at"]) ?? Fmt.parseISODate(w["reset_time"] as? String)
+                let captured = RemoteCollector.finiteNumber(w["recorded_at"]) ?? defaultAt
+                let span: Double = (key.contains("five") || key.contains("5h")) ? 5 * 3600 : 7 * 86400
+                return QuotaWindow(usedPct: Int(raw.rounded()), resetsAt: reset, capturedAt: captured,
+                                   windowSeconds: span, rawUsedPercent: raw)
+            }
+            let g = pools["gemini"], tp = pools["3p"]
+            let n5 = win(g, "5h"), nw = win(g, "weekly"), t5 = win(tp, "5h"), tw = win(tp, "weekly")
+            if n5 != nil || nw != nil || t5 != nil || tw != nil { addSource(label) }
+            out.native5h = newerWindow(out.native5h, n5)
+            out.nativeW = newerWindow(out.nativeW, nw)
+            out.tp5h = newerWindow(out.tp5h, t5)
+            out.tpW = newerWindow(out.tpW, tw)
+        }
+        if let magpieRoot {
+            for (key, value) in magpieRoot {
+                guard let entry = value as? [String: Any],
+                      let quota = entry["quota"] as? [String: Any] ?? (entry["windows"] != nil ? entry : nil),
+                      key.lowercased().hasPrefix("antigravity") || (quota["provider"] as? String) == "antigravity-bridge",
+                      let windows = quota["windows"] as? [[String: Any]] else { continue }
+                let captured = Fmt.parseISODate(quota["readAt"] as? String)
+                    ?? Fmt.parseISODate(entry["at"] as? String)
+                    ?? RemoteCollector.finiteNumber(quota["readAt"])
+                let parsed = parseAgyBridgeWindows(windows, capturedAt: captured)
+                if parsed.native5h != nil || parsed.nativeW != nil || parsed.tp5h != nil || parsed.tpW != nil {
+                    addSource("Magpie antigravity-bridge")
+                }
+                out.native5h = newerWindow(out.native5h, parsed.native5h)
+                out.nativeW = newerWindow(out.nativeW, parsed.nativeW)
+                out.tp5h = newerWindow(out.tp5h, parsed.tp5h)
+                out.tpW = newerWindow(out.tpW, parsed.tpW)
+                for extra in parsed.extraPools where !out.extraPools.contains(where: { $0.0 == extra.0 }) {
+                    out.extraPools.append(extra)
+                }
+            }
+        }
+        if let schedRoot, let providers = schedRoot["providers"] as? [[String: Any]] {
+            let rootAt = Fmt.parseISODate(schedRoot["updatedAt"] as? String)
+            for p in providers where (p["provider"] as? String) == "antigravity-bridge" {
+                guard let windows = p["windows"] as? [[String: Any]] else { continue }
+                let captured = Fmt.parseISODate(p["at"] as? String) ?? rootAt
+                let parsed = parseAgyBridgeWindows(windows, capturedAt: captured)
+                if parsed.native5h != nil || parsed.nativeW != nil || parsed.tp5h != nil || parsed.tpW != nil {
+                    addSource("sched-quota")
+                }
+                out.native5h = newerWindow(out.native5h, parsed.native5h)
+                out.nativeW = newerWindow(out.nativeW, parsed.nativeW)
+                out.tp5h = newerWindow(out.tp5h, parsed.tp5h)
+                out.tpW = newerWindow(out.tpW, parsed.tpW)
+                for extra in parsed.extraPools where !out.extraPools.contains(where: { $0.0 == extra.0 }) {
+                    out.extraPools.append(extra)
+                }
+            }
+        }
+        return out
+    }
+
+    /// Gemini（Antigravity）：合并 statusline (agy-quota.json)、agy-hud、Magpie (antigravity-bridge) 及后台 `agy -p /usage` 的最新读数。
+    private func readGeminiQuota(allowBackgroundPoll: Bool = true) -> AgyQuotaReading {
+        var poolSnapshots: [([String: Any], String)] = []
+        for (path, label) in [
+            ("\(home)/.config/vibedeck/agy-quota.json", "agy-quota (VibeDeck)"),
+            ("\(home)/.config/vibegauge/agy-quota.json", "statusLine (agy-quota)"),
+            ("\(home)/.cache/agy-hud/quota_cache.json", "agy-hud")
+        ] {
+            if let json = readJSON(path), json["pools"] is [String: Any] {
+                poolSnapshots.append((json, label))
+            }
+        }
+        if let live = agyLiveState {
+            poolSnapshots.append((["pools": live.pools, "updated_at": live.at], "agy /usage"))
+        }
+        let magpie = readJSON("\(home)/.config/magpie/quotas.json")
+        let sched = readJSON("\(home)/.cache/sched-quota/quota-snapshot.json")
+        let reading = Self.mergeAgyQuotaSources(poolSnapshots: poolSnapshots, magpieRoot: magpie, schedRoot: sched)
+        if allowBackgroundPoll {
+            refreshAgyQuotaIfNeeded(current: reading)
+        }
+        return reading
+    }
+
+    private func refreshAgyQuotaIfNeeded(current: AgyQuotaReading) {
+        let now = Date().timeIntervalSince1970
+        let windows = [current.native5h, current.nativeW, current.tp5h, current.tpW]
+        let allFresh = windows.allSatisfy { w in
+            guard let w, let at = w.capturedAt else { return false }
+            return now - at < 300 && !w.isExpired(now: now)
+        }
+        guard !allFresh, !agyFetching, now - agyLastAttemptAt >= 300,
+              let agyBin = Self.findAgyBinary(home: home, environment: env) else { return }
+        agyFetching = true
+        agyLastAttemptAt = now
+        let homeCopy = home
+        let envCopy = env
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let fetched = Self.pollAgyUsageCLI(agyPath: agyBin, home: homeCopy, environment: envCopy)
+            let finishedAt = Date().timeIntervalSince1970
+            guard let self else { return }
+            self.lock.lock()
+            if let fetched {
+                self.agyLiveState = (finishedAt, fetched)
+            }
+            self.agyFetching = false
+            self.lock.unlock()
+            if let fetched {
+                Self.persistAgyQuotaPools(fetched, home: homeCopy, now: finishedAt)
+            }
+        }
+    }
+
+    private static func pollAgyUsageCLI(agyPath: String, home: String, environment: [String: String]) -> [String: [String: [String: Any]]]? {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("vibedeck-agy-usage-" + UUID().uuidString)
+        defer { try? fm.removeItem(at: tempRoot) }
+        do {
+            try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let geminiDir = tempRoot.appendingPathComponent("gemini")
+            let cliDir = geminiDir.appendingPathComponent("antigravity-cli")
+            try fm.createDirectory(at: cliDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let tokenSource = "\(home)/.gemini/antigravity-cli/antigravity-oauth-token"
+            if fm.fileExists(atPath: tokenSource) {
+                try? fm.createSymbolicLink(atPath: cliDir.appendingPathComponent("antigravity-oauth-token").path, withDestinationPath: tokenSource)
+            }
+            let agentDir = tempRoot.appendingPathComponent(".agents/agents/vd-usage")
+            try fm.createDirectory(at: agentDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let agentMD = """
+            ---
+            name: vd-usage
+            description: Read CLI usage only
+            mainAgent: true
+            subagent: false
+            tools: []
+            mcpServers: []
+            inheritMcp: false
+            inheritCustomizations: false
+            excludeDefaultComponents: true
+            ---
+            Do not run model prompts or tools.
+            """
+            try Data(agentMD.utf8).write(to: agentDir.appendingPathComponent("agent.md"))
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: agyPath)
+            proc.currentDirectoryURL = tempRoot
+            proc.arguments = ["--gemini_dir=\(geminiDir.path)", "-p", "/usage", "--output-format", "json", "--agent", "vd-usage", "--print-timeout", "12s"]
+            var childEnv = environment
+            childEnv["BROWSER"] = "/usr/bin/false"
+            proc.environment = childEnv
+            proc.standardInput = FileHandle.nullDevice
+            let outPipe = Pipe()
+            proc.standardOutput = outPipe
+            proc.standardError = FileHandle.nullDevice
+            try proc.run()
+            let sema = DispatchSemaphore(value: 0)
+            var outData = Data()
+            DispatchQueue.global(qos: .utility).async {
+                outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                sema.signal()
+            }
+            if sema.wait(timeout: .now() + 15) == .timedOut {
+                proc.terminate()
+                return nil
+            }
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0, !outData.isEmpty else { return nil }
+            return parseAgyUsageCommandOutput(outData, now: Date().timeIntervalSince1970)
+        } catch {
+            return nil
+        }
+    }
+
+    private static func persistAgyQuotaPools(_ pools: [String: [String: [String: Any]]], home: String, now: TimeInterval) {
+        let fm = FileManager.default
+        let dir = "\(home)/.config/vibedeck"
+        let path = "\(dir)/agy-quota.json"
+        try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var mergedPools: [String: [String: [String: Any]]] = [:]
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+           let existing = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let oldPools = existing["pools"] as? [String: [String: [String: Any]]] {
+            mergedPools = oldPools
+        }
+        for (pool, windows) in pools {
+            for (win, val) in windows {
+                mergedPools[pool, default: [:]][win] = val
+            }
+        }
+        let payload: [String: Any] = ["pools": mergedPools, "updated_at": now]
+        if let encoded = try? JSONSerialization.data(withJSONObject: payload, options: []) {
+            try? encoded.write(to: URL(fileURLWithPath: path), options: .atomic)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        }
     }
 
     // MARK: 平台汇聚
@@ -2253,16 +2698,28 @@ public final class ProcessScanner {
         return d
     }
 
-    private func geminiDetail(_ c: SessionCounts) -> PlatformDetail {
+    private func geminiDetail(_ c: SessionCounts, quota: AgyQuotaReading) -> PlatformDetail {
         var d = PlatformDetail()
-        d.sourceFiles = ["~/.gemini/antigravity-cli/", "~/.config/vibedeck/agy-quota.json", "~/.config/vibegauge/agy-quota.json"]
-        if let st = readJSON("\(home)/.gemini/antigravity-cli/settings.json"), let m = st["model"] as? String {
-            d.rows.append(("默认模型", m))
+        d.sourceFiles = [
+            "~/.config/vibedeck/agy-quota.json",
+            "~/.config/vibegauge/agy-quota.json",
+            "~/.config/magpie/quotas.json",
+            "~/.gemini/antigravity-cli/conversations/*.db"
+        ]
+        if let st = readJSON("\(home)/.gemini/antigravity-cli/settings.json") {
+            if let m = st["model"] as? String, !m.isEmpty { d.rows.append((L("默认模型", "Default model"), m)) }
+            let hasStatusLine = (st["statusLine"] as? [String: Any])?["command"] != nil
+            d.rows.append((L("状态栏桥接", "Statusline hook"), hasStatusLine ? L("已接入", "Connected") : L("未配置", "Not configured")))
         }
         if let tok = readJSON("\(home)/.gemini/antigravity-cli/antigravity-oauth-token"), let m = tok["auth_method"] as? String {
-            d.rows.append(("鉴权方式", m))
+            d.rows.append((L("鉴权方式", "Auth method"), m))
         }
-        d.rows.append(("三方池说明", "只有跑 Claude/GPT 模型时才会刷新；耗尽后无法再刷，只能等重置"))
+        if !quota.sources.isEmpty {
+            d.rows.append((L("额度来源", "Quota source"), quota.sources.joined(separator: " + ")))
+        }
+        d.rows.append((L("Gemini 池模型", "Gemini pool"), "Gemini 4 Carbon / Argon / Hydrogen / 3.8 Flash"))
+        d.rows.append((L("三方池模型", "3P pool"), "Claude Sonnet 4.6 / Opus 4.6 / GPT-OSS 120B"))
+        d.extraPools = quota.extraPools
         d.sessions = sessionInfos(c, .agy)
         return d
     }
@@ -2282,6 +2739,8 @@ public final class ProcessScanner {
         d.sessions = sessionInfos(c, .grok)
         return d
     }
+
+    private var allowBackgroundAgyPoll = false
 
     private func detectAllLLMRuntimes(_ c: SessionCounts) -> [DetectedLLMRuntime] {
         var list: [DetectedLLMRuntime] = []
@@ -2304,7 +2763,7 @@ public final class ProcessScanner {
         // Codex（只读本机；远程按设备独立展示）
         if c.codex > 0 || fm.fileExists(atPath: "\(home)/.codex/auth.json") {
             let q = codexSnapshot()
-            let allBuckets = readLocalCodex().buckets
+            let allBuckets = q.buckets
             list.append(DetectedLLMRuntime(
                 name: "Codex",
                 isRunning: c.codex > 0,
@@ -2317,9 +2776,13 @@ public final class ProcessScanner {
             ))
         }
 
-        // Gemini / Antigravity（双池，独占整行）
-        if c.agy > 0 || fm.fileExists(atPath: "\(home)/.gemini/antigravity-cli") {
-            let q = readGeminiQuota()
+        // Gemini / Antigravity（双池：Gemini 原生池 + 三方 Claude/GPT 池）
+        if c.agy > 0
+            || fm.fileExists(atPath: "\(home)/.gemini/antigravity-cli")
+            || fm.fileExists(atPath: "\(home)/.gemini/antigravity")
+            || fm.fileExists(atPath: "\(home)/.config/vibedeck/agy-quota.json")
+            || fm.fileExists(atPath: "\(home)/.config/vibegauge/agy-quota.json") {
+            let q = readGeminiQuota(allowBackgroundPoll: allowBackgroundAgyPoll)
             let hasAny = q.native5h != nil || q.nativeW != nil || q.tp5h != nil || q.tpW != nil
             list.append(DetectedLLMRuntime(
                 name: "Gemini", isRunning: c.agy > 0, tier: getGeminiTier(hasQuota: hasAny), detail: "\(c.agy) 会话",
@@ -2327,7 +2790,7 @@ public final class ProcessScanner {
                 secondaryPoolName: "三方", secondaryFiveHour: q.tp5h, secondarySevenDay: q.tpW,
                 isFullWidth: hasAny,
                 quotaSubtitle: L("Antigravity · 无额度数据（状态栏还没写入）", "Antigravity · no quota data (statusline has not written it yet)"),
-                platformDetail: geminiDetail(c)
+                platformDetail: geminiDetail(c, quota: q)
             ))
         }
 
@@ -2405,18 +2868,25 @@ public final class ProcessScanner {
 
     // MARK: Token 遥测（增量解析，requestId 去重）
 
-    private func parseAssistantLine(_ line: Substring, retainSince: TimeInterval? = nil,
+    private static let assistantTypeMarker = Data("\"type\":\"assistant\"".utf8)
+    private static let usageColonMarker = Data("\"usage\":".utf8)
+    private static let timestampPrefixMarker = Data("\"timestamp\":\"".utf8)
+    private static let codexUsageMarkers = ["\"token_count\"", "\"turn_context\"", "\"token_usage_record\"", "\"thread_settings_applied\""].map { Data($0.utf8) }
+    private static let responseItemMarker = Data("\"type\":\"response_item\"".utf8)
+
+    private func parseAssistantData(_ lineSlice: Data.SubSequence, retainSince: TimeInterval? = nil,
                                     allowedDates: Set<String>? = nil) -> InteractionRecord? {
-        // The cheap substrings reject user/tool lines before any date or JSON work.
-        guard line.contains("\"type\":\"assistant\""), line.contains("\"usage\":"),
-              !(allowedDates.map { !Self.hasRetainedTimestamp(line, allowedDates: $0) } ?? false),
-              let data = line.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        // Reject user/tool lines on raw UTF-8 bytes before any String or JSON allocation.
+        guard lineSlice.range(of: Self.usageColonMarker) != nil,
+              lineSlice.range(of: Self.assistantTypeMarker) != nil,
+              !(allowedDates.map { !Self.hasRetainedTimestampBytes(lineSlice, allowedDates: $0) } ?? false),
+              let json = (try? JSONSerialization.jsonObject(with: Data(lineSlice))) as? [String: Any],
               let msg = json["message"] as? [String: Any],
               let usage = msg["usage"] as? [String: Any] else { return nil }
         let model = msg["model"] as? String ?? ""
         if model.contains("synthetic") || json["isApiErrorMessage"] as? Bool == true { return nil }
-        if let retainSince, let stamp = json["timestamp"] as? String, let parsed = parseISO(stamp), parsed < retainSince {
+        let ts = parseISO(json["timestamp"] as? String)
+        if let retainSince, let ts, ts < retainSince {
             return nil
         }
         let id = (json["requestId"] as? String) ?? (msg["id"] as? String) ?? (json["uuid"] as? String) ?? UUID().uuidString
@@ -2426,16 +2896,18 @@ public final class ProcessScanner {
         let out = usage["output_tokens"] as? Int ?? 0
         let thinking = (usage["output_tokens_details"] as? [String: Any])?["thinking_tokens"] as? Int ?? 0
         return InteractionRecord(
-            id: id, model: model, timestamp: parseISO(json["timestamp"] as? String) ?? 0,
+            id: id, model: model, timestamp: ts ?? 0,
             contextTokens: inp + cRead + cCreate, cacheReadTokens: cRead, outputTokens: out, thinkingTokens: thinking
         )
     }
 
     /// A cheap reject for old fork-copy lines: assistant rows always carry an ISO timestamp. Rows without one
     /// still go through the full parser so the mtime fallback keeps its old behaviour.
-    private static func hasRetainedTimestamp(_ line: Substring, allowedDates: Set<String>) -> Bool {
-        guard let marker = line.range(of: "\"timestamp\":\"") else { return true }
-        return allowedDates.contains(String(line[marker.upperBound...].prefix(10)))
+    private static func hasRetainedTimestampBytes(_ lineSlice: Data.SubSequence, allowedDates: Set<String>) -> Bool {
+        guard let marker = lineSlice.range(of: Self.timestampPrefixMarker) else { return true }
+        let rest = lineSlice[marker.upperBound...]
+        guard rest.count >= 10 else { return true }
+        return allowedDates.contains(String(decoding: rest.prefix(10), as: UTF8.self))
     }
 
     /// jsonl 是 append-only：只解析上次 offset 之后新增的完整行；文件变小则整体重解析
@@ -2468,11 +2940,9 @@ public final class ProcessScanner {
             }
             let complete = buffer[..<lastNL]
             let consumed = UInt64(complete.count + 1)
-            for lineSlice in complete.split(separator: 0x0A, omittingEmptySubsequences: true) {
+            for lineSlice in complete.split(separator: 0x0A, omittingEmptySubsequences: true) where !lineSlice.isEmpty {
                 autoreleasepool {
-                    let line = String(decoding: lineSlice, as: UTF8.self)
-                    guard !line.isEmpty else { return }
-                    if var rec = parseAssistantLine(line[...], retainSince: retainSince, allowedDates: allowedDates) {
+                    if var rec = parseAssistantData(lineSlice, retainSince: retainSince, allowedDates: allowedDates) {
                         if rec.timestamp == 0 { rec.timestamp = mtime }
                         // 同 requestId 流式分块会写多行，取 token 最多的那条（与历史统计口径一致）
                         if let old = state.turns[rec.id],
@@ -2720,9 +3190,9 @@ public final class ProcessScanner {
         let data = fh.readDataToEndOfFile()
         guard let lastNL = data.lastIndex(of: 0x0A) else { codexToday[path] = st; return st.usage }
         let chunk = data[data.startIndex...lastNL]
-        let markers = ["\"token_count\"", "\"turn_context\"", "\"token_usage_record\"", "\"thread_settings_applied\""].map { Data($0.utf8) }
         for line in chunk.split(separator: 0x0A) {
-            guard markers.contains(where: { line.range(of: $0) != nil }),
+            if line.count > 8192, line.prefix(256).range(of: Self.responseItemMarker) != nil { continue }
+            guard Self.codexUsageMarkers.contains(where: { line.range(of: $0) != nil }),
                   let j = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
                   let payload = j["payload"] as? [String: Any] else { continue }
             let type = j["type"] as? String ?? ""
@@ -2771,11 +3241,188 @@ public final class ProcessScanner {
         return u
     }
 
+    private struct AgyFileState {
+        var day: String
+        var mtime: TimeInterval
+        var walMtime: TimeInterval
+        var size: UInt64
+        var usage: CLIUsage
+    }
+    private var agyToday: [String: AgyFileState] = [:]
+    private var agyFileList: (at: TimeInterval, files: [(path: String, mtime: TimeInterval)]) = (0, [])
+
+    /// Decodes a completed model step (`step_type = 15, status = 3`) protobuf blob from agy's `steps` table:
+    /// field 1 = google.protobuf.Timestamp (field 1 = seconds), field 9 = usage (2 = input, 3 = output, 4 = cacheWrite, 5 = cacheRead, 9 = thinking).
+    public static func decodeAgyStepMetadata(_ bytes: UnsafeRawBufferPointer) -> (timestamp: TimeInterval, input: Int64, output: Int64, cacheWrite: Int64, cacheRead: Int64, thinking: Int64)? {
+        func readVarint(_ buf: UnsafeRawBufferPointer, at index: inout Int, end: Int) -> UInt64? {
+            var value: UInt64 = 0
+            var shift: UInt64 = 0
+            while index < end && shift < 64 {
+                let byte = buf[index]
+                index += 1
+                value |= UInt64(byte & 0x7F) << shift
+                if (byte & 0x80) == 0 { return value }
+                shift += 7
+            }
+            return nil
+        }
+        var ts: TimeInterval = 0
+        var inp: Int64 = 0, out: Int64 = 0, cWrite: Int64 = 0, cRead: Int64 = 0, think: Int64 = 0
+        var hasUsage = false
+        var pos = 0
+        let end = bytes.count
+        while pos < end {
+            guard let tag = readVarint(bytes, at: &pos, end: end), tag >= 8 else { return nil }
+            let field = tag >> 3
+            let wire = tag & 7
+            switch wire {
+            case 0:
+                guard readVarint(bytes, at: &pos, end: end) != nil else { return nil }
+            case 1:
+                pos += 8
+                if pos > end { return nil }
+            case 5:
+                pos += 4
+                if pos > end { return nil }
+            case 2:
+                guard let lenU64 = readVarint(bytes, at: &pos, end: end),
+                      lenU64 <= UInt64(end - pos) else { return nil }
+                let subEnd = pos + Int(lenU64)
+                if field == 1 {
+                    var subPos = pos
+                    while subPos < subEnd {
+                        guard let sTag = readVarint(bytes, at: &subPos, end: subEnd) else { break }
+                        let sField = sTag >> 3, sWire = sTag & 7
+                        if sWire == 0, let sVal = readVarint(bytes, at: &subPos, end: subEnd) {
+                            if sField == 1 && ts == 0 { ts = TimeInterval(sVal) }
+                        } else if sWire == 2, let sLen = readVarint(bytes, at: &subPos, end: subEnd), sLen <= UInt64(subEnd - subPos) {
+                            subPos += Int(sLen)
+                        } else if sWire == 1 || sWire == 5 {
+                            subPos += (sWire == 1 ? 8 : 4)
+                        } else { break }
+                    }
+                } else if field == 9 {
+                    var subPos = pos
+                    while subPos < subEnd {
+                        guard let uTag = readVarint(bytes, at: &subPos, end: subEnd) else { break }
+                        let uField = uTag >> 3, uWire = uTag & 7
+                        if uWire == 0, let uVal = readVarint(bytes, at: &subPos, end: subEnd) {
+                            let v = Int64(clamping: uVal)
+                            switch uField {
+                            case 2: inp = max(0, v); hasUsage = true
+                            case 3: out = max(0, v); hasUsage = true
+                            case 4: cWrite = max(0, v); hasUsage = true
+                            case 5: cRead = max(0, v); hasUsage = true
+                            case 9: think = max(0, v); hasUsage = true
+                            default: break
+                            }
+                        } else if uWire == 2, let uLen = readVarint(bytes, at: &subPos, end: subEnd), uLen <= UInt64(subEnd - subPos) {
+                            subPos += Int(uLen)
+                        } else if uWire == 1 || uWire == 5 {
+                            subPos += (uWire == 1 ? 8 : 4)
+                        } else { break }
+                    }
+                }
+                pos = subEnd
+            default:
+                return nil
+            }
+        }
+        guard hasUsage, (inp + out + cWrite + cRead + think) > 0 else { return nil }
+        return (ts, inp, out, cWrite, cRead, think)
+    }
+
+    private func agyHotFiles(startOfToday: TimeInterval) -> [String] {
+        let now = Date().timeIntervalSince1970
+        let fm = FileManager.default
+        if now - agyFileList.at > 60 {
+            var files: [(String, TimeInterval)] = []
+            for root in ["\(home)/.gemini/antigravity-cli/conversations", "\(home)/.gemini/antigravity/conversations"] {
+                guard let names = try? fm.contentsOfDirectory(atPath: root) else { continue }
+                for name in names where name.hasSuffix(".db") {
+                    let path = "\(root)/\(name)"
+                    let mt = max(vgFileStat(path)?.mtime ?? 0, vgFileStat(path + "-wal")?.mtime ?? 0)
+                    files.append((path, mt))
+                }
+            }
+            agyFileList = (now, files)
+        }
+        return agyFileList.files.compactMap { item in
+            guard item.mtime >= startOfToday - 86400 else { return nil }
+            let mt = max(vgFileStat(item.path)?.mtime ?? 0, vgFileStat(item.path + "-wal")?.mtime ?? 0)
+            return mt >= startOfToday ? item.path : nil
+        }
+    }
+
+    private func agyUsageToday(startOfToday: TimeInterval) -> CLIUsage {
+        var total = CLIUsage(name: "Gemini")
+        let day = UsageHistory.dayKey(timestamp: startOfToday + 1)
+        let hot = agyHotFiles(startOfToday: startOfToday)
+        for path in hot {
+            guard let probe = vgFileStat(path) else { continue }
+            let walProbe = vgFileStat(path + "-wal")
+            let walMtime = walProbe?.mtime ?? 0
+            let size = probe.size + (walProbe?.size ?? 0)
+            if let cached = agyToday[path], cached.day == day, cached.mtime == probe.mtime,
+               cached.walMtime == walMtime, cached.size == size {
+                total.ctx += cached.usage.ctx
+                total.cacheRead += cached.usage.cacheRead
+                total.out += cached.usage.out
+                total.think += cached.usage.think
+                total.requests += cached.usage.requests
+                continue
+            }
+            var fileUsage = CLIUsage(name: "Gemini")
+            var db: OpaquePointer?
+            let hasWal = walProbe != nil || vgFileStat(path + "-shm") != nil
+            let openTarget = hasWal ? path : "file:\(path)?immutable=1"
+            let flags = hasWal ? SQLITE_OPEN_READONLY : (SQLITE_OPEN_READONLY | SQLITE_OPEN_URI)
+            if sqlite3_open_v2(openTarget, &db, flags, nil) == SQLITE_OK, let handle = db {
+                if hasWal { sqlite3_busy_timeout(handle, 500) }
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(handle, "SELECT metadata FROM steps WHERE step_type = 15 AND status = 3", -1, &stmt, nil) == SQLITE_OK, let prepared = stmt {
+                    let fallbackTS = max(probe.mtime, walMtime)
+                    while sqlite3_step(prepared) == SQLITE_ROW {
+                        let byteCount = Int(sqlite3_column_bytes(prepared, 0))
+                        guard byteCount > 0, let rawPtr = sqlite3_column_blob(prepared, 0) else { continue }
+                        let buf = UnsafeRawBufferPointer(start: rawPtr, count: byteCount)
+                        guard let parsed = Self.decodeAgyStepMetadata(buf) else { continue }
+                        let stepTS = parsed.timestamp > 0 ? parsed.timestamp : fallbackTS
+                        guard stepTS >= startOfToday else { continue }
+                        fileUsage.ctx += parsed.input + parsed.cacheRead + parsed.cacheWrite
+                        fileUsage.cacheRead += parsed.cacheRead
+                        fileUsage.out += parsed.output + parsed.thinking
+                        fileUsage.think += parsed.thinking
+                        fileUsage.requests += 1
+                    }
+                    sqlite3_finalize(prepared)
+                }
+                sqlite3_close(handle)
+            } else if let db {
+                sqlite3_close(db)
+            }
+            agyToday[path] = AgyFileState(day: day, mtime: probe.mtime, walMtime: walMtime, size: size, usage: fileUsage)
+            total.ctx += fileUsage.ctx
+            total.cacheRead += fileUsage.cacheRead
+            total.out += fileUsage.out
+            total.think += fileUsage.think
+            total.requests += fileUsage.requests
+        }
+        let keep = Set(hot)
+        agyToday = agyToday.filter { keep.contains($0.key) }
+        if !total.hasTokens { total.note = L("今日无调用", "No requests today") }
+        return total
+    }
+
     public func scanCLIUsage(claude: TokenStats) -> [CLIUsage] {
         lock.lock(); defer { lock.unlock() }
         let startOfToday = Calendar.current.startOfDay(for: Date()).timeIntervalSince1970
         let fm = FileManager.default
         var inputs = codexHotFiles(startOfToday: startOfToday).compactMap(LogFileStamp.read)
+        for agyPath in agyHotFiles(startOfToday: startOfToday) {
+            if let stamp = LogFileStamp.read(agyPath) { inputs.append(stamp) }
+            if let walStamp = LogFileStamp.read(agyPath + "-wal") { inputs.append(walStamp) }
+        }
         let grok = "\(home)/.grok/sessions"
         for dir in (try? fm.contentsOfDirectory(atPath: grok)) ?? [] {
             for sub in (try? fm.contentsOfDirectory(atPath: "\(grok)/\(dir)")) ?? [] {
@@ -2792,8 +3439,7 @@ public final class ProcessScanner {
         claudeRow.think = claude.todayThinking
         if !claudeRow.hasTokens { claudeRow.note = "今日无调用" }
 
-        var gemini = CLIUsage(name: "Gemini")
-        gemini.note = "本地无 token 统计（额度见上）"      // conversations 是 SQLite，无 token 字段
+        let gemini = agyUsageToday(startOfToday: startOfToday)
 
         let rows = [claudeRow, codexUsageToday(startOfToday: startOfToday), grokUsageToday(startOfToday: startOfToday), gemini]
         cliCache = (startOfToday, claude, inputs, rows)

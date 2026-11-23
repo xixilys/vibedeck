@@ -11,11 +11,13 @@ enum MenuBarPet {
 
     /// Seconds per animation frame for a CPU load (0–100). Idle → nil (sitting).
     static func frameInterval(cpu: Double) -> TimeInterval? {
-        guard cpu.isFinite, cpu >= 12 else { return nil }
-        // 12% → 0.32 s per frame, 100% → 0.12 s: a lazy trot up to a sprint. Faster than ~8 fps costs the
-        // menu bar (every frame is re-snapshotted for each display) more than it adds.
-        let t = min(1, (cpu - 12) / 88)
-        return 0.32 - 0.20 * t
+        guard cpu.isFinite, cpu >= 15 else { return nil }
+        // Quantized cadences keep the timer stable across small CPU fluctuations and reduce NSStatusItem
+        // replicant snapshot churn on all connected displays.
+        if cpu < 35 { return 0.36 }
+        if cpu < 60 { return 0.28 }
+        if cpu < 85 { return 0.20 }
+        return 0.15
     }
 
     private static var cache: [String: NSImage] = [:]
@@ -230,9 +232,9 @@ final class MenuBarPetAnimator {
 
     private func schedule() {
         timer?.invalidate()
-        let step = interval ?? 0.5
+        let step = interval ?? 5.0
         let t = Timer(timeInterval: step, repeats: true) { [weak self] _ in self?.tick() }
-        t.tolerance = step * 0.2
+        t.tolerance = step * 0.25
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }
@@ -242,9 +244,13 @@ final class MenuBarPetAnimator {
             frame = (frame + 1) % 4
             render(.run(frame))
         } else {
-            // Sitting: blink for one tick roughly every 4–6 seconds.
+            // Sitting: blink once every 5s without waking the main runloop every 0.5s.
             sitTicks += 1
-            if sitTicks % 10 == 0 { render(.blink) } else if sitTicks % 10 == 1 { render(.sit) }
+            render(.blink)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self, self.interval == nil, !self.paused else { return }
+                self.render(.sit)
+            }
         }
     }
 

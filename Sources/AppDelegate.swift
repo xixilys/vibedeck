@@ -36,6 +36,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var pendingPanelHeight: CGFloat?
     private var pet: MenuBarPetAnimator?
     private var petSample: AnyCancellable?
+    private var notchMergeObserver: AnyCancellable?
     private var petAlert = false
     private var petLabel: String?
     private weak var hostingView: SwipeHostingView<DashboardView>?
@@ -113,6 +114,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         DispatchQueue.global(qos: .utility).async { _ = PricingCatalog.builtin }
         UsageHistory.shared.start()
         NerfDetector.shared.start()
+        OrcaMonitor.shared.start()
+        NotchHUDController.shared.start { [weak self] in
+            self?.showPanelFromNotch()
+        }
+        syncStandaloneStatusItemVisibility()
+        notchMergeObserver = NotchConfig.shared.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async { self?.syncStandaloneStatusItemVisibility() }
+            }
         ExchangeRates.shared.refreshIfNeeded()
         autoSyncPricesIfStale()
         DispatchQueue.global(qos: .utility).async { ProxyManager.shared.syncIfInstalled() }   // 包里脚本更新了就热替换
@@ -211,8 +222,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let button = statusItem.button {
             pet = MenuBarPetAnimator(button: button)
             // The pup's pace follows every CPU sample, not just the slower scan cadence.
-            petSample = SystemMonitor.shared.$latest.receive(on: DispatchQueue.main).sink { [weak self] sample in
-                guard let self, let cpu = sample.cpu else { return }
+            petSample = SystemMonitor.shared.cpuSample.receive(on: DispatchQueue.main).sink { [weak self] cpu in
+                guard let self, !NotchConfig.shared.shouldHideStandaloneDogIcon else { return }
                 self.pet?.update(cpu: cpu * 100, alert: self.petAlert, label: self.petLabel)
             }
         }
@@ -221,18 +232,48 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         panelPopover.delegate = self
     }
 
+    private func syncStandaloneStatusItemVisibility() {
+        guard let item = statusItem else { return }
+        let hideDog = NotchConfig.shared.shouldHideStandaloneDogIcon
+        if item.isVisible == hideDog {
+            item.isVisible = !hideDog
+        }
+        pet?.setPaused(hideDog || isPanelOpen)
+    }
+
     @objc private func togglePanel(_ sender: Any?) {
         if panelPopover.isShown { closePanel() }
         else { showPanel() }
     }
 
+    func showPanelFromNotch() {
+        if panelPopover.isShown {
+            closePanel()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            showPanel()
+        }
+    }
+
     private func showPanel() {
-        guard !panelPopover.isShown, let button = statusItem?.button else { return }
+        guard !panelPopover.isShown else { return }
+        let anchorButton: NSStatusBarButton?
+        let anchorBounds: NSRect
+        if !(statusItem?.isVisible ?? true),
+           let capButton = NotchHUDController.shared.menuBarAnchorButton {
+            anchorButton = capButton
+            anchorBounds = NotchHUDController.shared.menuBarVisibleAnchorRectInButton ?? capButton.bounds
+        } else {
+            anchorButton = statusItem?.button
+            anchorBounds = anchorButton?.bounds ?? .zero
+        }
+        guard let button = anchorButton else { return }
         let previous = NSWorkspace.shared.frontmostApplication
         previousPanelApplication = previous?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : previous
         restorePanelFocusOnClose = false
         isPanelOpen = true
         pet?.setPaused(true)
+        NotchHUDController.shared.setMainPopoverVisible(true)
         NetworkScanner.shared.setPanelVisible(true)
         SystemMonitor.shared.setVisible(true)
         ExternalDiskMonitor.shared.setPanelVisible(true)
@@ -240,7 +281,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let reused = canReusePanel()
         if !reused { buildPanel() }
         let built = CACurrentMediaTime()
-        panelPopover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        panelPopover.show(relativeTo: anchorBounds, of: button, preferredEdge: .minY)
         let shown = CACurrentMediaTime()
         guard panelPopover.isShown else { finishClosingPanel(); return }
         // Only a user opening the panel activates it. Background refreshes never take focus.
@@ -303,7 +344,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func finishClosingPanel() {
         guard isPanelOpen else { return }
         isPanelOpen = false
-        pet?.setPaused(false)
+        NotchHUDController.shared.setMainPopoverVisible(false)
+        pet?.setPaused(NotchConfig.shared.shouldHideStandaloneDogIcon)
         NetworkScanner.shared.setPanelVisible(false)
         SystemMonitor.shared.setVisible(false)
         ExternalDiskMonitor.shared.setPanelVisible(false)
@@ -458,22 +500,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// pressure signals only go to threshold notifications and the hover tooltip.
     private func renderStatusButton(report: ScanReport) {
         evaluateExitChanges()
-        guard let button = statusItem.button else { return }
-        let health = NerfDetector.shared.snapshot()
-        let alert = health.status == .alert
-        // Free memory appears beside the pup only when it is getting tight; the tooltip always has it.
-        petAlert = alert
-        petLabel = report.totalMemoryGB > 0 && report.freePercentage < 20 ? "\(report.freePercentage)%" : nil
-        pet?.update(cpu: (SystemMonitor.shared.latest.cpu ?? 0) * 100, alert: petAlert, label: petLabel)
-
+        NotchHUDController.shared.update(report: report)
         let signals = report.pressures
-        var tip = ["VibeDeck · 内存可用 \(report.freePercentage)%", "模型健康：\(health.status.label) · \(health.headline)"]
-        if let f = UsageHistory.shared.snapshot().forecast, f.hasData {
-            tip.append("今天 API 等价 \(Fmt.money(f.todaySoFar, f.currency))，预计 \(Fmt.money(f.todayProjected, f.currency))")
+        let health = NerfDetector.shared.snapshot()
+        if statusItem.isVisible, let button = statusItem.button {
+            let alert = health.status == .alert
+            // Free memory appears beside the pup only when it is getting tight; the tooltip always has it.
+            petAlert = alert
+            petLabel = report.totalMemoryGB > 0 && report.freePercentage < 20 ? "\(report.freePercentage)%" : nil
+            pet?.update(cpu: (SystemMonitor.shared.latest.cpu ?? 0) * 100, alert: petAlert, label: petLabel)
+
+            var tip = ["VibeDeck · 内存可用 \(report.freePercentage)%", "模型健康：\(health.status.label) · \(health.headline)"]
+            if let f = UsageHistory.shared.snapshot().forecast, f.hasData {
+                tip.append("今天 API 等价 \(Fmt.money(f.todaySoFar, f.currency))，预计 \(Fmt.money(f.todayProjected, f.currency))")
+            }
+            tip.append("—— 以下为已用 %（越高越紧）——")
+            let toolTip = (tip + signals.prefix(8).map { "\($0.short)  \($0.pct)%" + ($0.level > 0 ? "  ⚠︎" : "") }).joined(separator: "\n")
+            if button.toolTip != toolTip { button.toolTip = toolTip }
         }
-        tip.append("—— 以下为已用 %（越高越紧）——")
-        let toolTip = (tip + signals.prefix(8).map { "\($0.short)  \($0.pct)%" + ($0.level > 0 ? "  ⚠︎" : "") }).joined(separator: "\n")
-        if button.toolTip != toolTip { button.toolTip = toolTip }
         evaluateThresholds(signals)
         evaluateNerf(health)
     }
@@ -865,6 +909,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return SMAppService.mainApp.status == .enabled
         }
         return false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        notchMergeObserver?.cancel()
+        notchMergeObserver = nil
+        NotchHUDController.shared.stop()
+        OrcaMonitor.shared.stop()
     }
 
     @objc func quitAction() {

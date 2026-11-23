@@ -72,6 +72,11 @@ public final class UsageHistory {
             out += u.out; think += u.think; turns += 1
             models[record.model, default: ModelTotals()].add(u)
         }
+        mutating func add(usage u: ModelTotals, turns t: Int, model: String) {
+            ctx += u.ctx; cacheRead += u.cacheRead; cacheWrite += u.cacheWrite
+            out += u.out; think += u.think; turns += t
+            models[model, default: ModelTotals()].add(u)
+        }
         mutating func merge(_ other: Totals) {
             ctx += other.ctx; cacheRead += other.cacheRead; cacheWrite += other.cacheWrite
             out += other.out; think += other.think; turns += other.turns; sessions += other.sessions
@@ -210,6 +215,22 @@ public final class UsageHistory {
             }
             return key
         }
+        mutating func hour(_ timestamp: TimeInterval) -> Int {
+            var low = 0, high = days.count
+            while low < high {
+                let mid = (low + high) / 2
+                let entry = days[mid]
+                if timestamp < entry.start { high = mid }
+                else if timestamp >= entry.end { low = mid + 1 }
+                else {
+                    if entry.end - entry.start == 86400 {
+                        return max(0, min(23, Int((timestamp - entry.start) / 3600)))
+                    }
+                    break
+                }
+            }
+            return calendar.component(.hour, from: Date(timeIntervalSince1970: timestamp))
+        }
     }
 
     public static func codexLastTokenUsage(_ fields: [String: Int64]) -> ModelTotals {
@@ -264,8 +285,37 @@ public final class UsageHistory {
     }
 
     struct BilledCost: Codable, Equatable {
-        var value: Double
-        var currency: String
+        fileprivate final class Storage: @unchecked Sendable {
+            let value: Double
+            let currency: String
+            init(value: Double, currency: String) { self.value = value; self.currency = currency }
+        }
+        private var storage: Storage
+        var value: Double {
+            get { storage.value }
+            set { storage = Storage(value: newValue, currency: storage.currency) }
+        }
+        var currency: String {
+            get { storage.currency }
+            set { storage = Storage(value: storage.value, currency: newValue) }
+        }
+        init(value: Double, currency: String) {
+            self.storage = Storage(value: value, currency: currency)
+        }
+        private enum CodingKeys: String, CodingKey { case value, currency }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.init(value: try c.decode(Double.self, forKey: .value),
+                      currency: try c.decode(String.self, forKey: .currency))
+        }
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(value, forKey: .value)
+            try c.encode(currency, forKey: .currency)
+        }
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.storage === rhs.storage || (lhs.value == rhs.value && lhs.currency == rhs.currency)
+        }
     }
 
     /// 文件内同 requestId 取 token 最多的那条（流式分块会先写一个不完整的 usage），跨文件同理。
@@ -286,26 +336,301 @@ public final class UsageHistory {
         return existing.timing == nil && candidate.timing != nil
     }
 
-    /// Frozen accounting keeps tokens, request counts and pricing dimensions, never text or request IDs.
-    /// 7–35 day buckets retain exact time for the rolling 35-day forecast boundary; older ones coalesce by hour.
-    private struct FrozenBucket: Codable, Equatable {
+    public struct PackedRequestID: Hashable, Equatable, Sendable {
+        public var r0: UInt64 = 0
+        public var r1: UInt64 = 0
+        public var r2: UInt64 = 0
+        public var r3: UInt8 = 0
+        public var kind: UInt8 = 0
+
+        public var isEmpty: Bool { kind == 0 }
+
+        private static let lock = NSLock()
+        private static var fallbackToID: [String: UInt64] = [:]
+        private static var idToFallback: [String] = [""]
+
+        public init() {}
+
+        public init(r0: UInt64, r1: UInt64, r2: UInt64, r3: UInt8, kind: UInt8) {
+            self.r0 = r0; self.r1 = r1; self.r2 = r2; self.r3 = r3; self.kind = kind
+        }
+
+        public init(_ raw: String?) {
+            guard let raw, !raw.isEmpty else { self.init(); return }
+            self.init(substring: Substring(raw))
+        }
+
+        public init(substring raw: Substring) {
+            guard !raw.isEmpty else { return }
+            let utf8 = raw.utf8
+            let count = utf8.count
+            if (count == 37 || count == 55), raw.hasPrefix("resp_") {
+                var bytes = (
+                    UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
+                    UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
+                    UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
+                    UInt8(0)
+                )
+                let ok = withUnsafeMutableBytes(of: &bytes) { outBuf -> Bool in
+                    var idx = utf8.index(utf8.startIndex, offsetBy: 5)
+                    let pairs = (count - 5) >> 1
+                    for i in 0..<pairs {
+                        let hi = utf8[idx]
+                        utf8.formIndex(after: &idx)
+                        let lo = utf8[idx]
+                        utf8.formIndex(after: &idx)
+                        let h: UInt8
+                        if hi >= 0x30 && hi <= 0x39 { h = hi - 0x30 }
+                        else if hi >= 0x61 && hi <= 0x66 { h = hi - 0x61 + 10 }
+                        else { return false }
+                        let l: UInt8
+                        if lo >= 0x30 && lo <= 0x39 { l = lo - 0x30 }
+                        else if lo >= 0x61 && lo <= 0x66 { l = lo - 0x61 + 10 }
+                        else { return false }
+                        outBuf[i] = (h << 4) | l
+                    }
+                    return true
+                }
+                if ok {
+                    withUnsafeBytes(of: &bytes) { buf in
+                        self.r0 = buf.loadUnaligned(fromByteOffset: 0, as: UInt64.self)
+                        self.r1 = buf.loadUnaligned(fromByteOffset: 8, as: UInt64.self)
+                        if count == 55 {
+                            self.r2 = buf.loadUnaligned(fromByteOffset: 16, as: UInt64.self)
+                            self.r3 = buf[24]
+                            self.kind = 2
+                        } else {
+                            self.r2 = 0
+                            self.r3 = 0
+                            self.kind = 1
+                        }
+                    }
+                    return
+                }
+            }
+            let str = String(raw)
+            Self.lock.lock()
+            if let id = Self.fallbackToID[str] {
+                Self.lock.unlock()
+                self.r0 = id
+                self.kind = 3
+            } else {
+                let id = UInt64(Self.idToFallback.count)
+                Self.idToFallback.append(str)
+                Self.fallbackToID[str] = id
+                Self.lock.unlock()
+                self.r0 = id
+                self.kind = 3
+            }
+        }
+
+        public var stringValue: String? {
+            switch kind {
+            case 0:
+                return nil
+            case 1, 2:
+                let pairs = kind == 1 ? 16 : 25
+                let length = 5 + pairs * 2
+                var bytes = (r0, r1, r2, r3)
+                return withUnsafeBytes(of: &bytes) { src in
+                    String(unsafeUninitializedCapacity: length) { dst in
+                        dst[0] = 0x72 // 'r'
+                        dst[1] = 0x65 // 'e'
+                        dst[2] = 0x73 // 's'
+                        dst[3] = 0x70 // 'p'
+                        dst[4] = 0x5F // '_'
+                        for i in 0..<pairs {
+                            let b = src[i]
+                            dst[5 + i * 2] = UsageHistory.hexDigits[Int(b >> 4)]
+                            dst[6 + i * 2] = UsageHistory.hexDigits[Int(b & 0x0F)]
+                        }
+                        return length
+                    }
+                }
+            case 3:
+                Self.lock.lock()
+                let s = Self.idToFallback[Int(r0)]
+                Self.lock.unlock()
+                return s
+            default:
+                return nil
+            }
+        }
+    }
+
+    fileprivate struct BucketMeta: Hashable {
         var source: String
         var model: String
         var tier: String?
+        var account: AccountIdentity?
+    }
+    private static let metaLock = NSLock()
+    private static var metaToID: [BucketMeta: UInt32] = [BucketMeta(source: "", model: "", tier: nil, account: nil): 0]
+    private static var idToMeta: [BucketMeta] = [BucketMeta(source: "", model: "", tier: nil, account: nil)]
+    private static var metaStrings: [String: String] = ["": ""]
+
+    fileprivate static func internMeta(source: String, model: String, tier: String?, account: AccountIdentity?) -> UInt32 {
+        let probe = BucketMeta(source: source, model: model, tier: tier, account: account)
+        metaLock.lock()
+        if let id = metaToID[probe] {
+            metaLock.unlock()
+            return id
+        }
+        let s: String
+        if let existing = metaStrings[source] { s = existing } else { metaStrings[source] = source; s = source }
+        let m: String
+        if let existing = metaStrings[model] { m = existing } else { metaStrings[model] = model; m = model }
+        let t: String?
+        if let tier {
+            if let existing = metaStrings[tier] { t = existing } else { metaStrings[tier] = tier; t = tier }
+        } else { t = nil }
+        let canonical = BucketMeta(source: s, model: m, tier: t, account: account)
+        let id = UInt32(idToMeta.count)
+        idToMeta.append(canonical)
+        metaToID[canonical] = id
+        metaLock.unlock()
+        return id
+    }
+
+    fileprivate static func lookupMeta(_ id: UInt32) -> BucketMeta {
+        metaLock.lock()
+        let meta = idToMeta[Int(id)]
+        metaLock.unlock()
+        return meta
+    }
+
+    fileprivate static func snapshotMetas() -> [BucketMeta] {
+        metaLock.lock()
+        let copy = idToMeta
+        metaLock.unlock()
+        return copy
+    }
+
+    /// Frozen accounting keeps tokens, request counts and pricing dimensions, never text or request IDs.
+    /// 7–35 day buckets retain exact time for the rolling 35-day forecast boundary; older ones coalesce by hour.
+    private struct FrozenBucket: Codable, Equatable {
         var timestamp: TimeInterval
-        var peak: Bool
-        var longContext: Bool
         var usage = ModelTotals()
         var fresh: Int64 = 0
         var cw1h: Int64 = 0
-        var turns = 0
-        var cumulative = 0
         var minContext: Int64
         var maxContext: Int64
-        var account: AccountIdentity? = nil
-        // Retain genuine IDs for known accounts so exact cross-device dedup survives compaction.
-        var exactRequestID: String? = nil
         var billed: BilledCost? = nil
+        private var req0: UInt64 = 0
+        private var req1: UInt64 = 0
+        private var req2: UInt64 = 0
+        private var req3: UInt8 = 0
+        private var reqKind: UInt8 = 0
+        var peak: Bool
+        var longContext: Bool
+        fileprivate var metaID: UInt32
+        private var rawTurns: Int32 = 0
+        private var rawCumulative: Int32 = 0
+
+        var packedRequestID: PackedRequestID {
+            @inline(__always) get { PackedRequestID(r0: req0, r1: req1, r2: req2, r3: req3, kind: reqKind) }
+            @inline(__always) set { req0 = newValue.r0; req1 = newValue.r1; req2 = newValue.r2; req3 = newValue.r3; reqKind = newValue.kind }
+        }
+        var hasExactRequestID: Bool { @inline(__always) get { reqKind != 0 } }
+        var exactRequestID: String? {
+            get { packedRequestID.stringValue }
+            set { packedRequestID = PackedRequestID(newValue) }
+        }
+        var source: String {
+            get { UsageHistory.lookupMeta(metaID).source }
+            set {
+                let m = UsageHistory.lookupMeta(metaID)
+                metaID = UsageHistory.internMeta(source: newValue, model: m.model, tier: m.tier, account: m.account)
+            }
+        }
+        var model: String {
+            get { UsageHistory.lookupMeta(metaID).model }
+            set {
+                let m = UsageHistory.lookupMeta(metaID)
+                metaID = UsageHistory.internMeta(source: m.source, model: newValue, tier: m.tier, account: m.account)
+            }
+        }
+        var tier: String? {
+            get { UsageHistory.lookupMeta(metaID).tier }
+            set {
+                let m = UsageHistory.lookupMeta(metaID)
+                metaID = UsageHistory.internMeta(source: m.source, model: m.model, tier: newValue, account: m.account)
+            }
+        }
+        var account: AccountIdentity? {
+            get { UsageHistory.lookupMeta(metaID).account }
+            set {
+                let m = UsageHistory.lookupMeta(metaID)
+                metaID = UsageHistory.internMeta(source: m.source, model: m.model, tier: m.tier, account: newValue)
+            }
+        }
+        var turns: Int {
+            get { Int(rawTurns) }
+            set { rawTurns = Int32(clamping: newValue) }
+        }
+        var cumulative: Int {
+            get { Int(rawCumulative) }
+            set { rawCumulative = Int32(clamping: newValue) }
+        }
+
+        init(metaID: UInt32, timestamp: TimeInterval, peak: Bool, longContext: Bool,
+             usage: ModelTotals = ModelTotals(), fresh: Int64 = 0, cw1h: Int64 = 0, turns: Int = 0, cumulative: Int = 0,
+             minContext: Int64, maxContext: Int64, packedRequestID: PackedRequestID = PackedRequestID(),
+             billed: BilledCost? = nil) {
+            self.timestamp = timestamp; self.usage = usage; self.fresh = fresh; self.cw1h = cw1h
+            self.minContext = minContext; self.maxContext = maxContext; self.billed = billed
+            self.req0 = packedRequestID.r0; self.req1 = packedRequestID.r1; self.req2 = packedRequestID.r2
+            self.req3 = packedRequestID.r3; self.reqKind = packedRequestID.kind
+            self.peak = peak; self.longContext = longContext; self.metaID = metaID
+            self.rawTurns = Int32(clamping: turns); self.rawCumulative = Int32(clamping: cumulative)
+        }
+
+        init(source: String, model: String, tier: String? = nil, timestamp: TimeInterval, peak: Bool, longContext: Bool,
+             usage: ModelTotals = ModelTotals(), fresh: Int64 = 0, cw1h: Int64 = 0, turns: Int = 0, cumulative: Int = 0,
+             minContext: Int64, maxContext: Int64, account: AccountIdentity? = nil, exactRequestID: String? = nil,
+             billed: BilledCost? = nil) {
+            let metaID = UsageHistory.internMeta(source: source, model: model, tier: tier, account: account)
+            self.init(metaID: metaID, timestamp: timestamp, peak: peak, longContext: longContext, usage: usage,
+                      fresh: fresh, cw1h: cw1h, turns: turns, cumulative: cumulative, minContext: minContext,
+                      maxContext: maxContext, packedRequestID: PackedRequestID(exactRequestID), billed: billed)
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case source, model, tier, timestamp, peak, longContext, usage, fresh, cw1h, turns, cumulative
+            case minContext, maxContext, account, exactRequestID, billed
+        }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.init(source: try c.decode(String.self, forKey: .source),
+                      model: try c.decode(String.self, forKey: .model),
+                      tier: try c.decodeIfPresent(String.self, forKey: .tier),
+                      timestamp: try c.decode(TimeInterval.self, forKey: .timestamp),
+                      peak: try c.decode(Bool.self, forKey: .peak),
+                      longContext: try c.decode(Bool.self, forKey: .longContext),
+                      usage: try c.decodeIfPresent(ModelTotals.self, forKey: .usage) ?? ModelTotals(),
+                      fresh: try c.decodeIfPresent(Int64.self, forKey: .fresh) ?? 0,
+                      cw1h: try c.decodeIfPresent(Int64.self, forKey: .cw1h) ?? 0,
+                      turns: try c.decodeIfPresent(Int.self, forKey: .turns) ?? 0,
+                      cumulative: try c.decodeIfPresent(Int.self, forKey: .cumulative) ?? 0,
+                      minContext: try c.decode(Int64.self, forKey: .minContext),
+                      maxContext: try c.decode(Int64.self, forKey: .maxContext),
+                      account: try c.decodeIfPresent(AccountIdentity.self, forKey: .account),
+                      exactRequestID: try c.decodeIfPresent(String.self, forKey: .exactRequestID),
+                      billed: try c.decodeIfPresent(BilledCost.self, forKey: .billed))
+        }
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            let meta = UsageHistory.lookupMeta(metaID)
+            try c.encode(meta.source, forKey: .source); try c.encode(meta.model, forKey: .model)
+            try c.encodeIfPresent(meta.tier, forKey: .tier); try c.encode(timestamp, forKey: .timestamp)
+            try c.encode(peak, forKey: .peak); try c.encode(longContext, forKey: .longContext)
+            try c.encode(usage, forKey: .usage); try c.encode(fresh, forKey: .fresh); try c.encode(cw1h, forKey: .cw1h)
+            try c.encode(turns, forKey: .turns); try c.encode(cumulative, forKey: .cumulative)
+            try c.encode(minContext, forKey: .minContext); try c.encode(maxContext, forKey: .maxContext)
+            try c.encodeIfPresent(meta.account, forKey: .account)
+            try c.encodeIfPresent(exactRequestID, forKey: .exactRequestID)
+            try c.encodeIfPresent(billed, forKey: .billed)
+        }
     }
 
     private static let legacyCacheEncoding = CodingUserInfoKey(rawValue: "historyLegacyJSON")!
@@ -336,6 +661,7 @@ public final class UsageHistory {
         static func frozen(_ buckets: [FrozenBucket]) -> PackedRows {
             var strings: [String] = [], indices: [String: UInt64] = [:], data = Data()
             data.reserveCapacity(buckets.count * 18 * 8)
+            let metas = UsageHistory.snapshotMetas()
             func text(_ s: String?) -> UInt64 {
                 guard let s else { return 0 }
                 if let i = indices[s] { return i }
@@ -343,7 +669,8 @@ public final class UsageHistory {
             }
             func word(_ n: UInt64) { var x = n.littleEndian; withUnsafeBytes(of: &x) { data.append(contentsOf: $0) } }
             for b in buckets {
-                for x in [text(b.source), text(b.model), text(b.tier), b.timestamp.bitPattern, b.peak ? 1 : 0, b.longContext ? 1 : 0,
+                let m = Int(b.metaID) < metas.count ? metas[Int(b.metaID)] : UsageHistory.lookupMeta(b.metaID)
+                for x in [text(m.source), text(m.model), text(m.tier), b.timestamp.bitPattern, b.peak ? 1 : 0, b.longContext ? 1 : 0,
                           UInt64(bitPattern: b.usage.ctx), UInt64(bitPattern: b.usage.cacheRead), UInt64(bitPattern: b.usage.cacheWrite),
                           UInt64(bitPattern: b.usage.out), UInt64(bitPattern: b.usage.think), UInt64(bitPattern: b.fresh), UInt64(bitPattern: b.cw1h),
                           UInt64(b.turns), UInt64(b.cumulative), UInt64(bitPattern: b.minContext), UInt64(bitPattern: b.maxContext)] { word(x) }
@@ -353,6 +680,7 @@ public final class UsageHistory {
         func records() throws -> [String: Record] {
             let width = 13 * 8
             guard rows.count % width == 0 else { throw CocoaError(.fileReadCorruptFile) }
+            guard !rows.isEmpty else { return [:] }
             var result: [String: Record] = [:]
             result.reserveCapacity(rows.count / width)
             try rows.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
@@ -378,8 +706,10 @@ public final class UsageHistory {
         func frozen() throws -> [FrozenBucket] {
             let width = 17 * 8
             guard rows.count % width == 0 else { throw CocoaError(.fileReadCorruptFile) }
+            guard !rows.isEmpty else { return [] }
             var result: [FrozenBucket] = []
             result.reserveCapacity(rows.count / width)
+            var localMetaCache: [UInt64: UInt32] = [:]
             try rows.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
                 func word(_ row: Int, _ column: Int) -> UInt64 { UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: row + column * 8, as: UInt64.self)) }
                 func text(_ x: UInt64) throws -> String? {
@@ -387,13 +717,30 @@ public final class UsageHistory {
                     return x == 0 ? nil : strings[Int(x - 1)]
                 }
                 for row in stride(from: 0, to: rows.count, by: width) {
-                    guard let source = try text(word(row, 0)), let model = try text(word(row, 1)), word(row, 4) <= 1, word(row, 5) <= 1,
+                    let w0 = word(row, 0), w1 = word(row, 1), w2 = word(row, 2)
+                    guard w0 > 0, w0 <= UInt64(strings.count), w1 > 0, w1 <= UInt64(strings.count), w2 <= UInt64(strings.count),
+                          word(row, 4) <= 1, word(row, 5) <= 1,
                           word(row, 13) <= UInt64(Int.max), word(row, 14) <= UInt64(Int.max) else { throw CocoaError(.fileReadCorruptFile) }
                     let timestamp = TimeInterval(bitPattern: word(row, 3))
                     guard timestamp.isFinite else { throw CocoaError(.fileReadCorruptFile) }
+                    let metaID: UInt32
+                    if w0 < 0x10000, w1 < 0x10000, w2 < 0x10000 {
+                        let key = (w0 << 32) | (w1 << 16) | w2
+                        if let cached = localMetaCache[key] {
+                            metaID = cached
+                        } else {
+                            let id = UsageHistory.internMeta(source: strings[Int(w0 - 1)], model: strings[Int(w1 - 1)],
+                                                             tier: w2 == 0 ? nil : strings[Int(w2 - 1)], account: nil)
+                            localMetaCache[key] = id
+                            metaID = id
+                        }
+                    } else {
+                        metaID = UsageHistory.internMeta(source: strings[Int(w0 - 1)], model: strings[Int(w1 - 1)],
+                                                         tier: w2 == 0 ? nil : strings[Int(w2 - 1)], account: nil)
+                    }
                     let usage = ModelTotals(ctx: Int64(bitPattern: word(row, 6)), cacheRead: Int64(bitPattern: word(row, 7)),
                                             cacheWrite: Int64(bitPattern: word(row, 8)), out: Int64(bitPattern: word(row, 9)), think: Int64(bitPattern: word(row, 10)))
-                    result.append(FrozenBucket(source: source, model: model, tier: try text(word(row, 2)), timestamp: timestamp,
+                    result.append(FrozenBucket(metaID: metaID, timestamp: timestamp,
                                                peak: word(row, 4) == 1, longContext: word(row, 5) == 1, usage: usage,
                                                fresh: Int64(bitPattern: word(row, 11)), cw1h: Int64(bitPattern: word(row, 12)), turns: Int(word(row, 13)),
                                                cumulative: Int(word(row, 14)), minContext: Int64(bitPattern: word(row, 15)), maxContext: Int64(bitPattern: word(row, 16))))
@@ -401,6 +748,13 @@ public final class UsageHistory {
             }
             return result
         }
+    }
+
+    private struct DynamicStringKey: CodingKey {
+        var stringValue: String
+        var intValue: Int? { nil }
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { self.stringValue = String(intValue) }
     }
 
     private struct FileState: Codable, Equatable {
@@ -490,18 +844,191 @@ public final class UsageHistory {
             else { records = try c.decodeIfPresent([String: Record].self, forKey: .records) ?? [:] }
             if let packed = try c.decodeIfPresent(PackedRows.self, forKey: .frozenPacked) { frozen = try packed.frozen() }
             else { frozen = try c.decodeIfPresent([FrozenBucket].self, forKey: .frozen) }
-            for (id, timing) in try c.decodeIfPresent([String: PerformanceTiming].self, forKey: .timings) ?? [:] { records[id]?.timing = timing }
-            for (id, identity) in try c.decodeIfPresent([String: AccountIdentity].self, forKey: .recordAccounts) ?? [:] { records[id]?.account = identity }
-            for (index, identity) in try c.decodeIfPresent([String: AccountIdentity].self, forKey: .frozenAccounts) ?? [:] {
-                if let i = Int(index), frozen?.indices.contains(i) == true { frozen?[i].account = identity }
+            if c.contains(.timings), let nested = try? c.nestedContainer(keyedBy: DynamicStringKey.self, forKey: .timings) {
+                for k in nested.allKeys { records[k.stringValue]?.timing = try nested.decode(PerformanceTiming.self, forKey: k) }
             }
-            for (index, id) in try c.decodeIfPresent([String: String].self, forKey: .frozenRequestIDs) ?? [:] {
-                if let i = Int(index), frozen?.indices.contains(i) == true { frozen?[i].exactRequestID = id }
+            if c.contains(.recordAccounts), let nested = try? c.nestedContainer(keyedBy: DynamicStringKey.self, forKey: .recordAccounts) {
+                for k in nested.allKeys { records[k.stringValue]?.account = try nested.decode(AccountIdentity.self, forKey: k) }
+            }
+            if c.contains(.frozenAccounts), let nested = try? c.nestedContainer(keyedBy: DynamicStringKey.self, forKey: .frozenAccounts) {
+                let count = frozen?.count ?? 0
+                struct AccountMetaKey: Hashable { var metaID: UInt32; var account: AccountIdentity }
+                var accountMetaCache: [AccountMetaKey: UInt32] = [:]
+                for k in nested.allKeys {
+                    if let i = Int(k.stringValue), i >= 0, i < count {
+                        let acct = try nested.decode(AccountIdentity.self, forKey: k)
+                        let oldID = frozen![i].metaID
+                        let cacheKey = AccountMetaKey(metaID: oldID, account: acct)
+                        if let newID = accountMetaCache[cacheKey] {
+                            frozen?[i].metaID = newID
+                        } else {
+                            let m = UsageHistory.lookupMeta(oldID)
+                            let newID = UsageHistory.internMeta(source: m.source, model: m.model, tier: m.tier, account: acct)
+                            accountMetaCache[cacheKey] = newID
+                            frozen?[i].metaID = newID
+                        }
+                    }
+                }
+            }
+            if c.contains(.frozenRequestIDs), let nested = try? c.nestedContainer(keyedBy: DynamicStringKey.self, forKey: .frozenRequestIDs) {
+                let count = frozen?.count ?? 0
+                for k in nested.allKeys {
+                    if let i = Int(k.stringValue), i >= 0, i < count {
+                        frozen?[i].packedRequestID = PackedRequestID(try nested.decode(String.self, forKey: k))
+                    }
+                }
             }
             toolsVersion = try c.decodeIfPresent(Int.self, forKey: .toolsVersion)
-            for (id, cost) in try c.decodeIfPresent([String: BilledCost].self, forKey: .recordCosts) ?? [:] { records[id]?.billed = cost }
-            for (index, cost) in try c.decodeIfPresent([String: BilledCost].self, forKey: .frozenCosts) ?? [:] {
-                if let i = Int(index), frozen?.indices.contains(i) == true { frozen?[i].billed = cost }
+            if c.contains(.recordCosts), let nested = try? c.nestedContainer(keyedBy: DynamicStringKey.self, forKey: .recordCosts) {
+                for k in nested.allKeys { records[k.stringValue]?.billed = try nested.decode(BilledCost.self, forKey: k) }
+            }
+            if c.contains(.frozenCosts), let nested = try? c.nestedContainer(keyedBy: DynamicStringKey.self, forKey: .frozenCosts) {
+                let count = frozen?.count ?? 0
+                for k in nested.allKeys {
+                    if let i = Int(k.stringValue), i >= 0, i < count {
+                        frozen?[i].billed = try nested.decode(BilledCost.self, forKey: k)
+                    }
+                }
+            }
+        }
+        private static func decodeAccountPlist(_ raw: Any?) -> AccountIdentity? {
+            guard let d = raw as? [String: Any],
+                  let provider = d["provider"] as? String,
+                  let accountID = d["accountID"] as? String else { return nil }
+            return AccountIdentity(provider: provider, accountID: accountID, workspaceID: d["workspaceID"] as? String)
+        }
+        init?(plist: [String: Any]) throws {
+            guard plist["records"] == nil, plist["frozen"] == nil,
+                  let source = plist["source"] as? String else { return nil }
+            self.source = source
+            self.model = (plist["model"] as? String) ?? "?"
+            self.size = (plist["size"] as? NSNumber)?.uint64Value ?? 0
+            self.mtime = (plist["mtime"] as? NSNumber)?.doubleValue ?? 0
+            self.offset = (plist["offset"] as? NSNumber)?.uint64Value ?? 0
+            self.head = (plist["head"] as? String) ?? ""
+            if let prev = plist["previousTotal"] as? [String: NSNumber] {
+                var pt: [String: Int64] = [:]
+                pt.reserveCapacity(prev.count)
+                for (k, v) in prev { pt[k] = v.int64Value }
+                self.previousTotal = pt
+            }
+            self.skipped = (plist["skipped"] as? NSNumber)?.intValue ?? 0
+            self.cursor = (plist["cursor"] as? NSNumber)?.int64Value
+            self.fullAt = (plist["fullAt"] as? NSNumber)?.doubleValue
+            self.timingFetched = (plist["timingFetched"] as? NSNumber)?.boolValue
+            self.tier = plist["tier"] as? String
+            self.hasUsageRecords = (plist["hasUsageRecords"] as? NSNumber)?.boolValue
+            self.forked = (plist["forked"] as? NSNumber)?.boolValue
+            self.burstLast = (plist["burstLast"] as? NSNumber)?.doubleValue
+            self.burstFirstId = plist["burstFirstId"] as? String
+            self.burstDone = (plist["burstDone"] as? NSNumber)?.boolValue
+            self.replayed = (plist["replayed"] as? NSNumber)?.intValue
+            self.frozenBefore = (plist["frozenBefore"] as? NSNumber)?.doubleValue
+            if let fs = plist["frozenSessions"] as? [String: [String: [String]]] {
+                var sessions: [String: [String: Set<String>]] = [:]
+                sessions.reserveCapacity(fs.count)
+                for (day, sources) in fs {
+                    var sMap: [String: Set<String>] = [:]
+                    sMap.reserveCapacity(sources.count)
+                    for (src, arr) in sources { sMap[src] = Set(arr) }
+                    sessions[day] = sMap
+                }
+                self.frozenSessions = sessions
+            }
+            self.frozenRecordCount = (plist["frozenRecordCount"] as? NSNumber)?.intValue
+            if let ids = plist["frozenClaudeIDs"] as? [String] { self.frozenClaudeIDs = Set(ids) }
+            self.frozenPeakDefinition = plist["frozenPeakDefinition"] as? String
+            if let anc = plist["ancestors"] as? [String: NSNumber] {
+                var aMap: [String: TimeInterval] = [:]
+                aMap.reserveCapacity(anc.count)
+                for (k, v) in anc { aMap[k] = v.doubleValue }
+                self.ancestors = aMap
+            }
+            self.previousEventAt = (plist["previousEventAt"] as? NSNumber)?.doubleValue
+            self.latestResponseID = plist["latestResponseID"] as? String
+            self.account = Self.decodeAccountPlist(plist["account"])
+            self.metadataVersion = (plist["metadataVersion"] as? NSNumber)?.intValue
+            if let tlArr = plist["turnLatencies"] as? [[String: Any]] {
+                var samples: [TurnLatencySample] = []
+                samples.reserveCapacity(tlArr.count)
+                for item in tlArr {
+                    guard let turnID = item["turnID"] as? String,
+                          let src = item["source"] as? String,
+                          let ts = (item["timestamp"] as? NSNumber)?.doubleValue,
+                          let ms = (item["milliseconds"] as? NSNumber)?.doubleValue else { return nil }
+                    samples.append(TurnLatencySample(turnID: turnID, source: src, timestamp: ts, milliseconds: ms,
+                                                     startedAt: (item["startedAt"] as? NSNumber)?.doubleValue,
+                                                     model: item["model"] as? String,
+                                                     account: Self.decodeAccountPlist(item["account"]),
+                                                     failed: (item["failed"] as? NSNumber)?.boolValue ?? false))
+                }
+                self.turnLatencies = samples
+            }
+            self.turnModels = plist["turnModels"] as? [String: String]
+            if let ft = plist["failedTurns"] as? [String] { self.failedTurns = Set(ft) }
+            self.toolsVersion = (plist["toolsVersion"] as? NSNumber)?.intValue
+            if let rp = plist["recordsPacked"] as? [String: Any],
+               let strings = rp["strings"] as? [String],
+               let rows = rp["rows"] as? Data {
+                self.records = try PackedRows(strings: strings, rows: rows).records()
+            }
+            if let fp = plist["frozenPacked"] as? [String: Any],
+               let strings = fp["strings"] as? [String],
+               let rows = fp["rows"] as? Data {
+                self.frozen = try PackedRows(strings: strings, rows: rows).frozen()
+            }
+            if let timings = plist["timings"] as? [String: [String: Any]] {
+                for (k, tDict) in timings {
+                    let sec = (tDict["seconds"] as? NSNumber)?.doubleValue
+                    let ttft = (tDict["ttftMS"] as? NSNumber)?.doubleValue
+                    let status = (tDict["status"] as? NSNumber)?.intValue
+                    records[k]?.timing = PerformanceTiming(seconds: sec, ttftMS: ttft, status: status)
+                }
+            }
+            if let ra = plist["recordAccounts"] as? [String: Any] {
+                for (k, v) in ra {
+                    if let acct = Self.decodeAccountPlist(v) { records[k]?.account = acct }
+                }
+            }
+            if let fa = plist["frozenAccounts"] as? [String: Any], let count = frozen?.count, count > 0 {
+                struct AccountMetaKey: Hashable { var metaID: UInt32; var account: AccountIdentity }
+                var accountMetaCache: [AccountMetaKey: UInt32] = [:]
+                for (k, v) in fa {
+                    if let i = Int(k), i >= 0, i < count, let acct = Self.decodeAccountPlist(v) {
+                        let oldID = frozen![i].metaID
+                        let cacheKey = AccountMetaKey(metaID: oldID, account: acct)
+                        if let newID = accountMetaCache[cacheKey] {
+                            frozen?[i].metaID = newID
+                        } else {
+                            let m = UsageHistory.lookupMeta(oldID)
+                            let newID = UsageHistory.internMeta(source: m.source, model: m.model, tier: m.tier, account: acct)
+                            accountMetaCache[cacheKey] = newID
+                            frozen?[i].metaID = newID
+                        }
+                    }
+                }
+            }
+            if let fr = plist["frozenRequestIDs"] as? [String: String], let count = frozen?.count, count > 0 {
+                for (k, v) in fr {
+                    if let i = Int(k), i >= 0, i < count {
+                        frozen?[i].packedRequestID = PackedRequestID(v)
+                    }
+                }
+            }
+            if let rc = plist["recordCosts"] as? [String: [String: Any]] {
+                for (k, v) in rc {
+                    if let val = (v["value"] as? NSNumber)?.doubleValue, let cur = v["currency"] as? String {
+                        records[k]?.billed = BilledCost(value: val, currency: cur)
+                    }
+                }
+            }
+            if let fc = plist["frozenCosts"] as? [String: [String: Any]], let count = frozen?.count, count > 0 {
+                for (k, v) in fc {
+                    if let i = Int(k), i >= 0, i < count,
+                       let val = (v["value"] as? NSNumber)?.doubleValue, let cur = v["currency"] as? String {
+                        frozen?[i].billed = BilledCost(value: val, currency: cur)
+                    }
+                }
             }
         }
         func encode(to encoder: Encoder) throws {
@@ -513,16 +1040,25 @@ public final class UsageHistory {
             try c.encodeIfPresent(failedTurns, forKey: .failedTurns)
             let recordAccounts = records.compactMapValues { $0.account }
             if !recordAccounts.isEmpty { try c.encode(recordAccounts, forKey: .recordAccounts) }
-            var frozenAccounts: [String: AccountIdentity] = [:], frozenRequestIDs: [String: String] = [:]
-            for (i, b) in (frozen ?? []).enumerated() { frozenAccounts[String(i)] = b.account; frozenRequestIDs[String(i)] = b.exactRequestID }
-            if !frozenAccounts.isEmpty { try c.encode(frozenAccounts, forKey: .frozenAccounts) }
-            if !frozenRequestIDs.isEmpty { try c.encode(frozenRequestIDs, forKey: .frozenRequestIDs) }
             try c.encodeIfPresent(toolsVersion, forKey: .toolsVersion)
             let recordCosts = records.compactMapValues { $0.billed }
             if !recordCosts.isEmpty { try c.encode(recordCosts, forKey: .recordCosts) }
-            var frozenCosts: [String: BilledCost] = [:]
-            for (i, b) in (frozen ?? []).enumerated() { frozenCosts[String(i)] = b.billed }
-            if !frozenCosts.isEmpty { try c.encode(frozenCosts, forKey: .frozenCosts) }
+            if let frozen, !frozen.isEmpty {
+                var frozenAccounts: [String: AccountIdentity] = [:]
+                var frozenRequestIDs: [String: String] = [:]
+                var frozenCosts: [String: BilledCost] = [:]
+                for (i, b) in frozen.enumerated() {
+                    if b.account != nil || b.hasExactRequestID || b.billed != nil {
+                        let key = String(i)
+                        if let account = b.account { frozenAccounts[key] = account }
+                        if let reqID = b.exactRequestID { frozenRequestIDs[key] = reqID }
+                        if let billed = b.billed { frozenCosts[key] = billed }
+                    }
+                }
+                if !frozenAccounts.isEmpty { try c.encode(frozenAccounts, forKey: .frozenAccounts) }
+                if !frozenRequestIDs.isEmpty { try c.encode(frozenRequestIDs, forKey: .frozenRequestIDs) }
+                if !frozenCosts.isEmpty { try c.encode(frozenCosts, forKey: .frozenCosts) }
+            }
             try c.encodeIfPresent(ancestors, forKey: .ancestors)
             try c.encodeIfPresent(previousEventAt, forKey: .previousEventAt)
             try c.encodeIfPresent(latestResponseID, forKey: .latestResponseID)
@@ -575,6 +1111,55 @@ public final class UsageHistory {
         /// 解析器版本：升级后仍在磁盘上的日志重解析一次（已删除日志的历史保留）。
         var parser: Int? = nil
         var accountCoverage: [String: AccountCoverage]? = nil
+
+        static func decodeFast(from payload: inout Data) throws -> DiskCache? {
+            var rootOpt: [String: Any]?
+            try autoreleasepool {
+                rootOpt = try PropertyListSerialization.propertyList(from: payload, options: [], format: nil) as? [String: Any]
+            }
+            guard var root = rootOpt,
+                  let version = (root["version"] as? NSNumber)?.intValue,
+                  version == 4 else { return nil }
+            // Release the 190 MB decompressed payload buffer before building FileState structs.
+            payload = Data()
+            rootOpt = nil
+            var out = DiskCache()
+            out.version = version
+            out.updatedAt = (root["updatedAt"] as? NSNumber)?.doubleValue ?? 0
+            out.parser = (root["parser"] as? NSNumber)?.intValue
+            if let covDict = root.removeValue(forKey: "accountCoverage") as? [String: [String: Any]] {
+                var cov: [String: AccountCoverage] = [:]
+                cov.reserveCapacity(covDict.count)
+                for (k, v) in covDict {
+                    if let ak = v["accountKey"] as? String,
+                       let src = v["source"] as? String,
+                       let pool = v["pool"] as? String,
+                       let started = (v["startedAt"] as? NSNumber)?.doubleValue,
+                       let last = (v["lastSuccess"] as? NSNumber)?.doubleValue {
+                        cov[k] = AccountCoverage(accountKey: ak, source: src, pool: pool, startedAt: started, lastSuccess: last)
+                    }
+                }
+                out.accountCoverage = cov
+            }
+            root.removeValue(forKey: "days")
+            guard var filesDict = root.removeValue(forKey: "files") as? [String: Any] else { return nil }
+            root.removeAll()
+            out.files.reserveCapacity(filesDict.count)
+            for path in Array(filesDict.keys) {
+                var decodedState: FileState?
+                try autoreleasepool {
+                    guard let rawState = filesDict.removeValue(forKey: path) as? [String: Any],
+                          let state = try FileState(plist: rawState) else {
+                        throw CocoaError(.coderReadCorrupt)
+                    }
+                    decodedState = state
+                }
+                if let state = decodedState {
+                    out.files[path] = state
+                }
+            }
+            return out
+        }
     }
     /// LZFSE keeps the precise 7–35 day timestamps without paying JSON's repeated-key cost.
     /// The payload is still the full versioned DiskCache plist, including every legacy field.
@@ -630,11 +1215,25 @@ public final class UsageHistory {
     private var lastSummaryDay = ""
     private var lastPricingStamp = ""
     private var lastRemoteStamp = ""
+    private struct FileProbe: Equatable {
+        var size: UInt64
+        var mtime: TimeInterval
+        init?(_ path: String) {
+            guard let stat = vgFileStat(path) else { return nil }
+            self.size = stat.size
+            self.mtime = stat.mtime
+        }
+    }
     /// Frozen buckets are the only input to lifetime groups; they change at most once an hour now.
     private var frozenGeneration = 0
     private var historicalBuiltGeneration = -1
+    private var historicalBuiltDay = ""
+    private var historicalBuiltCodexKeep = Set<String>()
     private var historicalGroups: [AccountUsageGroup] = []
     private var historicalUnassigned = AccountUsageTotals()
+    private var frozenSummary = FileSummary()
+    private var lastOpenCodeProbe: (db: FileProbe?, wal: FileProbe?, frozenBefore: TimeInterval?)?
+    private var lastDSHProbe: (ledger: FileProbe?, openCodeDays: Set<String>, frozenBefore: TimeInterval?)?
     private var nextFreezeAt: [String: TimeInterval] = [:]
     private var fileSummaries: [String: FileSummary] = [:]
     /// One concatenated ledger for all files. Per-file summaries only keep ranges into it, which avoids
@@ -727,6 +1326,9 @@ public final class UsageHistory {
         self.ledgerStore.points.removeAll()
         self.accountLedgerRanges.removeAll()
         self.lastSummarizedGeneration = -1
+        self.historicalBuiltGeneration = -1
+        self.lastOpenCodeProbe = nil
+        self.lastDSHProbe = nil
         self.scan(forceRemote: true)
     } }
 
@@ -1066,9 +1668,12 @@ public final class UsageHistory {
             }
         }
         let beforeIngest = clock()
-        ingestOpenCode()
-        ingestDSH()
-        ingestGrok()
+        autoreleasepool {
+            ingestOpenCode()
+            ingestDSH()
+            ingestGrok()
+            ingestAgy()
+        }
         bench.ingest = clock() - beforeIngest
         publishProgress(paths.count + 1, total: units)
         trimTimings(now: now)
@@ -1085,12 +1690,12 @@ public final class UsageHistory {
             publish(progress)
             bench.snapshot += clock() - beforeRemoteSnapshot
             let beforeRemote = clock()
-            ingestRemote(hosts: refreshHosts)
+            autoreleasepool { ingestRemote(hosts: refreshHosts) }
             bench.remote = clock() - beforeRemote
             trimTimings(now: Date().timeIntervalSince1970)
         }
         let beforeFreeze = clock()
-        freezeOldRecords(now: now)
+        autoreleasepool { freezeOldRecords(now: now) }
         bench.freeze = clock() - beforeFreeze
         // Rebuilding the snapshot walks every cached file summary and copies the point ledger. If neither the
         // accounting content nor the civil day changed, publish the previous snapshot with fresh capture/status
@@ -1102,11 +1707,11 @@ public final class UsageHistory {
             + remoteStatus.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value ? 1 : 0)" }.joined(separator: ";")
         let needsSummary = contentGeneration != lastSummarizedGeneration || today != lastSummaryDay
             || pricingStamp != lastPricingStamp || remoteStamp != lastRemoteStamp
-            || cached.capturedAt == 0 || fileSummaries.isEmpty
+            || cached.capturedAt == 0 || (fileSummaries.isEmpty && historicalBuiltGeneration != frozenGeneration)
         let beforeSnapshot = clock()
         var result: Snapshot
         if needsSummary {
-            result = makeSnapshot(paths: paths, hosts: hosts, processed: units, total: units)
+            result = autoreleasepool { makeSnapshot(paths: paths, hosts: hosts, processed: units, total: units) }
             lastSummarizedGeneration = contentGeneration
             lastSummaryDay = today
             lastPricingStamp = pricingStamp
@@ -1254,6 +1859,13 @@ public final class UsageHistory {
     /// 本机 opencode：一次 SQL 整表重读后替换这份伪文件的全部记录；读失败保留上次，绝不拿空数据覆盖。
     private func ingestOpenCode() {
         guard FileManager.default.fileExists(atPath: opencodeDB) else { return }   // 库不在 → 保留已缓存历史
+        let dbProbe = FileProbe(opencodeDB)
+        let walProbe = FileProbe(opencodeDB + "-wal")
+        let frozenBefore = cache.files[opencodeDB]?.frozenBefore
+        if let prev = lastOpenCodeProbe, cache.files[opencodeDB] != nil,
+           prev.db == dbProbe, prev.wal == walProbe, prev.frozenBefore == frozenBefore {
+            return
+        }
         guard let records = OpenCodeUsage.read(dbPath: opencodeDB) else {
             errors.insert("opencode 用量库暂时读不到，保留上次汇总")
             return
@@ -1282,27 +1894,38 @@ public final class UsageHistory {
             state.turnLatencies = Self.mergedTurnLatencies((state.turnLatencies ?? []) + latencies, now: Date().timeIntervalSince1970)
         }
         updateFile(opencodeDB, state)
+        lastOpenCodeProbe = (db: dbProbe, wal: walProbe, frozenBefore: state.frozenBefore)
     }
 
     /// DSH daily ledger. Days that opencode already recorded with a DeepSeek model are skipped, because
     /// early DSH builds shared opencode's database and would otherwise be counted twice.
     private func ingestDSH() {
         let path = DSHUsage.ledgerPath(home: home)
+        let ledgerProbe = FileProbe(path)
+        let openCodeDays = Set((cache.files[opencodeDB]?.records ?? [:]).values
+            .filter { $0.model.lowercased().hasPrefix("deepseek") }
+            .map { Self.dayKey(timestamp: $0.timestamp) })
+        let frozenBefore = cache.files[path]?.frozenBefore
+        if let prev = lastDSHProbe, ledgerProbe != nil, cache.files[path] != nil,
+           prev.ledger == ledgerProbe, prev.openCodeDays == openCodeDays, prev.frozenBefore == frozenBefore {
+            return
+        }
         guard let result = DSHUsage.read(path: path) else {
             errors.insert("DSH 用量账本暂时读不到，保留上次汇总")
             return
         }
         Self.setDSHBalance(result.balance)
-        guard !result.records.isEmpty else { return }
-        let openCodeDays = Set((cache.files[opencodeDB]?.records ?? [:]).values
-            .filter { $0.model.lowercased().hasPrefix("deepseek") }
-            .map { Self.dayKey(timestamp: $0.timestamp) })
+        guard !result.records.isEmpty else {
+            lastDSHProbe = (ledger: ledgerProbe, openCodeDays: openCodeDays, frozenBefore: frozenBefore)
+            return
+        }
         var state = cache.files[path] ?? FileState(source: "DSH")
         state.source = "DSH"
         state.records = result.records.filter {
             !openCodeDays.contains(Self.dayKey(timestamp: $0.value.timestamp)) && $0.value.timestamp >= (state.frozenBefore ?? 0)
         }
         updateFile(path, state)
+        lastDSHProbe = (ledger: ledgerProbe, openCodeDays: openCodeDays, frozenBefore: state.frozenBefore)
     }
 
     /// Grok CLI per-turn usage (`usage.json` per session). Unchanged files are not reread.
@@ -1317,6 +1940,26 @@ public final class UsageHistory {
             state.mtime = modified; state.size = size
             state.records = GrokUsage.records(path: path).filter { $0.value.timestamp >= (state.frozenBefore ?? 0) }
             updateFile(path, state)
+        }
+    }
+
+    /// Antigravity (GUI + CLI) per-step transcript usage (`transcript.jsonl`). Unchanged files are skipped.
+    private func ingestAgy() {
+        var roots: [(suffix: String, home: String)] = [("", home)]
+        if home == FileManager.default.homeDirectoryForCurrentUser.path {
+            roots += Self.mountRoots().map { (suffix: " · \($0.label)", home: $0.path) }
+        }
+        for root in roots {
+            let source = "Antigravity" + root.suffix
+            for path in AgyUsage.files(home: root.home) {
+                guard let probe = vgFileStat(path) else { continue }
+                var state = cache.files[path] ?? FileState(source: source)
+                if state.mtime == probe.mtime && state.size == probe.size { continue }
+                state.source = source
+                state.mtime = probe.mtime; state.size = probe.size
+                state.records = AgyUsage.records(path: path, source: source).filter { $0.value.timestamp >= (state.frozenBefore ?? 0) }
+                updateFile(path, state)
+            }
         }
     }
 
@@ -1357,9 +2000,9 @@ public final class UsageHistory {
             let incrementalSince = max(0, (cli.cursor ?? 0) - 600_000)
             let metadataBackfill = cli.metadataVersion != 1
             let since = !metadataBackfill && cli.timingFetched == true ? incrementalSince : min(incrementalSince, Int64((now - 86400) * 1000))
-            // DSH / Grok records arrived after the Claude/Codex cursor; pull their history once, then follow the cursor.
+            // DSH / Grok / Antigravity records arrived after the Claude/Codex cursor; pull their history once, then follow the cursor.
             switch RemoteCollector.pullCLIRecords(host: host, since: since, includeIdentityBackfill: metadataBackfill,
-                                                  toolsSince: cli.toolsVersion == 2 ? nil : 0) {
+                                                  toolsSince: cli.toolsVersion == 3 ? nil : 0) {
             case .failure(let error):
                 remoteCLIStatus[host] = error.message
                 log.notice("remote cli \(host, privacy: .public) 未连上：\(error.message, privacy: .public)")
@@ -1367,7 +2010,7 @@ public final class UsageHistory {
                 remoteCLIStatus[host] = nil
                 cli.timingFetched = true
                 cli.metadataVersion = 1
-                cli.toolsVersion = 2
+                cli.toolsVersion = 3
                 if !pull.turnLatencies.isEmpty { cli.turnLatencies = Self.mergedTurnLatencies((cli.turnLatencies ?? []) + pull.turnLatencies, now: now) }
                 var touched: [String: Record] = [:]
                 if !pull.sessionAccounts.isEmpty {
@@ -1418,8 +2061,9 @@ public final class UsageHistory {
             let fh = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
             defer { try? fh.close() }
             let head = try fh.read(upToCount: 256) ?? Data()
+            let headPrint = Self.fingerprint(head)
             var state = cache.files[path] ?? FileState(source: source)
-            let oldHead = Self.fingerprint(Data(head.prefix(Int(min(256, state.size)))))
+            let oldHead = state.size >= 256 ? headPrint : Self.fingerprint(Data(head.prefix(Int(state.size))))
             let sameSource = state.source == source
             let rewritten = state.offset > size || size < state.size || (!state.head.isEmpty && oldHead != state.head)
                 || (size == state.size && probe.mtime != state.mtime)
@@ -1438,10 +2082,10 @@ public final class UsageHistory {
                 try backfillCodexMetadata(fh, size: size, mtime: probe.mtime, attributeFrozen: sameSource && !rewritten, state: &state)
                 updateFile(path, state)
             }
-            if state.size == size, state.mtime == probe.mtime, state.head == Self.fingerprint(head) { return }
+            if state.size == size, state.mtime == probe.mtime, state.head == headPrint { return }
             try fh.seek(toOffset: state.offset)
             try readNewLines(fh, state: &state, size: size)
-            state.head = Self.fingerprint(head)
+            state.head = headPrint
             state.size = size; state.mtime = probe.mtime
             updateFile(path, state)
         } catch { errors.insert("部分日志无法读取，保留上次汇总并等待重试") }
@@ -1743,15 +2387,29 @@ public final class UsageHistory {
     private func timestamp(_ raw: Any?) -> TimeInterval? {
         if let n = raw as? NSNumber { return n.doubleValue > 0 && n.doubleValue.isFinite ? n.doubleValue : nil }
         guard var text = raw as? String else { return nil }
+        if let parsed = Fmt.parseISODate(text) { return parsed }
         if let range = text.range(of: #"\.\d{4,}"#, options: .regularExpression) { text.replaceSubrange(range, with: text[range].prefix(4)) }
         return (iso.date(from: text) ?? isoPlain.date(from: text))?.timeIntervalSince1970
     }
-    private static func fingerprint(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+    private static func fingerprint(_ data: Data) -> String {
+        let digest = SHA256.hash(data: data)
+        return String(unsafeUninitializedCapacity: 64) { buffer in
+            var i = 0
+            for byte in digest {
+                buffer[i] = hexDigits[Int(byte >> 4)]
+                buffer[i + 1] = hexDigits[Int(byte & 0x0F)]
+                i += 2
+            }
+            return 64
+        }
+    }
 
     /// Cache decode allocates a fresh String for every repeated model/source/account field. Intern them once
-    /// after loading so 600k points and 450k frozen buckets share the same backing storage.
+    /// after loading so 600k points and 450k frozen buckets share the same backing storage without triggering CoW.
     private func internCacheStrings() {
         var strings: [String: String] = [:]
+        strings.reserveCapacity(512)
         func canon(_ value: inout String) {
             if let existing = strings[value] { value = existing } else { strings[value] = value }
         }
@@ -1760,36 +2418,47 @@ public final class UsageHistory {
             canon(&text)
             value = text
         }
-        var accounts: [String: AccountIdentity] = [:]
-        func canonAccount(_ value: inout AccountIdentity?) {
-            guard let identity = value else { return }
-            if let existing = accounts[identity.key] { value = existing }
-            else { accounts[identity.key] = identity }
-        }
-        for (path, var state) in cache.files {
+        for var path in Array(cache.files.keys) {
+            guard var state = cache.files.removeValue(forKey: path) else { continue }
+            canon(&path)
             canon(&state.source)
             canon(&state.model)
-            for (key, var record) in state.records {
-                canon(&record.source)
-                canon(&record.model)
-                canonOptional(&record.session)
-                canonOptional(&record.tier)
-                canonAccount(&record.account)
-                if var billed = record.billed { canon(&billed.currency); record.billed = billed }
-                state.records[key] = record
-            }
-            if var frozen = state.frozen {
-                for index in frozen.indices {
-                    canon(&frozen[index].source)
-                    canon(&frozen[index].model)
-                    canonOptional(&frozen[index].tier)
-                    canonAccount(&frozen[index].account)
-                    if var billed = frozen[index].billed {
-                        canon(&billed.currency)
-                        frozen[index].billed = billed
-                    }
+            if !state.records.isEmpty {
+                var records = state.records
+                state.records = [:]
+                for key in Array(records.keys) {
+                    guard var record = records[key] else { continue }
+                    canon(&record.source)
+                    canon(&record.model)
+                    canonOptional(&record.session)
+                    canonOptional(&record.tier)
+                    records[key] = record
                 }
-                state.frozen = frozen
+                state.records = records
+            }
+            if let frozen = state.frozen, frozen.capacity > frozen.count {
+                state.frozen = Array(frozen[0..<frozen.count])
+            }
+            if let sessions = state.frozenSessions {
+                state.frozenSessions = nil
+                var canonSessions: [String: [String: Set<String>]] = [:]
+                canonSessions.reserveCapacity(sessions.count)
+                for (var day, sources) in sessions {
+                    canon(&day)
+                    var newSources: [String: Set<String>] = [:]
+                    newSources.reserveCapacity(sources.count)
+                    for (var source, keys) in sources {
+                        canon(&source)
+                        var newKeys = Set<String>(minimumCapacity: keys.count)
+                        for var k in keys {
+                            canon(&k)
+                            newKeys.insert(k)
+                        }
+                        newSources[source] = newKeys
+                    }
+                    canonSessions[day] = newSources
+                }
+                state.frozenSessions = canonSessions
             }
             cache.files[path] = state
         }
@@ -1806,15 +2475,36 @@ public final class UsageHistory {
         autoreleasepool {
         do {
             let url = URL(fileURLWithPath: cachePath)
-            let data = try Data(contentsOf: url, options: .mappedIfSafe)
             let decoded: DiskCache
-            if data.starts(with: Data("bplist".utf8)) {
-                if let packed = try? PropertyListDecoder().decode(CompressedCache.self, from: data) {
-                    guard packed.version == 4, packed.compression == "lzfse" else { throw CocoaError(.fileReadCorruptFile) }
-                    let payload = try (packed.archive as NSData).decompressed(using: .lzfse) as Data
-                    decoded = try PropertyListDecoder().decode(DiskCache.self, from: payload)
-                } else { decoded = try PropertyListDecoder().decode(DiskCache.self, from: data) }
-            } else { decoded = try JSONDecoder().decode(DiskCache.self, from: data) }
+            do {
+                var data = try Data(contentsOf: url, options: .mappedIfSafe)
+                if data.starts(with: Data("bplist".utf8)) {
+                    var payloadOpt: Data?
+                    var isCompressed = false
+                    try autoreleasepool {
+                        if let packed = try? PropertyListDecoder().decode(CompressedCache.self, from: data) {
+                            isCompressed = true
+                            guard packed.version == 4, packed.compression == "lzfse" else { throw CocoaError(.fileReadCorruptFile) }
+                            data = Data()
+                            payloadOpt = try (packed.archive as NSData).decompressed(using: .lzfse) as Data
+                        }
+                    }
+                    if isCompressed, var payload = payloadOpt {
+                        payloadOpt = nil
+                        if let fast = try? DiskCache.decodeFast(from: &payload) {
+                            decoded = fast
+                        } else {
+                            decoded = try autoreleasepool { try PropertyListDecoder().decode(DiskCache.self, from: payload) }
+                        }
+                    } else {
+                        if let fast = try? DiskCache.decodeFast(from: &data) {
+                            decoded = fast
+                        } else {
+                            decoded = try PropertyListDecoder().decode(DiskCache.self, from: data)
+                        }
+                    }
+                } else { decoded = try JSONDecoder().decode(DiskCache.self, from: data) }
+            }
             guard [3, 4].contains(decoded.version) else { errors.insert("历史缓存版本变化，已重新汇总"); return }
             cache = decoded
             internCacheStrings()
@@ -1913,7 +2603,7 @@ public final class UsageHistory {
         let contentChanged = old?.records != state.records || old?.frozen != state.frozen
             || old?.frozenSessions != state.frozenSessions || old?.source != state.source
             || old?.account != state.account || old?.model != state.model
-        if old?.frozen != state.frozen {
+        if old?.frozen != state.frozen || old?.frozenSessions != state.frozenSessions || old?.frozenPeakDefinition != state.frozenPeakDefinition {
             frozenGeneration &+= 1
             historicalBuiltGeneration = -1
         }
@@ -1942,10 +2632,27 @@ public final class UsageHistory {
         // fresh "changed" generation (and a full rebuild) for a handful of 24-hour-old samples.
         guard now - lastTrimAt >= Self.trimEvery else { return }
         lastTrimAt = now
-        for path in cache.files.keys {
-            guard var state = cache.files[path], let samples = state.turnLatencies else { continue }
-            let trimmed = Self.mergedTurnLatencies(samples, now: now)
-            if trimmed != samples { state.turnLatencies = trimmed; updateFile(path, state) }
+        let cutoff = now - 86400
+        for path in Array(cache.files.keys) {
+            guard var state = cache.files[path] else { continue }
+            if let samples = state.turnLatencies {
+                let trimmed = Self.mergedTurnLatencies(samples, now: now)
+                if trimmed != samples { state.turnLatencies = trimmed; updateFile(path, state) }
+            }
+            var metaChanged = false
+            if let ancestors = state.ancestors, ancestors.values.contains(where: { $0 < cutoff }) {
+                let kept = ancestors.filter { $0.value >= cutoff }
+                state.ancestors = kept.isEmpty ? nil : kept
+                metaChanged = true
+            }
+            if state.mtime > 0, state.mtime < cutoff {
+                if state.turnModels != nil { state.turnModels = nil; metaChanged = true }
+                if state.failedTurns != nil { state.failedTurns = nil; metaChanged = true }
+            }
+            if metaChanged {
+                cache.files[path] = state
+                dirty = true
+            }
         }
         var counts: [String: Int] = [:]
         var removals: [String: Set<String>] = [:]
@@ -2012,14 +2719,11 @@ public final class UsageHistory {
     }
 
     private struct FrozenKey: Hashable {
-        var source: String
-        var model: String
-        var tier: String?
         var timestamp: TimeInterval
+        var packedRequestID: PackedRequestID
+        var metaID: UInt32
         var peak: Bool
         var longContext: Bool
-        var account: AccountIdentity?
-        var exactRequestID: String?
         var billedCurrency: String? = nil
     }
 
@@ -2056,7 +2760,7 @@ public final class UsageHistory {
             if nextFreezeAt[path] == nil {
                 let state = cache.files[path]!
                 let raw = state.records.values.map { $0.timestamp + Self.rawWindow + Self.freezeGrace }.min() ?? .infinity
-                let precise = (state.frozen ?? []).lazy.filter { $0.exactRequestID == nil && $0.timestamp != Self.hourStart($0.timestamp) }
+                let precise = (state.frozen ?? []).lazy.filter { !$0.hasExactRequestID && $0.timestamp != Self.hourStart($0.timestamp) }
                     .map { $0.timestamp + Self.forecastWindow + Self.freezeGrace }.min() ?? .infinity
                 nextFreezeAt[path] = min(raw, precise)
             }
@@ -2070,10 +2774,14 @@ public final class UsageHistory {
         for path in candidates {
             var state = cache.files[path]!
             var buckets: [FrozenKey: FrozenBucket] = [:]
+            if let existingCount = state.frozen?.count, existingCount > 0 {
+                buckets.reserveCapacity(existingCount)
+            }
             func add(_ bucket: FrozenBucket) {
                 var b = bucket
-                if b.timestamp < horizon && b.exactRequestID == nil { b.timestamp = Self.hourStart(b.timestamp) }
-                let key = FrozenKey(source: b.source, model: b.model, tier: b.tier, timestamp: b.timestamp, peak: b.peak, longContext: b.longContext, account: b.account, exactRequestID: b.exactRequestID, billedCurrency: b.billed?.currency)
+                if b.timestamp < horizon && !b.hasExactRequestID { b.timestamp = Self.hourStart(b.timestamp) }
+                let key = FrozenKey(timestamp: b.timestamp, packedRequestID: b.packedRequestID, metaID: b.metaID,
+                                    peak: b.peak, longContext: b.longContext, billedCurrency: b.billed?.currency)
                 if var old = buckets[key] {
                     old.usage.add(b.usage); old.fresh += b.fresh; old.cw1h += b.cw1h
                     if let cost = b.billed { old.billed = BilledCost(value: (old.billed?.value ?? 0) + cost.value, currency: cost.currency) }
@@ -2098,17 +2806,22 @@ public final class UsageHistory {
                 }
                 let u = record.usage
                 let entry = PricingCatalog.entry(for: record.model, in: engine.catalog)
-                add(FrozenBucket(source: record.source, model: record.model, tier: record.tier,
-                                 timestamp: record.timestamp, peak: engine.user.peak.isPeak(Date(timeIntervalSince1970: record.timestamp)),
+                let metaID = Self.internMeta(source: record.source, model: record.model, tier: record.tier, account: record.account)
+                let packedID = record.account == nil ? PackedRequestID() : AccountUsage.packedExactRequestID(record.id, source: record.source)
+                add(FrozenBucket(metaID: metaID, timestamp: record.timestamp,
+                                 peak: engine.user.peak.isPeak(Date(timeIntervalSince1970: record.timestamp)),
                                  longContext: entry?.long != nil && (entry?.longThreshold ?? 0) > 0 && u.ctx > (entry?.longThreshold ?? 0),
                                  usage: u, fresh: max(0, u.ctx - u.cacheRead - u.cacheWrite),
                                  cw1h: max(0, min(record.cw1h ?? 0, u.cacheWrite)), turns: 1,
-                                 cumulative: record.cumulative ? 1 : 0, minContext: u.ctx, maxContext: u.ctx, account: record.account,
-                                 exactRequestID: record.account == nil ? nil : AccountUsage.exactRequestID(record.id, source: record.source),
-                                 billed: record.billed))
+                                 cumulative: record.cumulative ? 1 : 0, minContext: u.ctx, maxContext: u.ctx,
+                                 packedRequestID: packedID, billed: record.billed))
             }
-            state.frozen = Array(buckets.values)
+            var frozenList: [FrozenBucket] = []
+            frozenList.reserveCapacity(buckets.count)
+            for b in buckets.values { frozenList.append(b) }
+            state.frozen = frozenList
             if !oldRecords.isEmpty {
+                if state.records.isEmpty { state.records = [:] }
                 state.frozenBefore = max(state.frozenBefore ?? 0, boundary)
                 contentGeneration &+= 1
                 frozenGeneration &+= 1
@@ -2164,6 +2877,18 @@ public final class UsageHistory {
         return engine.usdValueOrNil(frozenCost(b, engine: equivalent))
     }
 
+    private func frozenCosts(_ bucket: FrozenBucket, engine: CostEngine) -> (raw: (value: Double, currency: String)?, equivalent: (value: Double, currency: String)?) {
+        if let billed = bucket.billed {
+            let raw = (value: billed.value, currency: billed.currency)
+            return (raw, engine.usdValueOrNil(raw))
+        }
+        if !CostEngine.isSubscriptionIncluded(bucket.model) {
+            let raw = frozenCost(bucket, engine: engine)
+            return (raw, engine.usdValueOrNil(raw))
+        }
+        return ((0, "USD"), frozenEquivalentCost(bucket, engine: engine))
+    }
+
     private struct CostPoint {
         var timestamp: TimeInterval
         var source: String
@@ -2196,49 +2921,36 @@ public final class UsageHistory {
     private func summarizeFile(_ path: String, state: FileState, engine: CostEngine,
                                claudeWinners: [String: [String: (path: String, record: Record)]], now: TimeInterval) -> FileBuild {
         var f = FileSummary()
+        guard !state.records.isEmpty else { return FileBuild(summary: f, points: []) }
         var points: [AccountUsagePoint] = []
+        points.reserveCapacity(state.records.count)
         var dayKeys = DayKeyCache()
         let todayDay = dayKeys.key(now)
         let horizonDay = dayKeys.key(now - Self.forecastWindow)
-        f.dailySessions = state.frozenSessions ?? [:]
-        for sources in f.dailySessions.values {
-            for (source, keys) in sources { f.sessions[source, default: []].formUnion(keys) }
-        }
-        func add(source: String, model: String, at: TimeInterval, usage: ModelTotals, turns: Int, cumulative: Int,
+        func add(day: String, source: String, model: String, at: TimeInterval, usage: ModelTotals, turns: Int, cumulative: Int,
                  cost: (value: Double, currency: String)?) {
-            let day = dayKeys.key(at)
-            var totals = Totals(ctx: usage.ctx, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite,
-                                out: usage.out, think: usage.think, turns: turns, models: [model: usage])
-            totals.sessions = 0
-            f.days[day, default: [:]][source, default: Totals()].merge(totals)
-            f.totals[source, default: Totals()].merge(totals)
+            f.days[day, default: [:]][source, default: Totals()].add(usage: usage, turns: turns, model: model)
+            f.totals[source, default: Totals()].add(usage: usage, turns: turns, model: model)
             f.cumulative += cumulative
             guard let c = cost else { return }
             f.costByCurrency[c.currency, default: 0] += c.value
             f.costBySource[source, default: [:]][c.currency, default: 0] += c.value
             f.costByModel[model, default: [:]][c.currency, default: 0] += c.value
             guard !Self.isProxySource(source) else { return }
-            let hour = Calendar.current.component(.hour, from: Date(timeIntervalSince1970: at))
-            if f.hourly[source]?[c.currency]?[day] == nil {
-                f.hourly[source, default: [:]][c.currency, default: [:]][day] = Array(repeating: 0, count: 24)
+            if day > horizonDay {
+                let hour = dayKeys.hour(at)
+                if f.hourly[source]?[c.currency]?[day] == nil {
+                    f.hourly[source, default: [:]][c.currency, default: [:]][day] = Array(repeating: 0, count: 24)
+                }
+                f.hourly[source]?[c.currency]?[day]?[hour] += c.value
             }
-            f.hourly[source]?[c.currency]?[day]?[hour] += c.value
             // Only the live 24-hour window and the forecast-window edge day need exact timestamps; the merge
             // reads just days >= yesterday and the horizon day, so keeping 35 days of CostPoints was dead weight.
             if at >= now - 86400 || day == horizonDay {
                 f.points[day, default: []].append(CostPoint(timestamp: at, source: source, currency: c.currency, value: c.value, tokens: usage.tokenTotal))
             }
         }
-        if let definition = state.frozenPeakDefinition, !(state.frozen ?? []).isEmpty, definition != Self.peakDefinition(engine.user) {
-            pricingWarnings.insert("峰谷时间定义已变化，冻结历史沿用冻结时的峰谷分组")
-        }
-        for bucket in state.frozen ?? [] {
-            add(source: bucket.source, model: bucket.model, at: bucket.timestamp, usage: bucket.usage, turns: bucket.turns,
-                cumulative: bucket.cumulative, cost: frozenCost(bucket, engine: engine))
-            let cost = frozenEquivalentCost(bucket, engine: engine)
-            f.modelUsage[dayKeys.key(bucket.timestamp), default: [:]][bucket.source, default: [:]][bucket.model, default: ModelUse()]
-                .add(usage: bucket.usage, requests: bucket.turns, cost: cost)
-        }
+        let needAtDate = !engine.user.peak.windows.isEmpty
         for record in state.records.values {
             let day = dayKeys.key(record.timestamp)
             let session = record.session ?? path
@@ -2246,13 +2958,27 @@ public final class UsageHistory {
             f.dailySessions[day, default: [:]][record.source, default: []].insert(session)
             if Self.kind(of: state.source) == .claude, claudeWinners[state.source]?[record.id]?.path != path { continue }
             let u = record.usage
-            let equivalent = engine.usdValueOrNil(record.billed.map { (value: $0.value, currency: $0.currency) })
-                ?? engine.equivalentCost(model: record.model, ctx: u.ctx, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite,
-                cacheWrite1h: record.cw1h ?? 0, out: u.out, tier: record.tier, at: Date(timeIntervalSince1970: record.timestamp))
+            let rawCost: (value: Double, currency: String)?
+            let equivalent: (value: Double, currency: String)?
+            if let billed = record.billed {
+                let c = (value: billed.value, currency: billed.currency)
+                rawCost = c
+                equivalent = engine.usdValueOrNil(c)
+            } else if CostEngine.isSubscriptionIncluded(record.model) {
+                rawCost = (0, "USD")
+                let atDate: Date? = needAtDate ? Date(timeIntervalSince1970: record.timestamp) : nil
+                equivalent = engine.equivalentCost(model: record.model, ctx: u.ctx, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite,
+                                                   cacheWrite1h: record.cw1h ?? 0, out: u.out, tier: record.tier, at: atDate)
+            } else {
+                let atDate: Date? = needAtDate ? Date(timeIntervalSince1970: record.timestamp) : nil
+                rawCost = engine.cost(model: record.model, ctx: u.ctx, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite,
+                                      cacheWrite1h: record.cw1h ?? 0, out: u.out, tier: record.tier, at: atDate)
+                equivalent = engine.usdValueOrNil(rawCost)
+            }
             points.append(AccountUsagePoint(timestamp: record.timestamp, source: record.source, model: record.model,
                 account: record.account, pool: AccountUsage.pool(model: record.model, source: record.source), usage: u,
                 requests: 1, cost: equivalent,
-                unpricedRequests: equivalent == nil ? 1 : 0, exactRequestID: AccountUsage.exactRequestID(record.id, source: record.source),
+                unpricedRequests: equivalent == nil ? 1 : 0, packedRequestID: AccountUsage.packedExactRequestID(record.id, source: record.source),
                 origin: Self.origin(of: record.source)))
             f.modelUsage[day, default: [:]][record.source, default: [:]][record.model, default: ModelUse()]
                 .add(usage: u, requests: 1, cost: equivalent)
@@ -2264,10 +2990,8 @@ public final class UsageHistory {
                 f.performance.append(PerformanceSample(source: record.source, model: record.model, timestamp: record.timestamp,
                                                        context: u.ctx, output: u.out, cacheRead: u.cacheRead, timing: record.timing))
             }
-            add(source: record.source, model: record.model, at: record.timestamp, usage: u, turns: 1,
-                cumulative: record.cumulative ? 1 : 0,
-                cost: record.billed.map { (value: $0.value, currency: $0.currency) } ?? engine.cost(model: record.model, ctx: u.ctx, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite,
-                                  cacheWrite1h: record.cw1h ?? 0, out: u.out, tier: record.tier, at: Date(timeIntervalSince1970: record.timestamp)))
+            add(day: day, source: record.source, model: record.model, at: record.timestamp, usage: u, turns: 1,
+                cumulative: record.cumulative ? 1 : 0, cost: rawCost)
         }
         return FileBuild(summary: f, points: points)
     }
@@ -2317,7 +3041,7 @@ public final class UsageHistory {
         let winnerStart = clock()
         var winners: [String: [String: (path: String, record: Record)]] = [:]
         if !dirtyClaude.isEmpty || cache.files.contains(where: { path, state in
-            Self.kind(of: state.source) == .claude && fileSummaries[path] == nil
+            !state.records.isEmpty && Self.kind(of: state.source) == .claude && fileSummaries[path] == nil
         }) {
             winners = claudeWinners()
             let newPaths = Self.winnerPaths(winners)
@@ -2348,88 +3072,7 @@ public final class UsageHistory {
             }
             if day == todayKey { result.todayCostBySource[source, default: [:]][currency, default: 0] += hours.reduce(0, +) }
         }
-        // Build/refresh only the summaries that are dirty, missing, or have no ledger range yet. Points are
-        // kept transiently in `pendingPoints` instead of inside FileSummary, so unchanged files contribute
-        // their slice of the previous ledger and the process holds only one full ledger.
-        var pendingPoints: [String: [AccountUsagePoint]] = [:]
-        for (path, state) in cache.files {
-            if Self.kind(of: state.source) == .codex, !codexKeep.contains(path) { continue }
-            if summaryDirty.contains(path) { fileSummaries[path] = nil }
-            guard fileSummaries[path] == nil || accountLedgerRanges[path] == nil else { continue }
-            let fileSummaryStart = clock()
-            let built = summarizeFile(path, state: state, engine: engine, claudeWinners: winners, now: now.timeIntervalSince1970)
-            fileSummaries[path] = built.summary
-            pendingPoints[path] = built.points
-            benchFileSummary += clock() - fileSummaryStart
-        }
-        var pointReserve = 0
-        for (path, state) in cache.files {
-            // Skipped Codex archive copies never reach the ledger; counting them over-reserved the array by ~50%.
-            if Self.kind(of: state.source) == .codex, !codexKeep.contains(path) { continue }
-            if let points = pendingPoints[path] { pointReserve += points.count }
-            else if let range = accountLedgerRanges[path] { pointReserve += range.count }
-        }
-        // When no file produced points, every range still describes the same slice. Reuse the ledger by
-        // reference (Array is COW) instead of copying ~700k points into a second 168 MB buffer.
-        let activePaths = Set(cache.files.keys.filter { path in
-            Self.kind(of: cache.files[path]!.source) != .codex || codexKeep.contains(path)
-        })
-        let reuseLedger = pendingPoints.isEmpty && accountLedgerRanges.keys.allSatisfy { activePaths.contains($0) }
-            && activePaths.count == accountLedgerRanges.count
-        var newLedger: [AccountUsagePoint] = []
-        var newRanges: [String: Range<Int>] = [:]
-        if reuseLedger {
-            newLedger = ledgerStore.points
-            newRanges = accountLedgerRanges
-        } else {
-            newLedger.reserveCapacity(pointReserve)
-            newRanges.reserveCapacity(cache.files.count)
-        }
-        // Unchanged files come from an already-folded ledger, so no hashing is needed unless a file changed.
-        // Cross-device exact-request dedup still has to fold the new points against existing ones, so run the
-        // merge whenever any file produced new points.
-        let needsFold = !pendingPoints.isEmpty
-        var droppedPoints: [AccountUsagePoint] = []
-        var pointIndices: [AccountUsage.DedupKey: Int] = [:]
-        if needsFold { pointIndices.reserveCapacity(pointReserve / 2) }
-        for (path, state) in cache.files {
-            if Self.kind(of: state.source) == .codex, !codexKeep.contains(path) { continue }
-            result.skippedRecords += state.skipped
-            if state.hasUsageRecords != true { result.replayedTurns += state.replayed ?? 0 }
-            if !reuseLedger {
-                let ledgerStart = newLedger.count
-                if let points = pendingPoints.removeValue(forKey: path) {
-                    if needsFold {
-                        AccountUsage.merge(points, into: &newLedger, indices: &pointIndices, duplicates: &droppedPoints)
-                    } else {
-                        newLedger.append(contentsOf: points)
-                    }
-                } else if let range = accountLedgerRanges[path] {
-                    if needsFold {
-                        AccountUsage.merge(ledgerStore.points[range], into: &newLedger,
-                                           indices: &pointIndices, duplicates: &droppedPoints)
-                    } else {
-                        newLedger.append(contentsOf: ledgerStore.points[range])
-                    }
-                } else {
-                    // Defensive: a summary exists but its ledger slice is gone (should not happen after the prepass).
-                    let built = summarizeFile(path, state: state, engine: engine, claudeWinners: winners, now: now.timeIntervalSince1970)
-                    fileSummaries[path] = built.summary
-                    newLedger.append(contentsOf: built.points)
-                }
-                newRanges[path] = ledgerStart..<newLedger.count
-            }
-            let f = fileSummaries[path]!
-            result.turnLatencies.append(contentsOf: state.turnLatencies ?? [])
-            result.performance.append(contentsOf: f.performance.filter { $0.timestamp >= now.timeIntervalSince1970 - 86400 && $0.timestamp <= now.timeIntervalSince1970 })
-            for sample in f.performance where sample.timestamp <= now.timeIntervalSince1970 {
-                if sample.timestamp >= now.timeIntervalSince1970 - 3600 {
-                    result.recentBySource[sample.source, default: RecentUsage()].tokensLastHour += sample.context + sample.output
-                    result.recentBySource[sample.source, default: RecentUsage()].contextLastHour += sample.context
-                    result.recentBySource[sample.source, default: RecentUsage()].requestsLastHour += 1
-                }
-                if sample.timestamp >= now.timeIntervalSince1970 - 900 { result.recentBySource[sample.source, default: RecentUsage()].requestsLast15m += 1 }
-            }
+        func mergeSummary(_ f: FileSummary) {
             for (source, models) in f.models[todayKey] ?? [:] {
                 for (model, totals) in models { result.todayModels[source, default: [:]][model, default: PerformanceTotals()].merge(totals) }
             }
@@ -2462,13 +3105,15 @@ public final class UsageHistory {
                 }
             }
             // Only the oldest partial day and the live 24-hour window need exact timestamps.
-            var edge: [String: [String: [Double]]] = [:]
-            for p in f.points[horizonDay] ?? [] where p.timestamp >= horizon {
-                if edge[p.source]?[p.currency] == nil { edge[p.source, default: [:]][p.currency] = Array(repeating: 0, count: 24) }
-                let hour = Calendar.current.component(.hour, from: Date(timeIntervalSince1970: p.timestamp))
-                edge[p.source]?[p.currency]?[hour] += p.value
+            if let horizonPoints = f.points[horizonDay], !horizonPoints.isEmpty {
+                var edge: [String: [String: [Double]]] = [:]
+                for p in horizonPoints where p.timestamp >= horizon {
+                    if edge[p.source]?[p.currency] == nil { edge[p.source, default: [:]][p.currency] = Array(repeating: 0, count: 24) }
+                    let hour = dayKeys.hour(p.timestamp)
+                    edge[p.source]?[p.currency]?[hour] += p.value
+                }
+                for (source, currencies) in edge { for (currency, hours) in currencies { addHourly(source, currency, horizonDay, hours) } }
             }
-            for (source, currencies) in edge { for (currency, hours) in currencies { addHourly(source, currency, horizonDay, hours) } }
             for (day, points) in f.points where day >= blockDay {
                 for p in points {
                     let device = Self.device(of: p.source).map { "remote:\($0)" } ?? "local"
@@ -2481,6 +3126,104 @@ public final class UsageHistory {
                     }
                 }
             }
+        }
+        // Build/refresh only the summaries that are dirty, missing, or have no ledger range yet. Points are
+        // kept transiently in `pendingPoints` instead of inside FileSummary, so unchanged files contribute
+        // their slice of the previous ledger and the process holds only one full ledger.
+        var pendingPoints: [String: [AccountUsagePoint]] = [:]
+        var anyDirty = false
+        for (path, state) in cache.files {
+            if Self.kind(of: state.source) == .codex, !codexKeep.contains(path) { continue }
+            if summaryDirty.contains(path) {
+                fileSummaries[path] = nil
+                anyDirty = true
+            }
+            if state.records.isEmpty {
+                fileSummaries[path] = nil
+                continue
+            }
+            guard fileSummaries[path] == nil || accountLedgerRanges[path] == nil else { continue }
+            let fileSummaryStart = clock()
+            let built = summarizeFile(path, state: state, engine: engine, claudeWinners: winners, now: now.timeIntervalSince1970)
+            fileSummaries[path] = built.summary
+            pendingPoints[path] = built.points
+            benchFileSummary += clock() - fileSummaryStart
+        }
+        var pointReserve = 0
+        for (path, state) in cache.files {
+            // Skipped Codex archive copies and frozen-only files never reach the live ledger.
+            if state.records.isEmpty { continue }
+            if Self.kind(of: state.source) == .codex, !codexKeep.contains(path) { continue }
+            if let points = pendingPoints[path] { pointReserve += points.count }
+            else if let range = accountLedgerRanges[path] { pointReserve += range.count }
+        }
+        // When no file produced points, every range still describes the same slice. Reuse the ledger by
+        // reference (Array is COW) instead of copying ~700k points into a second 168 MB buffer.
+        let activePaths = Set(cache.files.keys.filter { path in
+            let s = cache.files[path]!
+            return !s.records.isEmpty && (Self.kind(of: s.source) != .codex || codexKeep.contains(path))
+        })
+        let reuseLedger = pendingPoints.isEmpty && !anyDirty
+            && accountLedgerRanges.keys.allSatisfy { activePaths.contains($0) }
+            && activePaths.count == accountLedgerRanges.count
+        var newLedger: [AccountUsagePoint] = []
+        var newRanges: [String: Range<Int>] = [:]
+        if reuseLedger {
+            newLedger = ledgerStore.points
+            newRanges = accountLedgerRanges
+        } else {
+            newLedger.reserveCapacity(pointReserve)
+            newRanges.reserveCapacity(activePaths.count)
+        }
+        // Unchanged files come from an already-folded ledger, so no hashing is needed unless a file changed.
+        // Cross-device exact-request dedup still has to fold the new points against existing ones, so run the
+        // merge whenever any file produced new points.
+        let needsFold = !pendingPoints.isEmpty || anyDirty
+        var droppedPoints: [AccountUsagePoint] = []
+        var pointIndices: [AccountUsage.DedupKey: Int] = [:]
+        if needsFold { pointIndices.reserveCapacity(pointReserve / 2) }
+        for (path, state) in cache.files {
+            if Self.kind(of: state.source) == .codex, !codexKeep.contains(path) { continue }
+            result.skippedRecords += state.skipped
+            if state.hasUsageRecords != true { result.replayedTurns += state.replayed ?? 0 }
+            if let latencies = state.turnLatencies, !latencies.isEmpty {
+                result.turnLatencies.append(contentsOf: latencies)
+            }
+            guard !state.records.isEmpty else { continue }
+            if !reuseLedger {
+                let ledgerStart = newLedger.count
+                if let points = pendingPoints.removeValue(forKey: path) {
+                    if needsFold {
+                        AccountUsage.merge(points, into: &newLedger, indices: &pointIndices, duplicates: &droppedPoints)
+                    } else {
+                        newLedger.append(contentsOf: points)
+                    }
+                } else if let range = accountLedgerRanges[path] {
+                    if needsFold {
+                        AccountUsage.merge(ledgerStore.points[range], into: &newLedger,
+                                           indices: &pointIndices, duplicates: &droppedPoints)
+                    } else {
+                        newLedger.append(contentsOf: ledgerStore.points[range])
+                    }
+                } else {
+                    // Defensive: a summary exists but its ledger slice is gone (should not happen after the prepass).
+                    let built = summarizeFile(path, state: state, engine: engine, claudeWinners: winners, now: now.timeIntervalSince1970)
+                    fileSummaries[path] = built.summary
+                    newLedger.append(contentsOf: built.points)
+                }
+                newRanges[path] = ledgerStart..<newLedger.count
+            }
+            let f = fileSummaries[path]!
+            result.performance.append(contentsOf: f.performance.filter { $0.timestamp >= now.timeIntervalSince1970 - 86400 && $0.timestamp <= now.timeIntervalSince1970 })
+            for sample in f.performance where sample.timestamp <= now.timeIntervalSince1970 {
+                if sample.timestamp >= now.timeIntervalSince1970 - 3600 {
+                    result.recentBySource[sample.source, default: RecentUsage()].tokensLastHour += sample.context + sample.output
+                    result.recentBySource[sample.source, default: RecentUsage()].contextLastHour += sample.context
+                    result.recentBySource[sample.source, default: RecentUsage()].requestsLastHour += 1
+                }
+                if sample.timestamp >= now.timeIntervalSince1970 - 900 { result.recentBySource[sample.source, default: RecentUsage()].requestsLast15m += 1 }
+            }
+            mergeSummary(f)
         }
         // 每个来源/模型只发布最近 500 个数字样本，刷新仍由原有历史扫描驱动。
         let mergeEnd = clock()
@@ -2495,27 +3238,153 @@ public final class UsageHistory {
         let aggregateStart = clock()
         benchDuplicates = droppedPoints.count
         accountLedgerRanges = newRanges
-        if historicalBuiltGeneration != frozenGeneration {
+        let summaryDayStamp = todayKey + "|" + horizonDay
+        if historicalBuiltGeneration != frozenGeneration || historicalBuiltDay != summaryDayStamp || historicalBuiltCodexKeep != codexKeep {
             let builderStart = clock()
             var builder = AccountUsage.HistoricalGroupBuilder()
+            var fSummary = FileSummary()
+            let peakDef = Self.peakDefinition(engine.user)
+            let nowEpoch = now.timeIntervalSince1970
+            struct ResolvedFrozenModel {
+                var isSubscription: Bool
+                var hasUserRow: Bool
+                var entry: PricingCatalog.Entry?
+            }
+            struct ResolvedBucketMeta {
+                var source: String
+                var model: String
+                var tier: String?
+                var account: AccountIdentity?
+                var origin: String
+                var isProxy: Bool
+                var groupKey: String
+                var dedupScope: UInt32
+                var price: ResolvedFrozenModel
+            }
+            var resolvedModels: [String: ResolvedFrozenModel] = [:]
+            func resolveModel(_ model: String) -> ResolvedFrozenModel {
+                if let cached = resolvedModels[model] { return cached }
+                let isSub = CostEngine.isSubscriptionIncluded(model)
+                let apiModel = isSub ? String(model.dropFirst("chatgpt-web/".count)) : model
+                let hasUser = engine.user.row(for: model) != nil || (isSub && engine.user.row(for: apiModel) != nil)
+                let entry = hasUser ? nil : PricingCatalog.entry(for: apiModel, in: engine.catalog)
+                let resolved = ResolvedFrozenModel(isSubscription: isSub, hasUserRow: hasUser, entry: entry)
+                resolvedModels[model] = resolved
+                return resolved
+            }
+            let allMetas = Self.snapshotMetas()
+            var resolvedMetas: [ResolvedBucketMeta] = []
+            resolvedMetas.reserveCapacity(allMetas.count)
+            for m in allMetas {
+                let origin = Self.origin(of: m.source)
+                let pool = AccountUsage.pool(model: m.model, source: m.source)
+                let scope = m.account.map { AccountUsage.scopeID(account: $0.key, origin: origin, cli: Self.cli(of: m.source), pool: pool) } ?? 0
+                resolvedMetas.append(ResolvedBucketMeta(
+                    source: m.source, model: m.model, tier: m.tier, account: m.account,
+                    origin: origin, isProxy: Self.isProxySource(m.source),
+                    groupKey: m.account?.key ?? ("unassigned:" + m.source),
+                    dedupScope: scope, price: resolveModel(m.model)
+                ))
+            }
+            func fastFrozenCosts(_ bucket: FrozenBucket, meta: ResolvedBucketMeta) -> (raw: (value: Double, currency: String)?, equivalent: (value: Double, currency: String)?) {
+                if let billed = bucket.billed {
+                    let raw = (value: billed.value, currency: billed.currency)
+                    return (raw, engine.usdValueOrNil(raw))
+                }
+                let resolved = meta.price
+                if resolved.hasUserRow {
+                    return frozenCosts(bucket, engine: engine)
+                }
+                guard var entry = resolved.entry else {
+                    return (resolved.isSubscription ? (0, "USD") : nil, nil)
+                }
+                let threshold = entry.longThreshold
+                var long = bucket.longContext
+                if entry.long == nil || threshold <= 0 { long = false }
+                else if bucket.maxContext <= threshold { long = false }
+                else if bucket.minContext > threshold { long = true }
+                else { pricingWarnings.insert("冻结历史的长上下文门槛已变化，部分旧记录无法重新分档") }
+                entry.longThreshold = long ? 1 : Int64.max
+                let u = bucket.usage
+                let ctx = bucket.fresh + u.cacheRead + u.cacheWrite
+                let usd: (value: Double, currency: String) = (PricingCatalog.cost(entry, ctx: ctx, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite,
+                                                                                 cacheWrite1h: bucket.cw1h, out: u.out, tier: meta.tier), "USD")
+                return (resolved.isSubscription ? (0, "USD") : usd, usd)
+            }
             for (path, state) in cache.files {
                 if Self.kind(of: state.source) == .codex, !codexKeep.contains(path) { continue }
-                for bucket in state.frozen ?? [] {
-                    let cost = frozenEquivalentCost(bucket, engine: engine)
-                    builder.add(AccountUsagePoint(timestamp: bucket.timestamp, source: bucket.source, model: bucket.model,
-                        account: bucket.account, pool: AccountUsage.pool(model: bucket.model, source: bucket.source),
-                        usage: bucket.usage, requests: bucket.turns, cost: cost,
-                        unpricedRequests: cost == nil ? bucket.turns : 0, exactRequestID: bucket.exactRequestID,
-                        origin: Self.origin(of: bucket.source),
-                        timestampResolution: bucket.exactRequestID == nil && bucket.timestamp < now.timeIntervalSince1970 - Self.forecastWindow ? 3600 : 0))
+                if let frozenSessions = state.frozenSessions {
+                    for (day, sources) in frozenSessions {
+                        for (source, keys) in sources {
+                            fSummary.dailySessions[day, default: [:]][source, default: []].formUnion(keys)
+                            fSummary.sessions[source, default: []].formUnion(keys)
+                        }
+                    }
+                }
+                guard let frozen = state.frozen, !frozen.isEmpty else { continue }
+                if let definition = state.frozenPeakDefinition, definition != peakDef {
+                    pricingWarnings.insert("峰谷时间定义已变化，冻结历史沿用冻结时的峰谷分组")
+                }
+                for bucket in frozen {
+                    let metaIndex = Int(bucket.metaID)
+                    let meta: ResolvedBucketMeta
+                    if metaIndex < resolvedMetas.count {
+                        meta = resolvedMetas[metaIndex]
+                    } else {
+                        let m = Self.lookupMeta(bucket.metaID)
+                        let origin = Self.origin(of: m.source)
+                        let pool = AccountUsage.pool(model: m.model, source: m.source)
+                        let scope = m.account.map { AccountUsage.scopeID(account: $0.key, origin: origin, cli: Self.cli(of: m.source), pool: pool) } ?? 0
+                        meta = ResolvedBucketMeta(source: m.source, model: m.model, tier: m.tier, account: m.account,
+                                                  origin: origin, isProxy: Self.isProxySource(m.source),
+                                                  groupKey: m.account?.key ?? ("unassigned:" + m.source),
+                                                  dedupScope: scope, price: resolveModel(m.model))
+                    }
+                    let (rawCost, equivCost) = fastFrozenCosts(bucket, meta: meta)
+                    let day = dayKeys.key(bucket.timestamp)
+                    let u = bucket.usage
+                    let turns = bucket.turns
+                    fSummary.days[day, default: [:]][meta.source, default: Totals()].add(usage: u, turns: turns, model: meta.model)
+                    fSummary.totals[meta.source, default: Totals()].add(usage: u, turns: turns, model: meta.model)
+                    fSummary.cumulative += bucket.cumulative
+                    if let c = rawCost {
+                        fSummary.costByCurrency[c.currency, default: 0] += c.value
+                        fSummary.costBySource[meta.source, default: [:]][c.currency, default: 0] += c.value
+                        fSummary.costByModel[meta.model, default: [:]][c.currency, default: 0] += c.value
+                        if !meta.isProxy {
+                            if day > horizonDay {
+                                let hour = dayKeys.hour(bucket.timestamp)
+                                if fSummary.hourly[meta.source]?[c.currency]?[day] == nil {
+                                    fSummary.hourly[meta.source, default: [:]][c.currency, default: [:]][day] = Array(repeating: 0, count: 24)
+                                }
+                                fSummary.hourly[meta.source]?[c.currency]?[day]?[hour] += c.value
+                            }
+                            if bucket.timestamp >= nowEpoch - 86400 || day == horizonDay {
+                                fSummary.points[day, default: []].append(CostPoint(timestamp: bucket.timestamp, source: meta.source, currency: c.currency, value: c.value, tokens: u.tokenTotal))
+                            }
+                        }
+                    }
+                    fSummary.modelUsage[day, default: [:]][meta.source, default: [:]][meta.model, default: ModelUse()]
+                        .add(usage: u, requests: turns, cost: equivCost)
+                    builder.addFrozen(timestamp: bucket.timestamp, source: meta.source, account: meta.account,
+                                      origin: meta.origin, groupKey: meta.groupKey, dedupScope: meta.dedupScope,
+                                      usage: u, requests: turns, unpricedRequests: equivCost == nil ? turns : 0,
+                                      costCurrency: equivCost?.currency ?? "", costValue: equivCost?.value ?? 0,
+                                      packedRequestID: bucket.packedRequestID)
                 }
             }
             let built = builder.finish()
+            frozenSummary = fSummary
             historicalGroups = built.groups
             historicalUnassigned = built.unassigned
             historicalBuiltGeneration = frozenGeneration
+            historicalBuiltDay = summaryDayStamp
+            historicalBuiltCodexKeep = codexKeep
             log.notice("历史分组重建：\(built.groups.count) 组，\(Int((clock() - builderStart) * 1000)) ms")
         }
+        let frozenMergeStart = clock()
+        mergeSummary(frozenSummary)
+        benchMerge += clock() - frozenMergeStart
         // reserveCapacity used a conservative upper bound; copying to the exact count releases the spare
         // capacity (the live array measured 218 MB for ~150 MB of points).
         if newLedger.capacity > newLedger.count {

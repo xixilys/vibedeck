@@ -513,15 +513,21 @@ final class CodexProcessMonitor {
 
     private static func latestLifecycle(_ bytes: [UInt8], useFirstLine: Bool,
                                         headerStartLimit: Int = Int.max, maxTimestamp: TimeInterval = .greatestFiniteMagnitude) -> Lifecycle? {
-        var latest: Lifecycle?
+        var ranges: [(Int, Int)] = []
         var lineStart = 0
         var canUse = useFirstLine
         for end in bytes.indices where bytes[end] == 10 {
-            if canUse && lineStart < headerStartLimit,
-               let event = lifecycle(Array(bytes[lineStart..<end])), event.timestamp <= maxTimestamp { latest = event }
+            if canUse && lineStart < headerStartLimit {
+                ranges.append((lineStart, end))
+            }
             canUse = true; lineStart = end + 1
         }
-        return latest
+        for (start, end) in ranges.reversed() {
+            if let event = lifecycle(Array(bytes[start..<end])), event.timestamp <= maxTimestamp {
+                return event
+            }
+        }
+        return nil
     }
 
     private static func lifecycle(_ bytes: [UInt8]) -> Lifecycle? {
@@ -532,13 +538,16 @@ final class CodexProcessMonitor {
     private static func lifecycleHeader(_ bytes: [UInt8]) -> Lifecycle? {
         let fields = objectFields(bytes, wanted: ["type", "timestamp"])
         guard string(fields["type"]) == "event_msg", let timestamp = string(fields["timestamp"]),
-              let time = parseTime(timestamp), let payload = objectFields(bytes, wanted: ["payload"], prefixObjects: true)["payload"] else { return nil }
+              let payload = objectFields(bytes, wanted: ["payload"], prefixObjects: true)["payload"] else { return nil }
         let event = string(objectFields(payload, wanted: ["type"])["type"])
+        let state: CodexActivityState
         switch event {
-        case "task_started": return Lifecycle(state: .active, timestamp: time)
-        case "task_complete", "task_completed", "turn_aborted": return Lifecycle(state: .idle, timestamp: time)
+        case "task_started": state = .active
+        case "task_complete", "task_completed", "turn_aborted": state = .idle
         default: return nil
         }
+        guard let time = parseTime(timestamp) else { return nil }
+        return Lifecycle(state: state, timestamp: time)
     }
 
     /// Validate bytes and nesting without constructing message/prompt string values.
@@ -672,12 +681,8 @@ final class CodexProcessMonitor {
         return false
     }
 
-    private static let iso = ISO8601DateFormatter()
-    private static let fractionalISO: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f
-    }()
     private static func parseTime(_ text: String) -> TimeInterval? {
-        (fractionalISO.date(from: text) ?? iso.date(from: text))?.timeIntervalSince1970
+        Fmt.parseISODate(text)
     }
 
     /// Select JSON object fields without deserializing prompt, message, instructions,

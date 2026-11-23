@@ -820,6 +820,7 @@ struct PlanQuota: Identifiable {
     var id: String
     var brand: String
     var title: String
+    var badge: String? = nil
     var detail: String
     var bars: [Bar]
     /// The runtime name to open for details, and its windows as quota observations for the ring tile.
@@ -831,6 +832,8 @@ struct PlanQuota: Identifiable {
     var card: AccountPresentation {
         var card = AccountPresentation(id: "plan:" + id, account: nil, usage: nil, quotas: observations)
         card.planTitle = title
+        card.planBadge = badge
+        card.keepsExpiredWindows = true
         card.signedInSources = [source]
         return card
     }
@@ -848,35 +851,63 @@ struct PlanQuota: Identifiable {
             if let current = best[key], current.captured >= captured { continue }
             best[key] = (runtime, device, captured, host)
         }
-        return best.map { key, entry in
+        return best.flatMap { key, entry -> [PlanQuota] in
             let r = entry.runtime, brand = names[r.name] ?? r.name
             func bar(_ label: String, _ w: QuotaWindow?) -> Bar? {
-                guard let w, !w.isExpired(now: now) else { return nil }
+                guard let w else { return nil }
                 return Bar(label: label, used: w.effectivePct(now: now), reset: UIFormat.countdown(to: w.resetsAt, now: now))
+            }
+            let tier = ["已登录", "未登录", "Unknown", ""].contains(r.tier) ? "" : r.tier
+            let source = r.name + (entry.host.map { " · " + $0 } ?? "")
+            let pool = brand.lowercased()
+            func observation(_ w: QuotaWindow?, _ window: String, pool: String) -> AccountQuotaObservation? {
+                guard let w, let captured = w.capturedAt else { return nil }
+                let expired = w.isExpired(now: now)
+                return AccountQuotaObservation(account: nil, source: source, provider: pool, pool: pool, window: window,
+                    startedAt: w.windowSeconds > 0 ? w.resetsAt.map { $0 - w.windowSeconds } : nil, resetAt: w.resetsAt,
+                    capturedAt: captured, usedPercent: expired ? 0 : w.accountingUsedPercent,
+                    trusted: !expired && now - captured <= 600,
+                    baselineAt: w.baselineAt, baselinePercent: w.baselinePct.map(Double.init))
+            }
+            func makeDetail(_ bars: [Bar], captured: TimeInterval) -> String {
+                var detail = entry.device
+                if captured > 0 { detail += " · " + UIFormat.agoShort(max(0, Int(now - captured))) }
+                if bars.isEmpty { detail = entry.device + " · " + L("额度暂不可读", "quota not readable") }
+                return detail
+            }
+            let hasSecondary = r.secondaryFiveHour != nil || r.secondarySevenDay != nil
+            if brand == "Antigravity" && hasSecondary {
+                let primaryBars = [bar("5h", r.fiveHour), bar(L("周", "Week"), r.sevenDay)].compactMap { $0 }
+                let primaryObs = [observation(r.fiveHour, "5h", pool: pool), observation(r.sevenDay, "week", pool: pool)].compactMap { $0 }
+                let primaryCaptured = [r.fiveHour?.capturedAt, r.sevenDay?.capturedAt].compactMap { $0 }.max() ?? entry.captured
+                let cleanTier = tier.replacingOccurrences(of: brand + " ", with: "")
+                let primary = PlanQuota(id: key, brand: brand, title: "Antigravity · Gemini",
+                                        badge: cleanTier.isEmpty ? nil : cleanTier,
+                                        detail: makeDetail(primaryBars, captured: primaryCaptured),
+                                        bars: primaryBars, runtimeName: r.name, source: source, observations: primaryObs)
+                let secondaryBars = [bar("5h", r.secondaryFiveHour), bar(L("周", "Week"), r.secondarySevenDay)].compactMap { $0 }
+                let secondaryPool = pool + "-3p"
+                let secondaryObs = [observation(r.secondaryFiveHour, "5h", pool: secondaryPool),
+                                    observation(r.secondarySevenDay, "week", pool: secondaryPool)].compactMap { $0 }
+                let secondaryCaptured = [r.secondaryFiveHour?.capturedAt, r.secondarySevenDay?.capturedAt].compactMap { $0 }.max() ?? entry.captured
+                let secondaryID = key.hasSuffix(":") ? key + "3p" : key + ":3p"
+                let secondary = PlanQuota(id: secondaryID, brand: brand,
+                                          title: "Antigravity · " + L("三方", "3P"),
+                                          badge: "Claude/GPT",
+                                          detail: makeDetail(secondaryBars, captured: secondaryCaptured),
+                                          bars: secondaryBars, runtimeName: r.name, source: source, observations: secondaryObs)
+                return [primary, secondary]
             }
             let secondary = r.secondaryPoolName.isEmpty ? "" : r.secondaryPoolName + " "
             let bars = [bar("5h", r.fiveHour), bar(L("周", "Week"), r.sevenDay),
                         bar(secondary + "5h", r.secondaryFiveHour), bar(secondary + L("周", "Week"), r.secondarySevenDay)].compactMap { $0 }
-            let tier = ["已登录", "未登录", "Unknown", ""].contains(r.tier) ? "" : r.tier
             let title = brand + " · " + (tier.isEmpty ? (brand == "GLM" ? "Coding Plan" : L("订阅", "Plan")) : tier.replacingOccurrences(of: brand + " ", with: ""))
-            let source = r.name + (entry.host.map { " · " + $0 } ?? "")
-            let pool = brand.lowercased()
-            func observation(_ w: QuotaWindow?, _ window: String, pool: String) -> AccountQuotaObservation? {
-                guard let w, let captured = w.capturedAt, !w.isExpired(now: now) else { return nil }
-                return AccountQuotaObservation(account: nil, source: source, provider: pool, pool: pool, window: window,
-                    startedAt: w.windowSeconds > 0 ? w.resetsAt.map { $0 - w.windowSeconds } : nil, resetAt: w.resetsAt,
-                    capturedAt: captured, usedPercent: w.accountingUsedPercent, trusted: now - captured <= 600,
-                    baselineAt: w.baselineAt, baselinePercent: w.baselinePct.map(Double.init))
-            }
             let secondaryPool = pool + ":" + r.secondaryPoolName.lowercased()
             let observations = [observation(r.fiveHour, "5h", pool: pool), observation(r.sevenDay, "week", pool: pool),
                                 observation(r.secondaryFiveHour, "5h", pool: secondaryPool),
                                 observation(r.secondarySevenDay, "week", pool: secondaryPool)].compactMap { $0 }
-            var detail = entry.device
-            if entry.captured > 0 { detail += " · " + UIFormat.agoShort(max(0, Int(now - entry.captured))) }
-            if bars.isEmpty { detail = entry.device + " · " + L("额度暂不可读", "quota not readable") }
-            return PlanQuota(id: key, brand: brand, title: title, detail: detail, bars: bars,
-                             runtimeName: r.name, source: source, observations: observations)
+            return [PlanQuota(id: key, brand: brand, title: title, detail: makeDetail(bars, captured: entry.captured),
+                              bars: bars, runtimeName: r.name, source: source, observations: observations)]
         }.sorted { a, b in
             let order = ["Grok", "GLM", "Antigravity"]
             return (order.firstIndex(of: a.brand) ?? 9, a.id) < (order.firstIndex(of: b.brand) ?? 9, b.id)

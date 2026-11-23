@@ -7,6 +7,8 @@ struct VM2APIQuotaDetail: View {
     let history: [String: [String: [VM2APIQuota.Sample]]]
     let now: TimeInterval
     var refresh: () -> Void
+    /// Returns to the overview with the display picker open; the detail page has no filter of its own.
+    var choose: () -> Void
 
     private func fresh(_ quota: QuotaWindow?) -> Bool {
         guard let quota, let captured = quota.capturedAt else { return false }
@@ -107,13 +109,30 @@ struct VM2APIQuotaDetail: View {
                 Button(L("刷新", "Refresh"), action: refresh).buttonStyle(.plain).font(VG.caption)
             }
             VStack(alignment: .leading, spacing: 5) {
-                Text(L("vm2api 里有两组独立登录：Claude 账号和 Codex OAuth。Claude 额度来自 accounts 库的官方 5h / 7d 窗口，Codex 来自 quota-reader 的确认读数；两组都是普通订阅账号，额度分别计算、不相加。超过 10 分钟的读数会标钟表。",
-                        "vm2api keeps two independent logins: Claude accounts and Codex OAuth. Claude quotas come from the official 5h/7d windows in its accounts database; Codex quotas come from the quota-reader cache. Both are ordinary subscriptions, counted separately and never summed. Readings older than 10 minutes show a clock."))
+                Text(L("vm2api 里有两组独立登录：Claude 账号和 Codex OAuth。Claude 额度来自 accounts 库的官方 5h / 7d 窗口，Codex 来自 quota-reader 的确认读数；两组都是普通订阅账号，额度分别计算、不相加。只列 vm2api 现在还在的 VM 所绑定的登录：VM 删掉后残留的账号行、改成 Codex 后留下的旧 Claude 凭据都不会出现。超过 10 分钟的读数会标钟表。",
+                        "vm2api keeps two independent logins: Claude accounts and Codex OAuth. Claude quotas come from the official 5h/7d windows in its accounts database; Codex quotas come from the quota-reader cache. Both are ordinary subscriptions, counted separately and never summed. Only logins bound to a VM that still exists are listed: rows left behind by a deleted VM, or by a VM that switched to Codex, are dropped. Readings older than 10 minutes show a clock."))
                     .font(VG.font(9.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Text(L("来源：", "Source: ") + snapshot.hosts.joined(separator: ", ") + " · "
                      + VM2APIQuota.configuredCodexPath() + " · " + VM2APIQuota.configuredDBPath())
                     .font(VG.font(8.5)).foregroundStyle(.tertiary).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 5) {
+                    Image(systemName: "eye").font(.system(size: 9 * VG.scale, weight: .semibold))
+                    Text(L("只想看其中几个账号：回首页在订阅栏的「显示」里勾选。",
+                           "Want fewer accounts? Pick them with the “显示” chip in the overview’s Subscriptions header."))
+                        .font(VG.font(9)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button(action: choose) {
+                        HStack(spacing: 2) {
+                            Text(L("去勾选", "Choose"))
+                            Image(systemName: "chevron.right").font(.system(size: 7, weight: .semibold))
+                        }
+                        .font(VG.font(9.5, .semibold)).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .help(L("回到首页并打开「显示」勾选，只影响首页显示，不改变采集与告警。",
+                            "Return to the overview and open the display picker. Display only — collection and alerts are unchanged."))
+                }
             }
             .glassTile(tint: Brand.color("Claude"), padding: 9, radius: 10)
 

@@ -305,7 +305,7 @@ public enum DeviceScope: Equatable {
     /// 本机实时行仅在首次扫描前回退使用；API 代理不重复计入。
     static func todayUsage(local: [CLIUsage], history: [String: UsageHistory.Totals], scope: DeviceScope,
                            historyReady: Bool = true) -> [CLIUsage] {
-        let labels = ["Claude": "Claude Code", "Codex": "Codex", "OpenCode": "opencode", "DSH": "DSH", "Grok": "Grok", "CPA": "CPA"]
+        let labels = ["Claude": "Claude Code", "Codex": "Codex", "OpenCode": "opencode", "DSH": "DSH", "Grok": "Grok", "CPA": "CPA", "Antigravity": "Gemini"]
         var rows: [CLIUsage]
         if case .remote = scope { rows = [] } else { rows = local }
         guard historyReady else { return rows }
@@ -357,6 +357,11 @@ public struct DashboardView: View {
     @AppStorage("vg.monitoredSubs") private var monitoredSubsRaw: String = ""
     /// One-time bridge from the old single "Claude · vm2api" switch to per-account vm2api choices.
     @AppStorage("vg.vm2apiSelectionSeeded") private var vmSelectionSeeded = false
+    /// vm2api account ids the picker has already offered. A VM added later joins an explicit selection
+    /// once; an account the user unchecked stays unchecked because it is already in here.
+    @AppStorage("vg.seenVM2APIIDs") private var seenVMIDsRaw: String = ""
+    /// Plan quota card ids (`plan:Antigravity:`, `plan:Antigravity:3p`, etc.) already offered in the picker.
+    @AppStorage("vg.seenPlanIDs") private var seenPlanIDsRaw: String = ""
     @AppStorage("vg.todayCLI") private var todayCLIKey: String = ""
     @AppStorage("vg.language") private var languageKey: String = "system"
     @AppStorage("remoteHosts") private var remoteHostsRaw: String = ""
@@ -365,6 +370,8 @@ public struct DashboardView: View {
     @AppStorage(DisplayCurrency.defaultsKey) private var currencyKey = "usd"
     @ObservedObject private var exchangeRates = ExchangeRates.shared
     @ObservedObject private var vm2apiQuota = VM2APIQuotaStore.shared
+    @ObservedObject private var notchConfig = NotchConfig.shared
+    @ObservedObject private var hotkeyRecorder = HotkeyRecorderSession.shared
     @State private var monitorShown = false
     @State private var accountQuotas: [AccountQuotaObservation] = []
     /// Per-device observations of the same quota cycle: several independent baseline samples for the estimate.
@@ -488,31 +495,40 @@ public struct DashboardView: View {
         else { monitoredSubsRaw = selection.sorted().joined(separator: ",") }
     }
 
-    /// Existing users had one `claude-vm` switch, not per-account ids. Once vm2api accounts arrive,
-    /// keep their normal-account selection and add every vm2api account; new cards must not disappear
-    /// behind a selection that predates them. This runs once, then per-account toggles remain authoritative.
+    /// Existing users had one `claude-vm` switch, not per-account ids; that sentinel is folded into the
+    /// per-account list once. The list is explicit after that, so a vm2api account that appears later (a new
+    /// VM) is added the first time it is seen — otherwise it would stay invisible forever. An account the
+    /// user unchecked is already remembered as seen and stays unchecked.
     private func seedVMSelectionIfNeeded() {
-        guard !vmSelectionSeeded else { return }
+        let plans = PlanQuota.collect(local: currentLLMs, remote: report.remoteLLMs, now: nowTS)
+        let planIDs = Set(plans.map { $0.card.id })
+        if !planIDs.isEmpty {
+            let seenPlans = Set(seenPlanIDsRaw.split(separator: ",").map(String.init))
+            let freshPlans = planIDs.subtracting(seenPlans)
+            if !freshPlans.isEmpty {
+                seenPlanIDsRaw = seenPlans.union(freshPlans).sorted().joined(separator: ",")
+                if !monitoredSubs.isEmpty, !hidesAllSubs {
+                    monitoredSubsRaw = monitoredSubs.union(freshPlans).sorted().joined(separator: ",")
+                }
+            }
+        }
         let accounts = vm2apiQuota.snapshot.accounts
         guard !accounts.isEmpty else { return }
-        vmSelectionSeeded = true
-        let vmIDs = Set(accounts.map(\.id))
-        var selection = monitoredSubs
-        let hadLegacySwitch = selection.contains("claude-vm")
-        selection.remove("claude-vm")
-        if selection.contains("__none__") {
-            if hadLegacySwitch { monitoredSubsRaw = "__none__" }
-            return
+        if !vmSelectionSeeded {
+            vmSelectionSeeded = true
+            if monitoredSubs.contains("claude-vm") {
+                var selection = monitoredSubs
+                selection.remove("claude-vm")
+                monitoredSubsRaw = selection.isEmpty ? "" : selection.sorted().joined(separator: ",")
+            }
         }
-        if selection.isEmpty {
-            // Empty means "all". The old sentinel alone is also promoted to all.
-            if hadLegacySwitch { monitoredSubsRaw = "" }
-            return
-        }
-        let merged = selection.isDisjoint(with: vmIDs) ? selection.union(vmIDs) : selection
-        if merged != selection || hadLegacySwitch {
-            monitoredSubsRaw = merged.sorted().joined(separator: ",")
-        }
+        let seen = Set(seenVMIDsRaw.split(separator: ",").map(String.init))
+        let fresh = Set(accounts.map(\.id)).subtracting(seen)
+        guard !fresh.isEmpty else { return }
+        seenVMIDsRaw = seen.union(fresh).sorted().joined(separator: ",")
+        // Empty means "all" and `__none__` means "none"; both already cover an account nobody has picked.
+        guard !monitoredSubs.isEmpty, !hidesAllSubs else { return }
+        monitoredSubsRaw = monitoredSubs.union(fresh).sorted().joined(separator: ",")
     }
     private var unconfirmedLogins: [AccountPresence] {
         AccountPresentation.latestPresence(report.accountPresence).filter {
@@ -1049,6 +1065,7 @@ public struct DashboardView: View {
         if name == Self.livePage { return L("实时与设备", "Live & devices") }
         if name == Self.apiPage { return L("API 与套餐", "API & plans") }
         if name == Self.processesPage { return L("Codex 进程", "Codex processes") }
+        if name == "Gemini" || name == "Antigravity" { return "Antigravity · Gemini" }
         // Only account pages need the (expensive) card list; platform pages are titled by their name.
         guard name.hasPrefix("account:") else { return name }
         return openAccountCard?.title ?? name
@@ -1165,8 +1182,8 @@ public struct DashboardView: View {
                     Text("\(claudeShown)/\(claudeTotal) Claude · \(codexShown)/\(codexTotal) Codex")
                         .font(.system(size: 9 * VG.scale)).foregroundStyle(.tertiary).monospacedDigit()
                     VGInfoButton(title: L("vm2api 额度", "vm2api quotas"),
-                                 text: L("vm2api 同时跑 Claude 账号和 Codex OAuth：Claude 来自 accounts 库里的 5h/7d 官方窗口，Codex 来自 quota-reader 的确认读数。两者都是普通订阅账号，走同一套卡片和监控勾选；额度分别计算，不相加。数据只读，后台每 5 分钟采样一次。\(empty.isEmpty ? "" : "\n\n没有额度样本的账号不占卡片位，收在下面一行；点开详情可以看它的状态和最后一次读数。")",
-                                         "vm2api runs both Claude accounts and Codex OAuth: Claude comes from the official 5h/7d windows in its accounts database, Codex from the quota-reader cache. Both are ordinary subscriptions using the same cards and monitor selection; quotas are counted separately and never summed. Reads are read-only and sampled every five minutes in the background.\(empty.isEmpty ? "" : "\n\nAccounts without a quota sample are folded into one row instead of taking card space; the details page shows their status and last reading.")"))
+                                 text: L("vm2api 同时跑 Claude 账号和 Codex OAuth：Claude 来自 accounts 库里的 5h/7d 官方窗口，Codex 来自 quota-reader 的确认读数。两者都是普通订阅账号，走同一套卡片和「显示」勾选；额度分别计算，不相加。数据只读，后台每 5 分钟采样一次。只列 vm2api 现在还在、且仍然绑着登录的 VM，删掉 VM 后残留的账号行不会出现。\(empty.isEmpty ? "" : "\n\n没有额度样本的账号不占卡片位，收在下面一行；点开详情可以看它的状态和最后一次读数。")",
+                                         "vm2api runs both Claude accounts and Codex OAuth: Claude comes from the official 5h/7d windows in its accounts database, Codex from the quota-reader cache. Both are ordinary subscriptions using the same cards and the same “显示 / Show” selection; quotas are counted separately and never summed. Reads are read-only and sampled every five minutes in the background. Only logins bound to a VM that still exists are listed, so rows left behind by a deleted VM never appear.\(empty.isEmpty ? "" : "\n\nAccounts without a quota sample are folded into one row instead of taking card space; the details page shows their status and last reading.")"))
                     if !snapshot.claudeError.isEmpty || !snapshot.codexError.isEmpty {
                         Image(systemName: "exclamationmark.triangle").font(.system(size: 9)).foregroundStyle(.orange)
                             .help([snapshot.claudeError, snapshot.codexError].filter { !$0.isEmpty }.joined(separator: "\n"))
@@ -1233,7 +1250,7 @@ public struct DashboardView: View {
     private var monitorHiddenRow: some View {
         HStack(spacing: 6) {
             Image(systemName: "eye.slash").font(VG.caption).foregroundStyle(.secondary)
-            Text(L("订阅已按监控选择隐藏", "Subscriptions hidden by the monitor filter")).font(VG.caption).foregroundStyle(.secondary)
+            Text(L("订阅已按「显示」隐藏", "Subscriptions hidden by the display filter")).font(VG.caption).foregroundStyle(.secondary)
             Spacer(minLength: 4)
             Button(L("显示全部", "Show all")) { monitoredSubsRaw = "" }
                 .buttonStyle(.plain).font(VG.caption)
@@ -1369,7 +1386,8 @@ public struct DashboardView: View {
                                   mode: displayCurrency, quote: exchangeRates.quote, values: quotaValues)
             } else if drillDown == Self.vm2apiPage {
                 VM2APIQuotaDetail(snapshot: vm2apiQuota.snapshot, history: vm2apiQuota.history, now: nowTS,
-                                  refresh: { vm2apiQuota.refreshIfNeeded(force: true) })
+                                  refresh: { vm2apiQuota.refreshIfNeeded(force: true) },
+                                  choose: { goBack(); monitorShown = true })
             } else if drillDown == Self.accountsPage {
                 accountUsageList()
             } else if drillDown == Self.devicesPage {
@@ -1398,7 +1416,10 @@ public struct DashboardView: View {
                 settingsStrip
                 devicesSettings
                 settingsSection
-            } else if let name = drillDown, let llm = (currentLLMs + apiCards).first(where: { $0.name == name }) {
+                notchSettingsSection
+            } else if let name = drillDown, let llm = (currentLLMs + apiCards + report.remoteLLMs.values.flatMap { $0 }).first(where: {
+                $0.name == name || (name == "Antigravity" && $0.name == "Gemini") || (name == "Gemini" && $0.name == "Antigravity")
+            }) {
                 detailPage(for: llm)
             } else {
                 switch tab {
@@ -1632,7 +1653,11 @@ public struct DashboardView: View {
                 AccountQuotaGrid(cards: visible, now: nowTS, unconfirmedIDs: pendingIDs, values: quotaValues,
                                  money: quotaMoneyText, open: { id in
                     if id.hasPrefix("plan:"), let plan = plans.first(where: { "plan:" + $0.id == id }) {
-                        if currentLLMs.contains(where: { $0.name == plan.runtimeName }) { openDetail(plan.runtimeName) }
+                        if let match = (currentLLMs + report.remoteLLMs.values.flatMap { $0 }).first(where: {
+                            $0.name == plan.runtimeName || (plan.brand == "Antigravity" && ($0.name == "Gemini" || $0.name == "Antigravity"))
+                        }) {
+                            openDetail(match.name)
+                        }
                     } else { openDetail("account:" + id) }
                 })
             }
@@ -2140,10 +2165,10 @@ public struct DashboardView: View {
         let mounts = UsageHistory.mountRoots()
         return DisclosureGroup {
             VStack(alignment: .leading, spacing: 8) {
-                VGKeyValue(key: L("本机", "Local"), value: L("~/.claude · ~/.config/claude · ~/.codex（含 archived）· opencode", "~/.claude · ~/.config/claude · ~/.codex (including archived) · opencode"))
+                VGKeyValue(key: L("本机", "Local"), value: L("~/.claude · ~/.config/claude · ~/.codex（含 archived）· ~/.gemini/antigravity* · opencode", "~/.claude · ~/.config/claude · ~/.codex (including archived) · ~/.gemini/antigravity* · opencode"))
                 ForEach(hosts, id: \.self) { host in
                     let note = history.sourceNotes["Codex · \(host)"]
-                    VGKeyValue(key: RemoteCollector.displayName(for: host), value: note ?? L("SSH · Claude / Codex / opencode", "SSH · Claude / Codex / opencode"),
+                    VGKeyValue(key: RemoteCollector.displayName(for: host), value: note ?? L("SSH · Claude / Codex / Antigravity (agy) / opencode", "SSH · Claude / Codex / Antigravity (agy) / opencode"),
                                valueColor: note == nil ? .primary : .secondary)
                 }
                 ForEach(mounts.indices, id: \.self) { i in
@@ -2199,6 +2224,260 @@ public struct DashboardView: View {
         }
         .padding(10)
         .vgFill(0.06, radius: 8)
+    }
+
+    private var notchSettingsSection: some View {
+        let screens = NotchGeometry.sortedScreens()
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(L("状态胶囊 (Notch / Menu Bar)", "Status Capsule (Menu Bar / Notch)"))
+                    .font(VG.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("Orca × VibeDeck")
+                    .font(VG.caption)
+                    .foregroundStyle(.tertiary)
+            }
+            settingRow(L("启用菜单栏状态胶囊", "Enable Status Capsule"),
+                       detail: L("默认嵌入系统菜单栏（自动跨屏显示，不占下方空间）", "Embeds directly in the macOS menu bar without occupying space below"),
+                       isOn: $notchConfig.enabled)
+            if notchConfig.enabled {
+                Divider().opacity(0.5)
+                HStack {
+                    Text(L("形态", "Style")).font(VG.body)
+                    Spacer()
+                    Picker("", selection: $notchConfig.style) {
+                        ForEach(NotchStyle.allCases) { st in Text(st.label).tag(st) }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 195)
+                }
+                .padding(.vertical, 2)
+
+                Divider().opacity(0.5)
+                HStack {
+                    Text(L("材质", "Surface")).font(VG.body)
+                    Spacer()
+                    Picker("", selection: $notchConfig.surface) {
+                        ForEach(NotchSurface.allCases) { sf in Text(sf.label).tag(sf) }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 170)
+                }
+                .padding(.vertical, 2)
+
+                Divider().opacity(0.5)
+                HStack(spacing: 8) {
+                    Text(L("半透明", "Opacity")).font(VG.body)
+                    Spacer()
+                    Slider(value: $notchConfig.idleOpacity, in: 0.35...1.0)
+                        .controlSize(.small)
+                        .frame(width: 120)
+                    Text("\(Int(round(notchConfig.idleOpacity * 100)))%")
+                        .font(VG.caption).monospacedDigit().foregroundStyle(.secondary)
+                        .frame(width: 34, alignment: .trailing)
+                }
+                .padding(.vertical, 2)
+
+                Divider().opacity(0.5)
+                HStack {
+                    Text(L("悬停展开", "Hover")).font(VG.body)
+                    Spacer()
+                    Picker("", selection: $notchConfig.hoverExpand) {
+                        ForEach(NotchHoverExpand.allCases) { he in Text(he.label).tag(he) }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 185)
+                }
+                .padding(.vertical, 2)
+
+                if notchConfig.style == .menuBar {
+                    Divider().opacity(0.5)
+                    settingRow(L("合并原小狗图标", "Merge standalone pup icon"),
+                               detail: L("只保留一个菜单栏胶囊并暂停独立小狗动画；右键胶囊或点「主面板」打开 VibeDeck", "Single capsule in menu bar; right-click or click App to open VibeDeck"),
+                               isOn: $notchConfig.mergeMenuBarIcon)
+                    Text(L("按住 ⌘ 拖动胶囊即可自由放到菜单栏任意空位（跨屏自动同步，无多余留白或遮挡）。", "Hold ⌘ and drag the compact capsule to any position in the menu bar across all displays."))
+                        .font(VG.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 2)
+                } else {
+                    Divider().opacity(0.5)
+                    HStack {
+                        Text(L("常态模式", "Display")).font(VG.body)
+                        Spacer()
+                        Picker("", selection: $notchConfig.displayMode) {
+                            ForEach(NotchDisplayMode.allCases) { mode in Text(mode.label).tag(mode) }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 150)
+                    }
+                    .padding(.vertical, 2)
+
+                    Divider().opacity(0.5)
+                    HStack {
+                        Text(L("屏幕范围", "Displays")).font(VG.body)
+                        Spacer()
+                        Picker("", selection: $notchConfig.screenScope) {
+                            ForEach(NotchScreenScope.allCases) { sc in Text(sc.label).tag(sc) }
+                        }
+                        .labelsHidden()
+                        .frame(width: 150)
+                    }
+                    .padding(.vertical, 2)
+
+                    if notchConfig.screenScope == .single && !screens.isEmpty {
+                        HStack {
+                            Text(L("目标屏幕", "Target display")).font(VG.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Picker("", selection: $notchConfig.pinnedScreenIndex) {
+                                ForEach(Array(screens.enumerated()), id: \.offset) { idx, scr in
+                                    Text(L("屏 \(idx + 1) · \(scr.localizedName)", "Display \(idx + 1) · \(scr.localizedName)")).tag(idx)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 170)
+                        }
+                    }
+
+                    if abs(notchConfig.horizontalOffset) >= 1 {
+                        HStack {
+                            Text(L("水平偏移 \(Int(notchConfig.horizontalOffset))pt", "Horizontal offset \(Int(notchConfig.horizontalOffset))pt"))
+                                .font(VG.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Button(L("回正居中", "Center")) { notchConfig.horizontalOffset = 0 }
+                                .font(VG.caption)
+                                .buttonStyle(.borderless)
+                        }
+                    }
+                }
+
+                Divider().opacity(0.5)
+                HStack(spacing: 5) {
+                    Text(L("显示内容", "Chips")).font(VG.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    notchChipToggle(L("运行", "Run"), isOn: $notchConfig.showRunning)
+                    notchChipToggle(L("待确认", "Pend"), isOn: $notchConfig.showPending)
+                    notchChipToggle(L("额度", "Quota"), isOn: $notchConfig.showQuota)
+                    notchChipToggle(L("池点", "Dots"), isOn: $notchConfig.showPoolDots)
+                    notchChipToggle("Token", isOn: $notchConfig.showTokens)
+                }
+                .padding(.vertical, 3)
+
+                Divider().opacity(0.5)
+                HStack {
+                    Text(L("额度口径", "Quota display")).font(VG.body)
+                    Spacer()
+                    Picker("", selection: $notchConfig.quotaStyle) {
+                        ForEach(NotchQuotaStyle.allCases) { st in Text(st.label).tag(st) }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 150)
+                }
+                .padding(.vertical, 2)
+
+                Divider().opacity(0.5)
+                settingRow(L("全局快捷键", "Global shortcuts"),
+                           detail: L("无需辅助功能权限，跨屏瞬移鼠标并自动聚焦目标屏最顶层应用", "Switch display, move cursor, and focus top app from anywhere"),
+                           isOn: $notchConfig.hotkeyEnabled)
+                if notchConfig.hotkeyEnabled {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text(L("切屏快捷键", "Switch display")).font(VG.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            hotkeyRecorderButton(
+                                current: notchConfig.switchHotkey.label,
+                                isRecording: hotkeyRecorder.activeTarget == .switchScreen
+                            ) {
+                                hotkeyRecorder.toggle(target: .switchScreen) { captured in
+                                    notchConfig.switchHotkey = captured
+                                }
+                            }
+                        }
+                        HStack(spacing: 4) {
+                            Spacer()
+                            ForEach(NotchHotkey.switchPresets, id: \.label) { preset in
+                                notchChipToggle(preset.label, isOn: Binding(
+                                    get: { notchConfig.switchHotkey == preset },
+                                    set: { _ in
+                                        hotkeyRecorder.cancel()
+                                        notchConfig.switchHotkey = preset
+                                    }
+                                ))
+                            }
+                        }
+
+                        HStack(spacing: 6) {
+                            Text(L("展开 / 收起", "Toggle drawer")).font(VG.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            hotkeyRecorderButton(
+                                current: notchConfig.drawerHotkey.label,
+                                isRecording: hotkeyRecorder.activeTarget == .toggleDrawer
+                            ) {
+                                hotkeyRecorder.toggle(target: .toggleDrawer) { captured in
+                                    notchConfig.drawerHotkey = captured
+                                }
+                            }
+                        }
+                        HStack(spacing: 4) {
+                            Spacer()
+                            ForEach(NotchHotkey.drawerPresets, id: \.label) { preset in
+                                notchChipToggle(preset.label, isOn: Binding(
+                                    get: { notchConfig.drawerHotkey == preset },
+                                    set: { _ in
+                                        hotkeyRecorder.cancel()
+                                        notchConfig.drawerHotkey = preset
+                                    }
+                                ))
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+        .padding(10)
+        .vgFill(0.06, radius: 8)
+    }
+
+    private func hotkeyRecorderButton(current: String, isRecording: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(isRecording ? Color.accentColor : Color.secondary.opacity(0.45))
+                    .frame(width: 5, height: 5)
+                Text(isRecording ? L("请按组合键… (Esc)", "Press keys… (Esc)") : "\(current) · \(L("录制", "Rec"))")
+                    .font(VG.font(10.5, .semibold).monospaced())
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(
+                Capsule().fill(isRecording ? Color.accentColor.opacity(0.20) : Color.primary.opacity(0.08))
+            )
+            .overlay(
+                Capsule().strokeBorder(isRecording ? Color.accentColor : Color.primary.opacity(0.14), lineWidth: 0.75)
+            )
+            .foregroundStyle(isRecording ? Color.accentColor : .primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func notchChipToggle(_ title: String, isOn: Binding<Bool>) -> some View {
+        Button { isOn.wrappedValue.toggle() } label: {
+            Text(title)
+                .font(VG.font(10, isOn.wrappedValue ? .semibold : .medium))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(
+                    Capsule().fill(isOn.wrappedValue ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.06))
+                )
+                .foregroundStyle(isOn.wrappedValue ? Color.accentColor : .secondary)
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - 设置 · 设备
@@ -2734,16 +3013,17 @@ public struct DashboardView: View {
     @ViewBuilder
     private func detailPage(for llm: DetectedLLMRuntime) -> some View {
         let d = llm.platformDetail
+        let isAgy = llm.name == "Gemini" || llm.name == "Antigravity"
 
         // 1. 额度环
         if llm.hasQuota {
             card {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .top), count: 2), spacing: 12) {
                     if let fh = llm.fiveHour {
-                        quotaRing(label: L("5 小时窗口", "5-hour window"), win: fh).frame(maxWidth: .infinity)
+                        quotaRing(label: isAgy ? L("Gemini 5 小时", "Gemini 5h") : L("5 小时窗口", "5-hour window"), win: fh).frame(maxWidth: .infinity)
                     }
                     if let sd = llm.sevenDay {
-                        quotaRing(label: llm.name == "Grok" ? L("周窗口", "Weekly window") : L("7 天窗口", "7-day window"), win: sd).frame(maxWidth: .infinity)
+                        quotaRing(label: isAgy ? L("Gemini 7 天", "Gemini 7d") : (llm.name == "Grok" ? L("周窗口", "Weekly window") : L("7 天窗口", "7-day window")), win: sd).frame(maxWidth: .infinity)
                     }
                     if let sf = llm.secondaryFiveHour {
                         quotaRing(label: "\(UIFormat.tier(llm.secondaryPoolName)) 5H", win: sf).frame(maxWidth: .infinity)
@@ -2756,7 +3036,8 @@ public struct DashboardView: View {
         }
 
         // 1.5 燃烧速率（窗口长度已知才算：本窗口迄今的平均速度）
-        let burns: [(String, Burn)] = [(L("5 小时", "5 hours"), llm.fiveHour), (L("周", "Week"), llm.sevenDay),
+        let burns: [(String, Burn)] = [(isAgy ? L("Gemini 5 小时", "Gemini 5 hours") : L("5 小时", "5 hours"), llm.fiveHour),
+                                       (isAgy ? L("Gemini 周", "Gemini week") : L("周", "Week"), llm.sevenDay),
                                        (L("\(UIFormat.tier(llm.secondaryPoolName)) 5 小时", "\(UIFormat.tier(llm.secondaryPoolName)) 5 hours"), llm.secondaryFiveHour),
                                        (L("\(UIFormat.tier(llm.secondaryPoolName)) 周", "\(UIFormat.tier(llm.secondaryPoolName)) week"), llm.secondarySevenDay)]
             .compactMap { label, w in w?.burn(now: nowTS).map { (label, $0) } }

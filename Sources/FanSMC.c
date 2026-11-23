@@ -12,6 +12,7 @@
 #include "FanSMC.h"
 
 #include <IOKit/IOKitLib.h>
+#include <pthread.h>
 #include <string.h>
 
 typedef struct {
@@ -55,34 +56,35 @@ enum {
     VG_SMC_WRITE_BYTES = 6,
     VG_SMC_GET_KEY_FROM_INDEX = 8,
     VG_SMC_METHOD = 2,
+    VG_SMC_CACHE_SLOTS = 512,
 };
 
+typedef struct {
+    uint32_t key;
+    VGSMCKeyInfo info;
+} VGSMCKeyCacheEntry;
+
 static io_connect_t vg_connection = IO_OBJECT_NULL;
+static pthread_mutex_t vg_smc_mutex = PTHREAD_MUTEX_INITIALIZER;
+static VGSMCKeyCacheEntry vg_key_cache[VG_SMC_CACHE_SLOTS];
 
 static kern_return_t vg_call(VGSMCParam *input, VGSMCParam *output) {
     size_t size = sizeof(*output);
     return IOConnectCallStructMethod(vg_connection, VG_SMC_METHOD, input, sizeof(*input), output, &size);
 }
 
-int vg_smc_open(void) {
-    if (vg_connection != IO_OBJECT_NULL) return 0;
-    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"));
-    if (service == IO_OBJECT_NULL) return KERN_FAILURE;
-    kern_return_t result = IOServiceOpen(service, mach_task_self(), 0, &vg_connection);
-    IOObjectRelease(service);
-    if (result != KERN_SUCCESS) vg_connection = IO_OBJECT_NULL;
-    return (int)result;
-}
-
-void vg_smc_close(void) {
-    if (vg_connection != IO_OBJECT_NULL) {
-        IOServiceClose(vg_connection);
-        vg_connection = IO_OBJECT_NULL;
+static int vg_lookup_key_info(uint32_t key, VGSMCKeyInfo *out_info) {
+    if (key != 0) {
+        uint32_t h = (key * 2654435761u) & (VG_SMC_CACHE_SLOTS - 1);
+        for (uint32_t probe = 0; probe < 8; ++probe) {
+            uint32_t idx = (h + probe) & (VG_SMC_CACHE_SLOTS - 1);
+            if (vg_key_cache[idx].key == key) {
+                *out_info = vg_key_cache[idx].info;
+                return 0;
+            }
+            if (vg_key_cache[idx].key == 0) break;
+        }
     }
-}
-
-int vg_smc_read(uint32_t key, uint32_t *type, uint32_t *size, uint8_t *bytes) {
-    if (vg_connection == IO_OBJECT_NULL) return KERN_INVALID_ARGUMENT;
     VGSMCParam input;
     VGSMCParam output;
     memset(&input, 0, sizeof(input));
@@ -92,12 +94,71 @@ int vg_smc_read(uint32_t key, uint32_t *type, uint32_t *size, uint8_t *bytes) {
     kern_return_t result = vg_call(&input, &output);
     if (result != KERN_SUCCESS) return (int)result;
     if (output.result != 0) return 0x10000 | output.result;
+    *out_info = output.keyInfo;
+    if (key != 0) {
+        uint32_t h = (key * 2654435761u) & (VG_SMC_CACHE_SLOTS - 1);
+        for (uint32_t probe = 0; probe < 8; ++probe) {
+            uint32_t idx = (h + probe) & (VG_SMC_CACHE_SLOTS - 1);
+            if (vg_key_cache[idx].key == 0 || vg_key_cache[idx].key == key) {
+                vg_key_cache[idx].key = key;
+                vg_key_cache[idx].info = output.keyInfo;
+                break;
+            }
+        }
+    }
+    return 0;
+}
 
-    VGSMCKeyInfo info = output.keyInfo;
+int vg_smc_open(void) {
+    pthread_mutex_lock(&vg_smc_mutex);
+    if (vg_connection != IO_OBJECT_NULL) {
+        pthread_mutex_unlock(&vg_smc_mutex);
+        return 0;
+    }
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"));
+    if (service == IO_OBJECT_NULL) {
+        pthread_mutex_unlock(&vg_smc_mutex);
+        return KERN_FAILURE;
+    }
+    kern_return_t result = IOServiceOpen(service, mach_task_self(), 0, &vg_connection);
+    IOObjectRelease(service);
+    if (result != KERN_SUCCESS) vg_connection = IO_OBJECT_NULL;
+    pthread_mutex_unlock(&vg_smc_mutex);
+    return (int)result;
+}
+
+void vg_smc_close(void) {
+    pthread_mutex_lock(&vg_smc_mutex);
+    if (vg_connection != IO_OBJECT_NULL) {
+        IOServiceClose(vg_connection);
+        vg_connection = IO_OBJECT_NULL;
+    }
+    memset(vg_key_cache, 0, sizeof(vg_key_cache));
+    pthread_mutex_unlock(&vg_smc_mutex);
+}
+
+int vg_smc_read(uint32_t key, uint32_t *type, uint32_t *size, uint8_t *bytes) {
+    pthread_mutex_lock(&vg_smc_mutex);
+    if (vg_connection == IO_OBJECT_NULL) {
+        pthread_mutex_unlock(&vg_smc_mutex);
+        return KERN_INVALID_ARGUMENT;
+    }
+    VGSMCKeyInfo info;
+    int info_status = vg_lookup_key_info(key, &info);
+    if (info_status != 0) {
+        pthread_mutex_unlock(&vg_smc_mutex);
+        return info_status;
+    }
+
+    VGSMCParam input;
+    VGSMCParam output;
+    memset(&input, 0, sizeof(input));
+    memset(&output, 0, sizeof(output));
+    input.key = key;
     input.keyInfo = info;
     input.data8 = VG_SMC_READ_BYTES;
-    memset(&output, 0, sizeof(output));
-    result = vg_call(&input, &output);
+    kern_return_t result = vg_call(&input, &output);
+    pthread_mutex_unlock(&vg_smc_mutex);
     if (result != KERN_SUCCESS) return (int)result;
     if (output.result != 0) return 0x10000 | output.result;
 
@@ -108,7 +169,11 @@ int vg_smc_read(uint32_t key, uint32_t *type, uint32_t *size, uint8_t *bytes) {
 }
 
 int vg_smc_write(uint32_t key, uint32_t type, uint32_t size, const uint8_t *bytes) {
-    if (vg_connection == IO_OBJECT_NULL || bytes == NULL || size > 32) return KERN_INVALID_ARGUMENT;
+    pthread_mutex_lock(&vg_smc_mutex);
+    if (vg_connection == IO_OBJECT_NULL || bytes == NULL || size > 32) {
+        pthread_mutex_unlock(&vg_smc_mutex);
+        return KERN_INVALID_ARGUMENT;
+    }
     VGSMCParam input;
     VGSMCParam output;
     memset(&input, 0, sizeof(input));
@@ -119,13 +184,18 @@ int vg_smc_write(uint32_t key, uint32_t type, uint32_t size, const uint8_t *byte
     input.data8 = VG_SMC_WRITE_BYTES;
     memcpy(input.bytes, bytes, size);
     kern_return_t result = vg_call(&input, &output);
+    pthread_mutex_unlock(&vg_smc_mutex);
     if (result != KERN_SUCCESS) return (int)result;
     if (output.result != 0) return 0x10000 | output.result;
     return 0;
 }
 
 int vg_smc_key_at(uint32_t index, uint32_t *key) {
-    if (vg_connection == IO_OBJECT_NULL || key == NULL) return KERN_INVALID_ARGUMENT;
+    pthread_mutex_lock(&vg_smc_mutex);
+    if (vg_connection == IO_OBJECT_NULL || key == NULL) {
+        pthread_mutex_unlock(&vg_smc_mutex);
+        return KERN_INVALID_ARGUMENT;
+    }
     VGSMCParam input;
     VGSMCParam output;
     memset(&input, 0, sizeof(input));
@@ -133,6 +203,7 @@ int vg_smc_key_at(uint32_t index, uint32_t *key) {
     input.data8 = VG_SMC_GET_KEY_FROM_INDEX;
     input.data32 = index;
     kern_return_t result = vg_call(&input, &output);
+    pthread_mutex_unlock(&vg_smc_mutex);
     if (result != KERN_SUCCESS) return (int)result;
     if (output.result != 0) return 0x10000 | output.result;
     *key = output.key;

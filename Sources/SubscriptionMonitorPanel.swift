@@ -30,8 +30,8 @@ struct SubscriptionMonitorControl: View {
     var body: some View {
         Button { isPresented.toggle() } label: {
             HStack(spacing: 4) {
-                Image(systemName: "checklist").font(.system(size: 9 * VG.scale, weight: .bold))
-                Text(L("监控", "Monitor")).font(VG.font(10.5, .semibold))
+                Image(systemName: "eye").font(.system(size: 9 * VG.scale, weight: .bold))
+                Text(L("显示", "Show")).font(VG.font(10.5, .semibold))
                 Text(summary).font(VG.font(9.5, .semibold)).monospacedDigit()
                     .foregroundStyle(.secondary)
                 Image(systemName: "chevron.down").font(.system(size: 7, weight: .bold)).foregroundStyle(.tertiary)
@@ -50,7 +50,7 @@ struct SubscriptionMonitorControl: View {
             SubscriptionMonitorPanel(entries: entries, isSelected: isSelected, toggle: toggle,
                                      selectAll: selectAll, selectNone: selectNone)
         }
-        .help(L("选择首页要显示的订阅；包括 vm2api 的 Claude / Codex。只影响显示，不改变采集与告警。",
+        .help(L("选择首页要显示的订阅，包括 vm2api 的 Claude / Codex；再次打开会沿用勾选。只影响显示，不改变采集与告警。",
                 "Choose which subscriptions the overview shows, including vm2api Claude/Codex. Display only — collection and alerts are unchanged."))
         .accessibilityIdentifier("subscriptions.monitor")
     }
@@ -91,7 +91,7 @@ struct SubscriptionMonitorPanel: View {
                         section(group.name, group.entries)
                     }
                     if entries.isEmpty {
-                        Text(L("还没有可监控的订阅", "No subscriptions to monitor yet"))
+                        Text(L("还没有可显示的订阅", "No subscriptions to show yet"))
                             .font(VG.caption).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 24)
                     }
@@ -108,7 +108,7 @@ struct SubscriptionMonitorPanel: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(L("监控订阅", "Monitor subscriptions")).font(VG.headline)
+                Text(L("显示哪些订阅", "Subscriptions to show")).font(VG.headline)
                 Spacer(minLength: 4)
                 Text("\(selectedCount)/\(entries.count)")
                     .font(VG.font(12, .semibold)).monospacedDigit()

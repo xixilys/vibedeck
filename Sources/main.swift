@@ -1,3 +1,4 @@
+import Carbon.HIToolbox
 import Cocoa
 import SwiftUI
 import SQLite3
@@ -36,7 +37,7 @@ if CommandLine.arguments.contains("--sync-prices") {
 }
 
 // Read-only diagnostics wait for discovery explicitly; normal UI readers use the cache.
-if CommandLine.arguments.contains("--debug-devices") || CommandLine.arguments.contains("--debug-remote") {
+if CommandLine.arguments.contains("--debug-devices") || CommandLine.arguments.contains("--debug-remote") || CommandLine.arguments.contains("--debug-tasks") {
     let discovery = DispatchSemaphore(value: 0)
     RemoteCollector.refreshDiscoveryIfDue(force: true) { discovery.signal() }
     _ = discovery.wait(timeout: .now() + 6)
@@ -59,6 +60,29 @@ if CommandLine.arguments.contains("--debug-devices") {
                 print("  \(row.name) tier=\(row.tier) \(row.detail) 5h=\(window(row.fiveHour)) week=\(window(row.sevenDay)) secondary=\(row.secondaryPoolName) 5h=\(window(row.secondaryFiveHour)) week=\(window(row.secondarySevenDay))")
             }
         }
+    }
+    exit(0)
+}
+
+// `VibeDeck --debug-tasks`: end-to-end live snapshot check across Mac Orca, agy-rounds, WSL Orca, and WSL SSH probes.
+if CommandLine.arguments.contains("--debug-tasks") {
+    let snap = OrcaMonitor.collectLiveSnapshotSync()
+    print("tasks summary: active=\(snap.activeTaskCount) mac=\(snap.macActiveCount) wsl=\(snap.wslActiveCount) blocked=\(snap.blockedTaskCount) recentFailed=\(snap.recentFailedCount) urgentPending=\(snap.urgentPending.count) unreadPending=\(snap.unreadPending.count)")
+    for col in snap.collectors {
+        let msText = col.latencyMs.map { "\($0)ms" } ?? "-"
+        print("collector [\(col.id)] label=\(col.label) ok=\(col.reachable) active=\(col.activeCount) latency=\(msText) detail=\(col.detail) warning=\(col.warning ?? "none")")
+    }
+    if let wsl = snap.wslSummary {
+        print("wsl summary: ok=\(wsl.reachable) memFreeGB=\(wsl.memFreeGB.map { String(format: "%.1f", $0) } ?? "-") diskFreeGB=\((wsl.scratchDiskFreeGB ?? wsl.rootDiskFreeGB).map { String(format: "%.1f", $0) } ?? "-") schedHub=\(wsl.schedHubAlive) warnings=\(wsl.warnings) error=\(wsl.error ?? "none")")
+    }
+    for task in snap.tasks {
+        print("ACTIVE [\(task.host.rawValue)/\(task.source.rawValue)/\(task.status.rawValue)] proj=\(task.project) title=\(task.title) model=\(task.agentOrModel) phase=\(task.phaseText)")
+    }
+    for item in snap.pending {
+        print("PENDING [\(item.kind.rawValue)] title=\(item.title) sub=\(item.subtitle) preview=\(item.preview)")
+    }
+    for task in snap.recentTasks {
+        print("RECENT [\(task.host.rawValue)/\(task.source.rawValue)/\(task.status.rawValue)] proj=\(task.project) title=\(task.title) phase=\(task.phaseText)")
     }
     exit(0)
 }
@@ -908,6 +932,60 @@ if CommandLine.arguments.contains("--selftest") {
         precondition(UsageHistory.remoteSourceNote(cli: "Claude", hasHistory: false, isRefreshing: false, failure: "offline") != UsageHistory.remoteSourceNote(cli: "Claude", hasHistory: true, isRefreshing: false, failure: "offline"))
         precondition(UsageHistory.remoteSourceNote(cli: "Claude", hasHistory: true, isRefreshing: false, failure: nil) == nil)
         precondition(UsageHistory.remoteSourceNote(cli: "Claude", hasHistory: true, isRefreshing: true, failure: "offline")?.contains("offline") == false)
+
+        // Antigravity (`agy`) quota parsing, multi-source merging, dual-pool PlanQuota cards, and SQLite step decoding
+        let agyUsageJSON = """
+        {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+          {"name":"Gemini Models","buckets":[
+            {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.937,"reset_time":"2026-11-24T14:19:50Z"},
+            {"id":"gemini-5h","window":"5h","remaining_fraction":0.748,"reset_time":"2026-11-17T19:19:50Z"}
+          ]},
+          {"name":"Claude and GPT models","buckets":[
+            {"id":"3p-weekly","window":"weekly","remaining_fraction":0.85,"reset_time":"2026-11-24T17:28:21Z"},
+            {"id":"3p-5h","window":"5h","remaining_fraction":1.0,"reset_time":"2026-11-17T22:28:21Z"}
+          ]}
+        ]}}}
+        """.data(using: .utf8)!
+        let parsedPools = ProcessScanner.parseAgyUsageCommandOutput(agyUsageJSON, now: now)!
+        precondition((parsedPools["gemini"]?["5h"]?["remaining_fraction"] as? Double) == 0.748)
+        precondition((parsedPools["3p"]?["weekly"]?["remaining_fraction"] as? Double) == 0.85)
+        let magpieFixture: [String: Any] = [
+            "antigravity-bridge/api key": [
+                "quota": [
+                    "provider": "antigravity-bridge",
+                    "readAt": "2026-11-18T02:22:02Z",
+                    "windows": [
+                        ["name": "Gemini · 5 hours", "used": 20.0, "resetsAt": "2026-11-18T07:00:00Z"],
+                        ["name": "Claude & GPT · 7 days", "used": 42.5, "resetsAt": "2026-11-24T17:28:21Z"]
+                    ]
+                ]
+            ]
+        ]
+        let mergedAgy = ProcessScanner.mergeAgyQuotaSources(
+            poolSnapshots: [(["pools": parsedPools, "updated_at": now + 100], "agy /usage")],
+            magpieRoot: magpieFixture,
+            schedRoot: nil
+        )
+        precondition(mergedAgy.native5h?.usedPct == 25 && abs((mergedAgy.native5h?.rawUsedPercent ?? 0) - 25.2) < 0.01)
+        precondition(mergedAgy.tpW?.usedPct == 15 && abs((mergedAgy.tpW?.rawUsedPercent ?? 0) - 15.0) < 0.01)
+        let agyRuntime = DetectedLLMRuntime(
+            name: "Gemini", isRunning: true, tier: "个人 OAuth", detail: "1 会话",
+            fiveHour: mergedAgy.native5h, sevenDay: mergedAgy.nativeW,
+            secondaryPoolName: "三方", secondaryFiveHour: mergedAgy.tp5h, secondarySevenDay: mergedAgy.tpW,
+            isFullWidth: true
+        )
+        let agyPlans = PlanQuota.collect(local: [agyRuntime], remote: [:], now: now)
+        precondition(agyPlans.map(\.id) == ["Antigravity:", "Antigravity:3p"])
+        precondition(agyPlans[0].title == "Antigravity · Gemini" && agyPlans[1].badge == "Claude/GPT")
+        // Protobuf step metadata: field 1 = Timestamp(seconds=1794931234), field 9 = Usage(in=13239, out=31, think=26)
+        let protoBytes: [UInt8] = [
+            0x0A, 0x06, 0x08, 0xA2, 0xF4, 0xF1, 0xD7, 0x06,
+            0x4A, 0x07, 0x10, 0xB7, 0x67, 0x18, 0x1F, 0x48, 0x1A
+        ]
+        protoBytes.withUnsafeBytes { buf in
+            let step = ProcessScanner.decodeAgyStepMetadata(buf)
+            precondition(step?.timestamp == 1794931234 && step?.input == 13239 && step?.output == 31 && step?.thinking == 26)
+        }
     }
     precondition(Fmt.modelDisplayName("claude-fable-5-1") == "Fable 5.1")
     precondition(Fmt.modelDisplayName("claude-opus-5") == "Opus 5")
@@ -2012,7 +2090,366 @@ if CommandLine.arguments.contains("--selftest") {
     print("降智检测: \(health.status) · \(health.headline) · 会话 \(health.sessionsScanned) 轮 \(health.turnsScanned) · 当前 \(health.currentModels)")
     for f in health.findings.prefix(8) { print("  [\(f.severity)] \(f.source) \(f.title) · \(f.detail) · \(f.session)") }
     if !history.error.isEmpty { print("汇总说明：\(history.error)") }
-    print("新增纯函数、Tab 迁移和增量缓存自测通过")
+
+    // 1) AgyUsage transcript.jsonl parser
+    do {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("vg-agy-test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let tx = tmp.appendingPathComponent(".gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript.jsonl")
+        try! FileManager.default.createDirectory(at: tx.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let lines = [
+            "{\"step_index\":1,\"created_at\":\"2026-11-23T03:00:00Z\",\"model\":\"gemini-4-hydrogen-high\",\"input_tokens\":1200,\"cache_read_tokens\":800,\"output_tokens\":150}",
+            "{\"step_index\":2,\"created_at\":\"2026-11-23T03:01:00Z\",\"model\":\"gemini-4-hydrogen-high\",\"input_tokens\":0,\"cache_read_tokens\":0,\"output_tokens\":0}"
+        ].joined(separator: "\n")
+        try! Data(lines.utf8).write(to: tx)
+        let found = AgyUsage.files(home: tmp.path)
+        precondition(found.count == 1 && found[0] == tx.path)
+        let recs = AgyUsage.records(path: tx.path, source: "Antigravity")
+        precondition(recs.count == 1)
+        let r = recs["agy:conv-1:1"]!
+        precondition(r.source == "Antigravity" && r.model == "gemini-4-hydrogen-high" && r.session == "conv-1")
+        precondition(r.usage.ctx == 2000 && r.usage.cacheRead == 800 && r.usage.out == 150)
+    }
+
+    // 2) OrcaMonitor pure snapshot parser & dismissal (including null orcaSessionId fallback)
+    do {
+        let nowTS: TimeInterval = 1_795_400_000
+        let agentsJSON = """
+        {"ok":true,"result":{"agents":[
+          {"orcaSessionId":"s1","agent":"antigravity","state":"working","worktreeId":"wt1","paneKey":"t1:l1","workspace":"SpliceKV","repo":"SpliceKV","title":"轮次外壳","updatedAt":1795400000000},
+          {"orcaSessionId":null,"agent":"dsh-tui","state":"working","worktreeId":"wt1b","paneKey":"t2:l2","workspace":"DSH","repo":"dsh","title":"No UUID agent","updatedAt":1795399950000},
+          {"orcaSessionId":"s2","agent":"claude","state":"waiting","worktreeId":"wt2","paneKey":"t3:l3","workspace":"DSE","repo":"dse_harness","title":"Permission prompt","lastAssistantMessage":"Allow rm?","updatedAt":1795399900000},
+          {"orcaSessionId":"s3","agent":"codex","state":"done","worktreeId":"wt3","paneKey":"t4:l4","workspace":"DiagRTL","repo":"DiagRTL","title":"Review done","lastAssistantMessage":"All tests pass","updatedAt":1795399800000}
+        ]}}
+        """.data(using: .utf8)
+        let wtJSON = """
+        {"ok":true,"result":{"worktrees":[
+          {"worktreeId":"wt3","displayName":"DiagRTL","repo":"DiagRTL","isArchived":false,"unread":true,"lastActivityAt":1795399800000,"agents":[{"orcaSessionId":"s3","state":"done"}]},
+          {"worktreeId":"wt-empty","displayName":"Old","repo":"old","isArchived":false,"unread":true,"lastActivityAt":1795300000000,"agents":[]}
+        ]}}
+        """.data(using: .utf8)
+        let inboxJSON = """
+        {"ok":true,"result":{"messages":[
+          {"id":"m1","type":"question","from":"orca_session_id:s1","subject":"L3 审批","handled":false,"body":"是否合入主干？"},
+          {"id":"m2","type":"question","from":"orca_session_id:s1","subject":"已处理","handled":true,"body":"old"}
+        ]}}
+        """.data(using: .utf8)
+        let parsed = OrcaMonitor.parseSnapshot(agentListJSON: agentsJSON, worktreePSJSON: wtJSON, inboxJSON: inboxJSON, dismissed: [:], now: nowTS)
+        precondition(parsed.reachable && parsed.runningCount == 2 && parsed.running[0].id == "s1" && parsed.running[1].id == "t2:l2")
+        precondition(parsed.pendingCount == 3 && parsed.urgentCount == 2)
+        precondition(parsed.pending[0].kind == .approval && parsed.pending[1].kind == .inbox && parsed.pending[2].kind == .unread)
+        let afterDismiss = OrcaMonitor.parseSnapshot(agentListJSON: agentsJSON, worktreePSJSON: wtJSON, inboxJSON: inboxJSON, dismissed: ["unread:wt3": 1_795_399_800], now: nowTS)
+        precondition(afterDismiss.pendingCount == 2)
+    }
+
+    // 2b) OrcaMonitor agy-rounds / bg.py / multipool_swarm / WSL multi-source merge & silence detection
+    do {
+        let nowTS: TimeInterval = 1_795_420_000
+        let fm = FileManager.default
+        let fxRoot = (NSTemporaryDirectory() as NSString).appendingPathComponent("vg-agy-selftest-\(ProcessInfo.processInfo.processIdentifier)")
+        try? fm.removeItem(atPath: fxRoot)
+        defer { try? fm.removeItem(atPath: fxRoot) }
+
+        let skvDir = (fxRoot as NSString).appendingPathComponent("run/SpliceKV")
+        let skvJobs = (skvDir as NSString).appendingPathComponent("jobs")
+        let swarmDir = (fxRoot as NSString).appendingPathComponent("swarms/skv-c-line")
+        let blockedSwarmDir = (fxRoot as NSString).appendingPathComponent("swarms/skv-blocked")
+        try! fm.createDirectory(atPath: skvJobs, withIntermediateDirectories: true)
+        try! fm.createDirectory(atPath: swarmDir, withIntermediateDirectories: true)
+        try! fm.createDirectory(atPath: blockedSwarmDir, withIntermediateDirectories: true)
+
+        let myPID = Int(getpid())
+        try! "{\"SpliceKV\":{\"terminal\":\"term_skv\",\"pid\":\(myPID),\"project_dir\":\"/Volumes/remote/project/SpliceKV\"}}".write(
+            toFile: (fxRoot as NSString).appendingPathComponent("peers.json"), atomically: true, encoding: .utf8
+        )
+        try! "\(myPID)\n".write(toFile: (skvDir as NSString).appendingPathComponent("shell.pid"), atomically: true, encoding: .utf8)
+        try! "{\"name\":\"SpliceKV\",\"model\":\"gemini-4-hydrogen-high\",\"started\":\"2026-11-23T16:00:00+09:00\"}".write(
+            toFile: (skvDir as NSString).appendingPathComponent("config.json"), atomically: true, encoding: .utf8
+        )
+        try! "{\"round\":191,\"status\":\"SUCCESS\"}\n".write(
+            toFile: (skvDir as NSString).appendingPathComponent("rounds.jsonl"), atomically: true, encoding: .utf8
+        )
+
+        let jobLogPath = (skvJobs as NSString).appendingPathComponent("b-line-raw.log")
+        try! "running codex raw audit\nstep 3 ok\n".write(toFile: jobLogPath, atomically: true, encoding: .utf8)
+
+        let aliveJob: [String: Any] = [
+            "tag": "b-line-raw", "status": "running", "pid": myPID, "child_pid": myPID,
+            "cmd": ["codex", "exec", "-m", "gpt-6.2-sol"], "cwd": "/Volumes/remote/project/SpliceKV",
+            "log": jobLogPath, "started": "2026-11-23T16:10:00+09:00"
+        ]
+        let deadJob: [String: Any] = [
+            "tag": "ghost-job", "status": "running", "pid": 999_999_99,
+            "cmd": ["python3", "old.py"], "log": jobLogPath, "started": "2026-11-23T16:05:00+09:00"
+        ]
+        let daemonJob: [String: Any] = [
+            "tag": "inbox-watch", "status": "running", "pid": myPID,
+            "cmd": ["python3", "inbox_watch.py"], "started": "2026-11-23T15:00:00+09:00"
+        ]
+        let swarmJob: [String: Any] = [
+            "tag": "c-line-roofline", "status": "running", "pid": myPID,
+            "cmd": ["python3", "-I", "/tools/multipool_swarm.py", "run", "--dir", swarmDir],
+            "log": jobLogPath, "started": "2026-11-23T16:15:00+09:00"
+        ]
+        let blockedSwarmJob: [String: Any] = [
+            "tag": "a-line-v2", "status": "failed", "pid": 999_999_98, "rc": 1,
+            "cmd": ["python3", "-I", "/tools/multipool_swarm.py", "run", "--dir", blockedSwarmDir],
+            "log": jobLogPath, "started": "2026-11-23T16:16:00+09:00"
+        ]
+        let supersededFailJob: [String: Any] = [
+            "tag": "b-line-raw-r1", "status": "failed", "pid": 999_999_97, "rc": 1,
+            "cmd": ["codex", "exec", "-m", "gpt-6.2-sol"],
+            "log": jobLogPath, "started": "2026-11-23T16:07:00+09:00", "ended": "2026-11-23T16:08:00+09:00"
+        ]
+        for (name, obj) in [("b-line-raw.json", aliveJob), ("b-line-raw-r1.json", supersededFailJob), ("ghost-job.json", deadJob), ("inbox-watch.json", daemonJob), ("c-line-roofline.json", swarmJob), ("a-line-v2.json", blockedSwarmJob)] {
+            let d = try! JSONSerialization.data(withJSONObject: obj)
+            try! d.write(to: URL(fileURLWithPath: (skvJobs as NSString).appendingPathComponent(name)))
+        }
+        try! "{\"swarm_id\":\"skv-c-line\",\"status\":\"running\",\"turns_total\":2,\"members\":{\"author\":{\"model\":\"sonnet\",\"provider\":\"claude\"}}}".write(
+            toFile: (swarmDir as NSString).appendingPathComponent("state.json"), atomically: true, encoding: .utf8
+        )
+        try! "{\"goal\":\"C line roofline falsification\"}".write(
+            toFile: (swarmDir as NSString).appendingPathComponent("spec.json"), atomically: true, encoding: .utf8
+        )
+        try! "{\"seq\":1,\"from\":\"coordinator\",\"body\":\"start\"}\n".write(
+            toFile: (swarmDir as NSString).appendingPathComponent("board.jsonl"), atomically: true, encoding: .utf8
+        )
+        try! "{\"swarm_id\":\"skv-blocked\",\"status\":\"BLOCKED_ESCALATE\",\"reason\":\"@author escalated\"}".write(
+            toFile: (blockedSwarmDir as NSString).appendingPathComponent("swarm_summary.json"), atomically: true, encoding: .utf8
+        )
+
+        let terms = [
+            OrcaTerminalInfo(
+                handle: "term_skv",
+                worktreeId: "wt_skv",
+                worktreePath: "/Volumes/remote/project/SpliceKV",
+                tabId: "t1",
+                leafId: "l1",
+                paneKey: "t1:l1",
+                title: "agy-rounds",
+                preview: "[agy-rounds 11-23 16:18:13] 等待唤醒\n[agy-rounds 11-23 16:20:28] 第 192 轮进行中：21 步 / 4 次调用",
+                lastOutputAt: Date().timeIntervalSince1970,
+                connected: true,
+                agentIdentity: "antigravity"
+            )
+        ]
+
+        let realNow = Date().timeIntervalSince1970
+        let scan = OrcaMonitor.scanAgyRounds(
+            rootPath: fxRoot,
+            terminals: terms,
+            isPIDAlive: { $0 == myPID },
+            now: realNow
+        )
+        precondition(scan.active.count == 3, "expected agyRound + b-line-raw + swarm active")
+        precondition(scan.active.contains { $0.source == .agyRound && $0.status == .running && $0.phaseText.contains("第 192 轮进行中") })
+        precondition(scan.active.contains { $0.source == .agyJob && $0.title == "b-line-raw" && $0.agentOrModel == "codex · gpt-6.2-sol" })
+        precondition(scan.active.contains { $0.source == .swarm && $0.phaseText.contains("2轮") })
+        precondition(!scan.active.contains { $0.title == "inbox-watch" || $0.title == "ghost-job" })
+        precondition(scan.recent.contains { $0.status == .blocked && $0.title == "a-line-v2" })
+        precondition(scan.recent.contains { $0.status == .failed && $0.title == "ghost-job" })
+        precondition(!scan.recent.contains { $0.title == "b-line-raw-r1" }, "superseded retried failure must be omitted")
+        precondition(OrcaMonitor.jobStem("wave85-rs1-3-dram-r2") == "wave85-rs1-3-dram")
+        precondition(OrcaMonitor.jobStem("a-line-v2-builder-codex") == "a-line-v2-builder")
+        precondition(OrcaMonitor.compactText("验收 [report.json](file:///a/b) **通过** `rc=0`") == "验收 report.json 通过 rc=0")
+
+        let localAgents = """
+        {"ok":true,"result":{"agents":[
+          {"orcaSessionId":"s_skv","agent":"antigravity","state":"working","worktreeId":"wt_skv","paneKey":"t1:l1","workspace":"SpliceKV","repo":"SpliceKV","title":"agy 轮次外壳","updatedAt":1795420000000},
+          {"orcaSessionId":"s_xixi","agent":"claude","state":"working","worktreeId":"wt_xixi","paneKey":"t2:l2","workspace":"xixi","repo":"Bots","title":"xixi","updatedAt":1795419990000}
+        ]}}
+        """.data(using: .utf8)
+        let wslAgents = """
+        {"ok":true,"result":{"agents":[
+          {"orcaSessionId":"w_1","agent":"codex","state":"working","worktreeId":"wt_wsl","paneKey":"wt:wl","workspace":"dac","repo":"dac_paper","title":"WSL Codex","updatedAt":1795419980000}
+        ]}}
+        """.data(using: .utf8)
+        let wslProbe = RemoteCollector.parseTasks("""
+        {"__tasks__":{"sampled_at":1795420000,"host_vitals":{"mem_total_gb":47.0,"mem_free_gb":38.5,"root_disk_free_gb":65.0,"load_1m":4.2},"tasks":[{"id":"agydisp:w1","kind":"agydisp","agent":"claude","model":"claude-opus-5-5","effort":"high","project":"dse-harness/eval-int","title":"claude · eval-int","cwd":"/home/xixilys/orca/workspaces/dse-harness/eval-int","status":"running","started_at":1795419700,"last_output_at":1795419700,"pid":66113,"rss_mb":410.0,"out_bytes":0,"child_step":"pytest tests/unit (1m20s)","log_tail":"running","command":"claude -p"}],"recent_tasks":[],"sched":{"present":true,"hub_alive":true,"state_age_s":5,"budget_text":"¥0.0/50 peak","active_runs":[{"id":"sched:r1","kind":"sched","agent":"codex","model":"gpt-6.2-sol","effort":"medium","project":"dse-be","title":"BE · node1","status":"running","started_at":1795419900,"last_output_at":1795419900,"out_bytes":0,"child_step":"dev"}],"recent_runs":[],"open_asks":[{"id":"ask-live","project":"dse-be","line":"BE","category":"goal_change","question":"Approve?"}],"warnings":[]}}}
+        {"__ok__":true,"count":1}
+        """, host: "wsl", latencyMs: 380)!
+
+        let merged = OrcaMonitor.mergeSnapshot(
+            localAgentsJSON: localAgents,
+            localWorktreesJSON: nil,
+            localInboxJSON: nil,
+            localTerminals: terms,
+            localWorkersJSON: nil,
+            macLatencyMs: 120,
+            macUpdatedAt: realNow,
+            agyScan: scan,
+            wslOrcaAgentsJSON: wslAgents,
+            wslOrcaWorktreesJSON: nil,
+            wslOrcaInboxJSON: nil,
+            wslOrcaWorkersJSON: nil,
+            wslOrcaLatencyMs: 410,
+            wslOrcaUpdatedAt: realNow,
+            wslOrcaError: nil,
+            hasWSLEnvironment: true,
+            remoteProbes: ["wsl": wslProbe],
+            remoteErrors: [:],
+            remoteUpdatedAt: ["wsl": realNow],
+            dismissed: [:],
+            now: realNow
+        )
+        precondition(merged.macActiveCount == 4, "3 from agyScan + xixi Claude (deduped SpliceKV paneKey)")
+        precondition(merged.wslActiveCount == 3, "WSL Orca + agydisp + sched active_run")
+        precondition(merged.activeTaskCount == 7)
+        precondition(merged.blockedTaskCount == 0 && merged.recentFailedCount >= 2, "recent failures must not inflate live blockedTaskCount")
+        precondition(merged.pending.contains { $0.id == "sched-ask:ask-live" })
+        precondition(merged.collectors.count == 4 && merged.collectors.allSatisfy(\.reachable))
+        precondition(merged.wslSummary?.schedHubAlive == true && merged.wslSummary?.memFreeGB == 38.5)
+
+        let silentTask = MonitoredTask(
+            id: "t-silent", host: .wsl, hostLabel: "WSL", source: .wslAgent, status: .running,
+            project: "p", title: "t", agentOrModel: "claude", phaseText: "等待首段输出", logTail: "",
+            startedAt: nowTS - 250, lastActivityAt: nowTS - 250, pid: 1, rssMB: nil, cwd: nil,
+            logPath: nil, terminalHandle: nil, worktreeId: nil, paneKey: nil, environment: nil, commandPreview: nil
+        )
+        let activeChildTask = MonitoredTask(
+            id: "t-child", host: .wsl, hostLabel: "WSL", source: .wslAgent, status: .running,
+            project: "p", title: "t", agentOrModel: "claude", phaseText: "子进程: pytest (4m)", logTail: "",
+            startedAt: nowTS - 250, lastActivityAt: nowTS - 250, pid: 2, rssMB: nil, cwd: nil,
+            logPath: nil, terminalHandle: nil, worktreeId: nil, paneKey: nil, environment: nil, commandPreview: nil
+        )
+        precondition(silentTask.isStaleSilent(at: nowTS))
+        precondition(!activeChildTask.isStaleSilent(at: nowTS))
+
+        // Historical settled workers with `liveness: unverifiable` must not flood active tasks.
+        let localWorkersJSON = """
+        {"ok":true,"result":{"workers":[
+          {"dispatchId":"w_old_ok","taskId":"t_old_ok","state":"succeeded","liveness":"unverifiable","attention":["unverifiable"],"workspace":"repo::/tmp/wahoo"},
+          {"dispatchId":"w_old_fail","taskId":"t_old_fail","state":"failed","liveness":"unverifiable","terminalState":"retained","workspace":"repo::/tmp/huchen"},
+          {"dispatchId":"w_live","taskId":"t_live","state":"ready","outcome":"in_progress","liveness":"live","agent":"codex/gpt-6.2-astra","terminal":"term_skv","workspace":"repo::/tmp/be-method-audit"}
+        ]}}
+        """.data(using: .utf8)
+        let termMap = Dictionary(terms.map { ($0.handle, $0) }, uniquingKeysWith: { a, _ in a })
+        let parsed = OrcaMonitor.parseWorkers(localWorkersJSON, host: .mac, hostLabel: "Mac", environment: nil, terminalsByHandle: termMap, now: nowTS)
+        precondition(parsed.active.count == 1 && parsed.active[0].status == .running && parsed.active[0].agentOrModel == "codex/gpt-6.2-astra" && parsed.recent.isEmpty)
+        precondition(!parsed.active[0].logTail.isEmpty && !parsed.active[0].phaseText.contains("unverifiable"))
+    }
+
+    // 3) NotchQuotaSummary aggregation & strict vm2api Codex exclusion
+    do {
+        let tNow: TimeInterval = 1_800_000_000
+        let vm1 = VM2APIQuota.Account(
+            vmID: "vm-01", host: "jp-elaina", provider: .claude,
+            fiveHour: QuotaWindow(usedPct: 20, resetsAt: tNow + 3600, capturedAt: tNow, windowSeconds: 18000),
+            sevenDay: QuotaWindow(usedPct: 30, resetsAt: tNow + 86400, capturedAt: tNow, windowSeconds: 604800)
+        )
+        let vmCodex = VM2APIQuota.Account(
+            vmID: "vm-03", host: "jp-elaina", provider: .codex,
+            fiveHour: QuotaWindow(usedPct: 10, resetsAt: tNow + 3600, capturedAt: tNow, windowSeconds: 18000),
+            sevenDay: QuotaWindow(usedPct: 90, resetsAt: tNow + 86400, capturedAt: tNow, windowSeconds: 604800)
+        )
+        let acct = AccountIdentity(provider: "openai", accountID: "codex-main")!
+        let card = AccountPresentation(
+            id: acct.key, account: acct, usage: nil,
+            quotas: [AccountQuotaObservation(account: acct, source: "Codex", provider: "openai", pool: "codex", window: "week", resetAt: tNow + 86400, capturedAt: tNow, usedPercent: 50)]
+        )
+        // Even if monitoredSubsRaw explicitly lists vm2api:codex:jp-elaina:vm-03, vm2api Codex must remain excluded.
+        let explicitRaw = "\(acct.key),vm2api:claude:jp-elaina:vm-01,vm2api:codex:jp-elaina:vm-03"
+        let summary = NotchQuotaSummary.build(accountCards: [card], plans: [], vmAccounts: [vm1, vmCodex], history: UsageHistory.Snapshot(), monitoredSubsRaw: explicitRaw, now: tNow)
+        precondition(summary.pools.count == 2 && summary.overallRemainingPct == 60 && summary.tightestPool?.primaryRemaining == 50)
+        let hidden = NotchQuotaSummary.build(accountCards: [card], plans: [], vmAccounts: [vm1, vmCodex], history: UsageHistory.Snapshot(), monitoredSubsRaw: "__none__", now: tNow)
+        precondition(hidden.pools.isEmpty && hidden.overallRemainingPct == nil)
+    }
+
+    // 4) NotchGeometry menu-bar-safe placement & NotchShape path bounds
+    do {
+        let mbp = NotchGeometry.compute(
+            screenFrame: NSRect(x: 0, y: 0, width: 1512, height: 982),
+            safeAreaTop: 38,
+            auxLeft: NSRect(x: 0, y: 944, width: 656, height: 38),
+            auxRight: NSRect(x: 856, y: 944, width: 656, height: 38),
+            isExpanded: false
+        )
+        precondition(mbp.hasHardwareNotch && mbp.notchWidth == 200 && mbp.topClearance == 38)
+        precondition(mbp.frame.maxY == 982 && mbp.frame.width == 200 + 2 * mbp.leftWingWidth)
+
+        let extFloating = NotchGeometry.compute(
+            screenFrame: NSRect(x: 0, y: 0, width: 2048, height: 1152),
+            visibleMaxY: 1121,
+            safeAreaTop: 0,
+            auxLeft: nil,
+            auxRight: nil,
+            style: .floatingIsland,
+            horizontalOffset: 3000,
+            verticalGap: 4,
+            expandedSize: NSSize(width: 580, height: 316),
+            isExpanded: true
+        )
+        precondition(!extFloating.hasHardwareNotch && extFloating.topClearance == 0)
+        precondition(extFloating.frame.maxY == 1117 && extFloating.frame.width == 580 && extFloating.frame.height == 316)
+        precondition(extFloating.frame.maxX <= 2048 - 12)
+
+        let shapePath = NotchShape(topCornerRadius: 10, bottomCornerRadius: 18).path(in: CGRect(x: 0, y: 0, width: 240, height: 32))
+        precondition(!shapePath.isEmpty && shapePath.boundingRect.width <= 240.01 && shapePath.boundingRect.height <= 32.01)
+
+        // Mirrored status item rect preserves right-edge offset and top menu-bar alignment across displays
+        let anchorScreen = NSRect(x: 0, y: 0, width: 2048, height: 1152)
+        let anchorStatus = NSRect(x: 1620, y: 1122, width: 180, height: 24)
+        let secondScreen = NSRect(x: 2048, y: 262, width: 2048, height: 1152)
+        let mirrored = NotchGeometry.mirroredStatusItemRect(
+            on: secondScreen,
+            visibleMaxY: nil,
+            anchorScreenFrame: anchorScreen,
+            statusItemFrame: anchorStatus
+        )
+        precondition(abs((secondScreen.maxX - mirrored.maxX) - (anchorScreen.maxX - anchorStatus.maxX)) < 1.1)
+        precondition(mirrored.maxY == secondScreen.maxY && mirrored.height == 30 && mirrored.width == 180)
+
+        // Menu-bar dropdown placement aligns cleanly below menu bar and clamps within right edge
+        let nearRightAnchor = NSRect(x: 1800, y: 1121, width: 180, height: 31)
+        let dropdown = NotchGeometry.computeMenuBarDropdown(
+            screenFrame: anchorScreen,
+            visibleMaxY: 1121,
+            anchorRect: nearRightAnchor,
+            verticalGap: 4,
+            expandedSize: NSSize(width: 580, height: 316)
+        )
+        precondition(!dropdown.hasHardwareNotch && !dropdown.usesConcaveNotch && dropdown.topClearance == 0)
+        precondition(dropdown.frame.maxY == 1117 && dropdown.frame.width == 580 && dropdown.frame.height == 316)
+        precondition(dropdown.frame.maxX <= anchorScreen.maxX - 12)
+
+        let expandedDropdown = NotchGeometry.computeMenuBarDropdown(
+            screenFrame: anchorScreen,
+            visibleMaxY: 1121,
+            anchorRect: nearRightAnchor,
+            verticalGap: 4,
+            expandedSize: NSSize(width: 680, height: 400)
+        )
+        precondition(expandedDropdown.frame.width == 680 && expandedDropdown.frame.height == 400 && expandedDropdown.frame.maxX <= anchorScreen.maxX - 12)
+
+        precondition(NotchGeometry.shouldHideStandaloneDogIcon(enabled: true, style: .menuBar, mergeMenuBarIcon: true))
+        precondition(!NotchGeometry.shouldHideStandaloneDogIcon(enabled: false, style: .menuBar, mergeMenuBarIcon: true))
+        precondition(!NotchGeometry.shouldHideStandaloneDogIcon(enabled: true, style: .floatingIsland, mergeMenuBarIcon: true))
+        precondition(!NotchGeometry.shouldHideStandaloneDogIcon(enabled: true, style: .menuBar, mergeMenuBarIcon: false))
+
+        precondition(!NotchGeometry.isMenuBarWindowPlaced(NSRect(x: 8, y: -11, width: 160, height: 22), on: anchorScreen))
+        precondition(NotchGeometry.isMenuBarWindowPlaced(NSRect(x: 3043, y: 1388, width: 160, height: 22), on: secondScreen))
+
+        // CGWindow coordinate mapping checks across primary, side, and top screens
+        let cgPrimary = NotchGeometry.cgScreenRect(for: NSRect(x: 0, y: 0, width: 2048, height: 1152), primaryHeight: 1152)
+        precondition(cgPrimary == CGRect(x: 0, y: 0, width: 2048, height: 1152))
+        let cgSide = NotchGeometry.cgScreenRect(for: NSRect(x: 2048, y: 262, width: 2048, height: 1152), primaryHeight: 1152)
+        precondition(cgSide == CGRect(x: 2048, y: -262, width: 2048, height: 1152))
+        let cgTop = NotchGeometry.cgScreenRect(for: NSRect(x: -224, y: 1152, width: 2272, height: 1278), primaryHeight: 1152)
+        precondition(cgTop == CGRect(x: -224, y: -1278, width: 2272, height: 1278))
+
+        // Hotkey defaults, formatting, and validation checks
+        precondition(NotchHotkey.defaultSwitch.label == "⇧⌘S")
+        precondition(NotchHotkey.carbonModifiers(from: [.shift, .option]) == UInt32(shiftKey | optionKey))
+        precondition(NotchHotkey.displayString(keyCode: UInt32(kVK_ANSI_S), modifiers: UInt32(shiftKey | cmdKey)) == "⇧⌘S")
+        precondition(NotchHotkey.displayString(keyCode: UInt32(kVK_ANSI_S), modifiers: UInt32(shiftKey | optionKey)) == "⇧⌥S")
+        precondition(NotchHotkey.isValidCustom(keyCode: UInt32(kVK_ANSI_S), modifiers: UInt32(shiftKey | optionKey)))
+        precondition(NotchHotkey.isValidCustom(keyCode: UInt32(kVK_ANSI_S), modifiers: UInt32(shiftKey | cmdKey)))
+        precondition(NotchHotkey.isValidCustom(keyCode: UInt32(kVK_ANSI_Q), modifiers: UInt32(optionKey)))
+        precondition(!NotchHotkey.isValidCustom(keyCode: UInt32(kVK_ANSI_S), modifiers: 0))
+        precondition(!NotchHotkey.isValidCustom(keyCode: UInt32(kVK_ANSI_S), modifiers: UInt32(shiftKey)))
+    }
+
+    print("新增纯函数、Tab 迁移、Agy/Orca/NotchHUD 自测通过")
     exit(0)
 }
 

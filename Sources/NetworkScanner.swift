@@ -612,15 +612,16 @@ public final class NetworkScanner {
             ? Self.directSession : Self.proxiedSession
         let resultBox = RequestResult()
         let sem = DispatchSemaphore(value: 0)
-        session.dataTask(with: req) { data, response, error in
+        let task = session.dataTask(with: req) { data, response, error in
             let value: Result<Data, Error>
             if let error { value = .failure(error) }
             else if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) { value = .failure(ScanError.http(http.statusCode)) }
             else { value = .success(data ?? Data()) }
             resultBox.lock.lock(); resultBox.value = value; resultBox.lock.unlock()
             sem.signal()
-        }.resume()
-        if sem.wait(timeout: .now() + timeout + 1) == .timedOut { session.invalidateAndCancel(); throw ScanError.timeout }
+        }
+        task.resume()
+        if sem.wait(timeout: .now() + timeout + 1) == .timedOut { task.cancel(); throw ScanError.timeout }
         resultBox.lock.lock(); defer { resultBox.lock.unlock() }
         guard let result = resultBox.value else { throw ScanError.invalidResponse }
         return try result.get()
@@ -636,6 +637,7 @@ public final class NetworkScanner {
     private func execute(_ path: String, _ args: [String], timeout: TimeInterval) -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path); process.arguments = args
+        process.standardInput = FileHandle.nullDevice
         let pipe = Pipe()
         process.standardOutput = pipe; process.standardError = FileHandle.nullDevice
         let done = DispatchSemaphore(value: 0)

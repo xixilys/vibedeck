@@ -200,13 +200,24 @@ final class ExternalDiskMonitor: ObservableObject {
                             smartStatus: smart, removable: removable, totalBytes: total, freeBytes: containerFree)
     }
 
+    private static let infoCacheLock = NSLock()
+    private static var infoCache: [String: (at: TimeInterval, info: [String: Any])] = [:]
+
     private static func diskutilInfo(path: String) -> [String: Any]? {
+        let now = Date().timeIntervalSince1970
+        infoCacheLock.lock()
+        if let cached = infoCache[path], now - cached.at < 300 {
+            infoCacheLock.unlock()
+            return cached.info
+        }
+        infoCacheLock.unlock()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
         process.arguments = ["info", "-plist", path]
         let stdout = Pipe()
         process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
         let done = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in done.signal() }
         do { try process.run() } catch { return nil }
@@ -218,6 +229,9 @@ final class ExternalDiskMonitor: ObservableObject {
         guard process.terminationStatus == 0 else { return nil }
         let data = stdout.fileHandleForReading.readDataToEndOfFile()
         guard let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else { return nil }
+        infoCacheLock.lock()
+        infoCache[path] = (now, plist)
+        infoCacheLock.unlock()
         return plist
     }
 

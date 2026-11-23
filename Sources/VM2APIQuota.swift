@@ -47,6 +47,14 @@ enum VM2APIQuota {
         var claudeError: String
     }
 
+    /// A VM that still exists in vm2api. `accountID` is the credential that VM currently binds, which is
+    /// how the panel knows which account a VM is logged in with; deleted VMs and VMs switched to Codex
+    /// leave their old `accounts` rows behind.
+    struct VM: Equatable {
+        var id: String
+        var accountID: String?
+    }
+
     struct Account: Identifiable, Equatable {
         var vmID: String
         var host: String
@@ -142,12 +150,13 @@ enum VM2APIQuota {
         }
     }
 
-    /// Reads `/opt/vm2api-quota-reader/reader-state.json` and a read-only snapshot of `kin.db`.
-    /// Kept as a literal so the remote host needs only python3, exactly like the existing collector.
+    /// Reads `/opt/vm2api-quota-reader/reader-state.json`, a read-only snapshot of `kin.db`, and the VM list
+    /// so accounts left behind by deleted VMs can be recognised. Kept as a literal so the remote host needs
+    /// only python3, exactly like the existing collector.
     static let remoteScript = #"""
 import json, sqlite3, sys
 codex_path, db_path = sys.argv[1], sys.argv[2]
-out = {"codex": None, "claude": None, "codex_error": "", "claude_error": ""}
+out = {"codex": None, "claude": None, "vms": None, "codex_error": "", "claude_error": ""}
 try:
     with open(codex_path, "r", encoding="utf-8") as handle:
         out["codex"] = json.load(handle)
@@ -156,9 +165,13 @@ except Exception as error:
 try:
     con = sqlite3.connect("file:" + db_path + "?mode=ro", uri=True, timeout=4)
     con.row_factory = sqlite3.Row
+    try:
+        out["vms"] = [dict(row) for row in con.execute("select id, account_uuid from vms")]
+    except Exception:
+        out["vms"] = None
     rows = []
     for row in con.execute(
-            "select vm_id,email,name,type,status,schedulable,extra,updated_at,last_used_at,"
+            "select id,vm_id,email,name,type,status,schedulable,extra,updated_at,last_used_at,"
             "session_window_status,rate_limit_reset_at from accounts "
             "where deleted_at is null and platform='claude'"):
         item = dict(row)
@@ -182,22 +195,25 @@ print(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
         var accounts: [Account] = []
         var codexError = (root["codex_error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         var claudeError = (root["claude_error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        // nil means the DB could not tell us which VMs still exist (older vm2api); keep every row then.
+        let vms = parseVMs(root["vms"])
         if let codex = root["codex"] as? [String: Any] {
-            let parsed = parseCodex(codex, host: host, now: now)
+            let parsed = parseCodex(codex, host: host, vms: vms, now: now)
             accounts += parsed.accounts
             if parsed.accounts.isEmpty && !parsed.error.isEmpty { codexError = parsed.error }
         } else if codexError.isEmpty {
             codexError = L("没有 Codex 额度数据", "No Codex quota data")
         }
         if let rows = root["claude"] as? [[String: Any]] {
-            let parsed = parseClaude(rows, host: host, now: now)
+            let parsed = parseClaude(rows, host: host, vms: vms, now: now)
             accounts += parsed.accounts
             if parsed.accounts.isEmpty && !parsed.error.isEmpty { claudeError = parsed.error }
         } else if claudeError.isEmpty {
             claudeError = L("没有 Claude 账号数据", "No Claude account data")
         }
         guard !accounts.isEmpty else {
-            return .failure(Failure([codexError, claudeError].filter { !$0.isEmpty }.joined(separator: "；")))
+            let message = [codexError, claudeError].filter { !$0.isEmpty }.joined(separator: "；")
+            return .failure(Failure(message.isEmpty ? L("vm2api 里没有当前在用的账号", "No vm2api account is in use") : message))
         }
         // Sort by provider (Claude first) then VM id, matching the subscription groups.
         let sorted = accounts.sorted { a, b in
@@ -208,10 +224,22 @@ print(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
         return .success(Envelope(accounts: sorted, codexError: codexError, claudeError: claudeError))
     }
 
-    private static func parseCodex(_ root: [String: Any], host: String, now: TimeInterval) -> (accounts: [Account], error: String) {
-        guard let vms = root["vms"] as? [String: Any] else {
+    /// `nil` when the payload has no VM list (older vm2api, or the read failed) — callers then keep every
+    /// account row instead of hiding accounts they cannot verify.
+    private static func parseVMs(_ raw: Any?) -> [VM]? {
+        guard let rows = raw as? [[String: Any]] else { return nil }
+        return rows.compactMap { row in
+            guard let id = (row["id"] as? String)?.trimmingCharacters(in: .whitespaces), !id.isEmpty else { return nil }
+            let bound = (row["account_uuid"] as? String)?.trimmingCharacters(in: .whitespaces)
+            return VM(id: id, accountID: (bound?.isEmpty == false) ? bound : nil)
+        }
+    }
+
+    private static func parseCodex(_ root: [String: Any], host: String, vms: [VM]?, now: TimeInterval) -> (accounts: [Account], error: String) {
+        guard let entries = root["vms"] as? [String: Any] else {
             return ([], L("Codex 额度格式不认识", "Unrecognised Codex quota"))
         }
+        let liveIDs = vms.map { Set($0.map(\.id)) }
         func number(_ value: Any?) -> Double? {
             guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite else { return nil }
             return n.doubleValue
@@ -225,8 +253,11 @@ print(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
                                windowSeconds: seconds, rawUsedPercent: used)
         }
         var accounts: [Account] = []
-        for (vmID, value) in vms {
+        var skipped = 0
+        for (vmID, value) in entries {
             guard vmID.count <= 80, vmID.range(of: #"^[A-Za-z0-9_.:-]+$"#, options: .regularExpression) != nil else { continue }
+            // The quota reader remembers VMs that vm2api has since deleted; their codex cache is not a login.
+            if let liveIDs, !liveIDs.contains(vmID) { skipped += 1; continue }
             let row = value as? [String: Any] ?? [:]
             let confirmed = row["confirmed"] as? [String: Any] ?? [:]
             let five = window(confirmed["five_hour"], seconds: 5 * 3600)
@@ -238,15 +269,26 @@ print(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
             if !account.hasWindows { account.note = L("没有确认读数", "No confirmed reading") }
             accounts.append(account)
         }
-        if accounts.isEmpty { return ([], L("Codex 额度里没有 VM", "No Codex VMs")) }
+        if accounts.isEmpty {
+            return ([], skipped > 0 ? "" : L("Codex 额度里没有 VM", "No Codex VMs"))
+        }
         return (accounts, "")
     }
 
-    private static func parseClaude(_ rows: [[String: Any]], host: String, now: TimeInterval) -> (accounts: [Account], error: String) {
+    private static func parseClaude(_ rows: [[String: Any]], host: String, vms: [VM]?, now: TimeInterval) -> (accounts: [Account], error: String) {
+        let live = vms.map { list in Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }) }
         // The DB can hold more than one credential row for a VM; keep the one with the freshest usable reading.
         var best: [String: (account: Account, score: (Int, TimeInterval))] = [:]
         for row in rows {
             guard let account = claudeAccount(row, host: host) else { continue }
+            if let live {
+                // A deleted VM's rows are orphans, and a VM switched to Codex keeps its old Claude credential.
+                guard let vm = live[account.vmID] else { continue }
+                // Trust the credential the VM still binds, or one that reports a window that has not reset yet
+                // (vm2api writes `account_uuid` after the credential, so a brand-new login can miss it briefly).
+                let bound = (row["id"] as? String).map { id in vm.accountID == id } ?? false
+                guard bound || account.hasCurrentWindow(now: now) else { continue }
+            }
             let score = (account.hasWindows ? 1 : 0, account.capturedAt)
             if let old = best[account.vmID] {
                 if score.0 != old.score.0 { if score.0 < old.score.0 { continue } }
@@ -254,7 +296,9 @@ print(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
             }
             best[account.vmID] = (account, score)
         }
-        if best.isEmpty { return ([], L("Claude 账号列表为空", "No Claude accounts")) }
+        if best.isEmpty {
+            return ([], rows.isEmpty ? L("Claude 账号列表为空", "No Claude accounts") : "")
+        }
         return (best.values.map(\.account), "")
     }
 
@@ -361,33 +405,52 @@ print(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
     }
 
     static func selfTest() {
+        // vm-02's VM is gone, vm-04 became a Codex VM, vm-01/08 keep a second stale credential row, and vm-05
+        // has no bound credential yet but still reports a live window. Only vm-01, vm-05 and vm-08 are logins.
         let fixture = #"""
-        {"codex":{"vms":{"vm-03":{"confirmed":{"five_hour":{"used_percent":0,"reset_at":1793394751,"observed_at":1793376752},"seven_day":{"used_percent":100,"reset_at":1793774339,"observed_at":1793376752}}},"vm-04":{"confirmed":{}}}},
+        {"codex":{"vms":{
+           "vm-03":{"confirmed":{"five_hour":{"used_percent":0,"reset_at":1793394751,"observed_at":1793376752},"seven_day":{"used_percent":100,"reset_at":1793774339,"observed_at":1793376752}}},
+           "vm-04":{"confirmed":{"five_hour":{"used_percent":0,"reset_at":1793394751,"observed_at":1793376752},"seven_day":{"used_percent":100,"reset_at":1793774339,"observed_at":1793376752}}}}},
+         "vms":[{"id":"vm-01","account_uuid":"acc-01"},{"id":"vm-04","account_uuid":null},
+                {"id":"vm-05","account_uuid":null},{"id":"vm-08","account_uuid":"acc-08"}],
          "claude":[
-          {"vm_id":"vm-01","type":"oauth","status":"active","schedulable":1,"updated_at":"2026-11-02T20:09:44.958Z","last_used_at":"2026-11-02T20:09:44.955Z","session_window_status":"allowed","extra":{"unified":{"5h":{"utilization":0,"reset":null},"7d":{"utilization":0,"reset":null},"headers":{"5h":{"utilization":0.56,"reset":"1793653200"},"7d":{"utilization":0.9,"reset":"1793991600"},"sampled_at":"2026-11-02T20:09:44.957Z"},"updated_at":"2026-11-02T20:09:44.957Z"}}},
-          {"vm_id":"vm-03","type":"oauth","status":"active","schedulable":1,"updated_at":"2026-10-21T03:31:05.102Z","extra":{"unified":{"5h":{"utilization":0,"reset":null},"7d":{"utilization":0,"reset":null}}}},
-          {"vm_id":"vm-08","type":"oauth","status":"active","schedulable":1,"updated_at":"2026-11-02T04:03:50.367Z","extra":{}},
-          {"vm_id":"vm-08","type":"oauth","status":"active","schedulable":1,"updated_at":"2026-11-03T09:14:10.269Z","last_used_at":"2026-11-03T09:14:10.266Z","extra":{"unified":{"headers":{"5h":{"utilization":0.01,"reset":"1793710800"},"7d":{"utilization":0.04,"reset":"1794211200"},"sampled_at":"2026-11-03T09:14:10.268Z"}}}}
+          {"id":"acc-01","vm_id":"vm-01","type":"setup-token","status":"active","schedulable":1,"updated_at":"2026-11-02T20:09:44.958Z","last_used_at":"2026-11-02T20:09:44.955Z","session_window_status":"allowed","extra":{"unified":{"headers":{"5h":{"utilization":0.56,"reset":"1793653200"},"7d":{"utilization":0.9,"reset":"1793991600"},"sampled_at":"2026-11-02T20:09:44.957Z"},"updated_at":"2026-11-02T20:09:44.957Z"}}},
+          {"id":"acc-01-old","vm_id":"vm-01","type":"oauth","status":"active","schedulable":1,"updated_at":"2026-10-20T03:00:00Z","extra":{}},
+          {"id":"acc-02","vm_id":"vm-02","type":"oauth","status":"active","schedulable":1,"updated_at":"2026-11-02T20:09:44.958Z","extra":{"unified":{"headers":{"5h":{"utilization":0.5,"reset":"1800003600"},"sampled_at":"2027-01-13T00:00:00Z"}}}},
+          {"id":"acc-04","vm_id":"vm-04","type":"oauth","status":"active","schedulable":1,"updated_at":"2026-10-26T06:08:37Z","extra":{"unified":{"5h":{"utilization":0,"reset":null},"7d":{"utilization":0,"reset":null}}}},
+          {"id":"acc-05","vm_id":"vm-05","type":"oauth","status":"active","schedulable":1,"updated_at":"2027-01-14T00:00:00Z","extra":{"unified":{"headers":{"5h":{"utilization":0.2,"reset":"1800003600"},"sampled_at":"2027-01-14T00:00:00Z"}}}},
+          {"id":"acc-08","vm_id":"vm-08","type":"setup-token","status":"active","schedulable":1,"updated_at":"2026-11-03T09:14:10.269Z","last_used_at":"2026-11-03T09:14:10.266Z","extra":{"unified":{"headers":{"5h":{"utilization":0.01,"reset":"1793710800"},"7d":{"utilization":0.04,"reset":"1794211200"},"sampled_at":"2026-11-03T09:14:10.268Z"}}}},
+          {"id":"acc-08-old","vm_id":"vm-08","type":"oauth","status":"active","schedulable":1,"updated_at":"2026-11-01T00:00:00Z","extra":{"unified":{"headers":{"5h":{"utilization":0.5,"reset":"1800003600"},"sampled_at":"2026-11-01T00:00:00Z"}}}}
          ],"codex_error":"","claude_error":""}
         """#
         switch parse(Data(fixture.utf8), host: "jp-elaina", now: 1_800_000_000) {
         case .failure(let error):
             preconditionFailure("vm2api fixture: \(error.message)")
         case .success(let envelope):
-            precondition(envelope.accounts.count == 5, "three Claude VMs + two Codex VMs, duplicate vm-08 collapsed")
             let claude = envelope.accounts.filter { $0.provider == .claude }
             let codex = envelope.accounts.filter { $0.provider == .codex }
-            precondition(claude.count == 3 && codex.count == 2)
+            precondition(claude.count == 3 && codex.count == 1, "orphaned, repurposed and stale credentials are dropped")
+            precondition(envelope.claudeError.isEmpty && envelope.codexError.isEmpty)
             let one = claude.first { $0.vmID == "vm-01" }!
-            precondition(one.fiveHour?.usedPct == 56 && one.sevenDay?.usedPct == 90)
+            precondition(one.fiveHour?.usedPct == 56 && one.sevenDay?.usedPct == 90, "bound credential kept")
             precondition(one.fiveHour?.resetsAt == 1_793_653_200)
-            let three = claude.first { $0.vmID == "vm-03" }!
-            precondition(!three.hasWindows && !three.note.isEmpty)
             let eight = claude.first { $0.vmID == "vm-08" }!
             precondition(eight.fiveHour?.usedPct == 1 && eight.sevenDay?.usedPct == 4, "freshest duplicate wins")
-            let codexThree = codex.first { $0.vmID == "vm-03" }!
-            precondition(codexThree.sevenDay?.usedPct == 100 && codexThree.fiveHour?.windowSeconds == 18000)
-            precondition(codex.first { $0.vmID == "vm-04" }?.hasWindows == false)
+            let five = claude.first { $0.vmID == "vm-05" }!
+            precondition(five.fiveHour?.usedPct == 20, "a VM without a bound credential still keeps a live window")
+            precondition(!claude.contains { $0.vmID == "vm-02" }, "deleted VM dropped")
+            precondition(!claude.contains { $0.vmID == "vm-04" }, "Codex VM's leftover Claude row dropped")
+            let codexFour = codex.first { $0.vmID == "vm-04" }!
+            precondition(codexFour.sevenDay?.usedPct == 100 && codexFour.fiveHour?.windowSeconds == 18000)
+            precondition(!codex.contains { $0.vmID == "vm-03" }, "deleted VM dropped from the Codex cache")
+        }
+        // Older vm2api builds answer without a VM list; every account row must still come through.
+        let legacy = #"{"claude":[{"id":"acc-09","vm_id":"vm-09","type":"oauth","status":"active","extra":{}}],"vms":null}"#
+        if case .success(let envelope) = parse(Data(legacy.utf8), host: "jp-elaina", now: 1_800_000_000) {
+            precondition(envelope.accounts.count == 1 && envelope.accounts[0].vmID == "vm-09")
+            precondition(!envelope.accounts[0].hasWindows && !envelope.accounts[0].note.isEmpty)
+        } else {
+            preconditionFailure("vm2api legacy fixture: accounts without a VM list must survive")
         }
         let minutes = 7 * 24 * 60
         var samples: [Sample] = []

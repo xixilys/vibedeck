@@ -79,6 +79,27 @@ enum RemoteCollector {
         }
     }
 
+    static func taskHosts() -> [String] {
+        var raw: [String] = []
+        for key in ["remoteHosts", "codexRemoteHost"] {
+            guard let value = UserDefaults.standard.string(forKey: key) else { continue }
+            raw += value.split { ", ;\n\t".contains($0) }.map(String.init)
+        }
+        discoveryLock.lock()
+        for entry in discovered {
+            if entry.target.lowercased() == "wsl" || entry.label.lowercased() == "wsl" {
+                raw.append(entry.target)
+            }
+        }
+        discoveryLock.unlock()
+        var seen = Set<String>()
+        return raw.compactMap { candidate in
+            let host = candidate.trimmingCharacters(in: .whitespaces)
+            guard ProcessScanner.isValidSSHHost(host), seen.insert(host).inserted else { return nil }
+            return host
+        }
+    }
+
     /// 拉一台主机的 opencode 用量。失败返回一句短原因，调用方保留上次记录。
     static func pullUsage(host: String, since: Int64) -> Result<(records: [UsageHistory.Record], maxUpdated: Int64), RemoteFailure> {
         guard let script = script() else { return .failure(RemoteFailure(message: "读不到采集脚本")) }
@@ -255,7 +276,7 @@ enum RemoteCollector {
                     milliseconds: milliseconds, startedAt: epoch(o["started_at"]), model: model, account: account, failed: failed))
                 continue
             }
-            let labels = ["claude": "Claude", "codex": "Codex", "dsh": "DSH", "grok": "Grok", "cpa": "CPA"]
+            let labels = ["claude": "Claude", "codex": "Codex", "dsh": "DSH", "grok": "Grok", "cpa": "CPA", "agy": "Antigravity"]
             guard let kind = o["k"] as? String, let label = labels[kind],
                   let id = o["id"] as? String, !id.isEmpty,
                   let t = epoch(o["t"]) else { continue }
@@ -583,7 +604,214 @@ enum RemoteCollector {
         precondition(parseSummary("{\"__summary__\":{}}\n{\"__ok__\":true}", host: "wsl")?.accountPresence == nil)
     }
 
+    struct RemoteTaskItem: Equatable {
+        var id: String
+        var kind: String
+        var agent: String
+        var model: String
+        var effort: String
+        var project: String
+        var title: String
+        var cwd: String
+        var status: String
+        var startedAt: TimeInterval?
+        var lastOutputAt: TimeInterval?
+        var pid: Int?
+        var rssMB: Double?
+        var outBytes: Int64
+        var childStep: String
+        var logPath: String?
+        var logTail: String
+        var command: String
+        var exitCode: Int?
+    }
+
+    struct RemoteHostVitals: Equatable {
+        var memFreeGB: Double?
+        var memTotalGB: Double?
+        var rootDiskFreeGB: Double?
+        var scratchDiskFreeGB: Double?
+        var coresFree: Double?
+        var load1m: Double?
+    }
+
+    struct RemoteSchedAsk: Equatable {
+        var id: String
+        var project: String
+        var line: String
+        var category: String
+        var question: String
+    }
+
+    struct RemoteSchedSummary: Equatable {
+        var present: Bool = false
+        var hubAlive: Bool = false
+        var stateAgeSec: Int?
+        var budgetText: String?
+        var activeRuns: [RemoteTaskItem] = []
+        var recentRuns: [RemoteTaskItem] = []
+        var openAsks: [RemoteSchedAsk] = []
+        var warnings: [String] = []
+    }
+
+    struct RemoteTaskProbe: Equatable {
+        var host: String
+        var sampledAt: TimeInterval
+        var latencyMs: Int
+        var vitals: RemoteHostVitals
+        var tasks: [RemoteTaskItem]
+        var recentTasks: [RemoteTaskItem]
+        var sched: RemoteSchedSummary
+    }
+
+    static func pullTasks(host: String, timeout: TimeInterval = 8) -> Result<RemoteTaskProbe, RemoteFailure> {
+        guard let script = script() else { return .failure(RemoteFailure(message: L("读不到采集脚本", "Collector script unavailable"))) }
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        switch run(host: host, script: script, arguments: ["--tasks"], timeout: timeout) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let text):
+            let latencyMs = Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000)
+            guard let parsed = parseTasks(text, host: host, latencyMs: max(0, latencyMs)) else {
+                return .failure(RemoteFailure(message: L("远端任务状态解析失败", "Cannot parse remote tasks")))
+            }
+            return .success(parsed)
+        }
+    }
+
+    private static func strictBool(_ value: Any?) -> Bool? {
+        guard let num = value as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() else { return nil }
+        return num.boolValue
+    }
+
+    private static func strictInt(_ value: Any?) -> Int? {
+        guard let num = finiteNumber(value) else { return nil }
+        return Int(num.rounded(.towardZero))
+    }
+
+    private static func parseTaskRow(_ raw: [String: Any]) -> RemoteTaskItem? {
+        guard let id = raw["id"] as? String, !id.isEmpty else { return nil }
+        let outBytesNum = finiteNumber(raw["out_bytes"]).map { Int64(max(0, $0)) } ?? 0
+        return RemoteTaskItem(
+            id: id,
+            kind: (raw["kind"] as? String) ?? "",
+            agent: (raw["agent"] as? String) ?? "",
+            model: (raw["model"] as? String) ?? "",
+            effort: (raw["effort"] as? String) ?? "",
+            project: (raw["project"] as? String) ?? "",
+            title: (raw["title"] as? String) ?? id,
+            cwd: (raw["cwd"] as? String) ?? "",
+            status: ((raw["status"] as? String) ?? "running").lowercased(),
+            startedAt: epoch(raw["started_at"]),
+            lastOutputAt: epoch(raw["last_output_at"]),
+            pid: strictInt(raw["pid"]),
+            rssMB: finiteNumber(raw["rss_mb"]),
+            outBytes: outBytesNum,
+            childStep: (raw["child_step"] as? String) ?? "",
+            logPath: (raw["log_path"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            logTail: (raw["log_tail"] as? String) ?? "",
+            command: (raw["command"] as? String) ?? "",
+            exitCode: strictInt(raw["exit_code"])
+        )
+    }
+
+    static func parseTasks(_ text: String, host: String, latencyMs: Int = 0) -> RemoteTaskProbe? {
+        var tasksPayload: [String: Any]?
+        var ok: Bool?
+        for line in text.split(separator: "\n") {
+            guard let data = line.data(using: .utf8),
+                  let raw = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
+            if let sentinel = strictBool(raw["__ok__"]) {
+                ok = sentinel
+                continue
+            }
+            if let inner = raw["__tasks__"] as? [String: Any] {
+                tasksPayload = inner
+            }
+        }
+        guard ok == true, let tasksPayload else { return nil }
+
+        let sampledAt = epoch(tasksPayload["sampled_at"]) ?? Date().timeIntervalSince1970
+        let rawVitals = tasksPayload["host_vitals"] as? [String: Any] ?? [:]
+        var vitals = RemoteHostVitals(
+            memFreeGB: finiteNumber(rawVitals["mem_free_gb"]),
+            memTotalGB: finiteNumber(rawVitals["mem_total_gb"]),
+            rootDiskFreeGB: finiteNumber(rawVitals["root_disk_free_gb"]),
+            scratchDiskFreeGB: finiteNumber(rawVitals["scratch_disk_free_gb"]),
+            coresFree: nil,
+            load1m: finiteNumber(rawVitals["load_1m"])
+        )
+
+        let activeTasks = ((tasksPayload["tasks"] as? [[String: Any]]) ?? []).compactMap(parseTaskRow)
+        let recentTasks = ((tasksPayload["recent_tasks"] as? [[String: Any]]) ?? []).compactMap(parseTaskRow)
+
+        let rawSched = tasksPayload["sched"] as? [String: Any] ?? [:]
+        let schedPresent = strictBool(rawSched["present"]) ?? false
+        let hubAlive = strictBool(rawSched["hub_alive"]) ?? false
+        let resDict = rawSched["resources"] as? [String: Any] ?? [:]
+        if vitals.memFreeGB == nil, let mb = finiteNumber(resDict["mem_free_mb"]) {
+            vitals.memFreeGB = (mb / 1024.0 * 10.0).rounded() / 10.0
+        }
+        if vitals.rootDiskFreeGB == nil, let dg = finiteNumber(resDict["disk_free_gb"]) {
+            vitals.rootDiskFreeGB = (dg * 10.0).rounded() / 10.0
+        }
+        vitals.coresFree = finiteNumber(resDict["cores_free"])
+
+        let activeRuns = ((rawSched["active_runs"] as? [[String: Any]]) ?? []).compactMap(parseTaskRow)
+        let recentRuns = ((rawSched["recent_runs"] as? [[String: Any]]) ?? []).compactMap(parseTaskRow)
+        let openAsks: [RemoteSchedAsk] = ((rawSched["open_asks"] as? [[String: Any]]) ?? []).compactMap { a in
+            guard let id = a["id"] as? String, !id.isEmpty else { return nil }
+            return RemoteSchedAsk(
+                id: id,
+                project: (a["project"] as? String) ?? "",
+                line: (a["line"] as? String) ?? "",
+                category: (a["category"] as? String) ?? "",
+                question: (a["question"] as? String) ?? ""
+            )
+        }
+        let warnings = (rawSched["warnings"] as? [String]) ?? []
+
+        let sched = RemoteSchedSummary(
+            present: schedPresent,
+            hubAlive: hubAlive,
+            stateAgeSec: strictInt(rawSched["state_age_s"]),
+            budgetText: (rawSched["budget_text"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            activeRuns: activeRuns,
+            recentRuns: recentRuns,
+            openAsks: openAsks,
+            warnings: warnings
+        )
+
+        return RemoteTaskProbe(
+            host: host,
+            sampledAt: sampledAt,
+            latencyMs: latencyMs,
+            vitals: vitals,
+            tasks: activeTasks,
+            recentTasks: recentTasks,
+            sched: sched
+        )
+    }
+
+    static func remoteTasksCollectorSelfTest() {
+        let validWire = """
+        {"__tasks__":{"sampled_at":1795418800,"host_vitals":{"mem_total_gb":47.0,"mem_free_gb":39.1,"root_disk_free_gb":66.3,"scratch_disk_free_gb":30.6,"load_1m":16.4},"tasks":[{"id":"agydisp:abc","kind":"agydisp","agent":"claude","model":"claude-opus-5-5","effort":"high","project":"dse-harness/eval-int","title":"claude · dse-harness/eval-int","cwd":"/home/xixilys/orca/workspaces/dse-harness/eval-int","status":"running","started_at":1795418600,"last_output_at":1795418780,"pid":66113,"rss_mb":420.5,"out_bytes":1024,"child_step":"pytest tests/unit (1m10s)","log_path":"/mnt/wsl/wsl-scratch/dse-tmp/agydisp/abc.out","log_tail":"2 passed","command":"claude -p"}],"recent_tasks":[{"id":"agydisp:old","kind":"agydisp","agent":"codex","model":"gpt-6.2-sol","effort":"","project":"dse-harness","title":"codex · dse-harness (rc=1)","cwd":"","status":"failed","started_at":1795418000,"last_output_at":1795418120,"out_bytes":50,"child_step":"耗时 2m00s · rc=1","log_tail":"FAIL","command":"old.sh","exit_code":1}],"sched":{"present":true,"hub_alive":true,"state_age_s":12,"budget_text":"¥4.0/50 peak","resources":{"cores_free":15.5},"active_runs":[{"id":"sched:r1","kind":"sched","agent":"codex","model":"gpt-6.2-astra","effort":"high","project":"dse-be","title":"BE · s1","cwd":"","status":"running","started_at":1795418700,"last_output_at":1795418700,"out_bytes":0,"child_step":"dev","log_tail":"","command":"gpt-6.2-astra"}],"recent_runs":[],"open_asks":[{"id":"ask-1","project":"dse-be","line":"BE","category":"goal_change","question":"Need decision"}],"warnings":["dse-be quota_gate[snapshot]: stale"]}}}
+        {"__ok__":true,"count":1}
+        """
+        let probe = parseTasks(validWire, host: "wsl", latencyMs: 420)!
+        precondition(probe.host == "wsl" && probe.latencyMs == 420)
+        precondition(probe.tasks.count == 1 && probe.tasks[0].agent == "claude" && probe.tasks[0].pid == 66113)
+        precondition(probe.recentTasks.count == 1 && probe.recentTasks[0].exitCode == 1)
+        precondition(probe.vitals.memFreeGB == 39.1 && probe.vitals.scratchDiskFreeGB == 30.6 && probe.vitals.coresFree == 15.5)
+        precondition(probe.sched.present && probe.sched.hubAlive && probe.sched.stateAgeSec == 12)
+        precondition(probe.sched.activeRuns.count == 1 && probe.sched.openAsks.count == 1 && probe.sched.warnings.count == 1)
+        precondition(parseTasks(validWire.replacingOccurrences(of: "\"__ok__\":true", with: "\"__ok__\":false"), host: "wsl") == nil)
+        precondition(parseTasks("{\"__tasks__\":{}}\n", host: "wsl") == nil)
+        precondition(parseTasks("{\"__tasks__\":{}}\n{\"__ok__\":1}", host: "wsl") == nil)
+    }
+
     static func accountCollectorSelfTest() {
+        remoteTasksCollectorSelfTest()
         codexProcessCollectorSelfTest()
         accountPresenceCollectorSelfTest()
         let wire = """

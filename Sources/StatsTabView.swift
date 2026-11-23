@@ -100,11 +100,11 @@ public struct StatsTabView: View {
     private var sources: [String] {
         var keys = Set(visibleTotals.keys)
         if let host = remoteHost {
-            for cli in ["Claude", "Codex", "OpenCode"] { keys.insert("\(cli) · \(host)") }
+            for cli in ["Claude", "Codex", "OpenCode", "Antigravity"] { keys.insert("\(cli) · \(host)") }
         } else {
-            keys.formUnion(["Claude", "Codex"].filter { allows($0) })
+            keys.formUnion(["Claude", "Codex", "Antigravity"].filter { allows($0) })
         }
-        let order = ["Claude", "Codex", "OpenCode"]
+        let order = ["Claude", "Codex", "OpenCode", "Antigravity"]
         return keys.filter { allows($0) }.sorted { a, b in
             let da = UsageHistory.device(of: a) ?? "", db = UsageHistory.device(of: b) ?? ""
             if da != db { return da < db }
@@ -962,15 +962,6 @@ public struct StatsTabView: View {
                         .padding(.vertical, 2)
                     }
                 }
-                if remoteHost == nil {
-                    Divider().opacity(0.45)
-                    HStack(spacing: 8) {
-                        sourceIcon("Grok")
-                        Text(L("Grok / Gemini", "Grok / Gemini")).font(VG.font(12, .medium))
-                        Spacer()
-                        Text(L("本地日志没有 token 统计", "Local logs have no token totals")).font(VG.caption).foregroundStyle(.secondary)
-                    }
-                }
             }
             .padding(.top, 6)
         } label: {
@@ -992,6 +983,7 @@ public struct StatsTabView: View {
             case "Claude": return ("sparkle", .secondary)
             case "Codex": return ("chevron.left.forwardslash.chevron.right", .secondary)
             case "OpenCode": return ("terminal.fill", .secondary)
+            case "Antigravity": return ("diamond", .secondary)
             default: return ("circle.dashed", .gray)
             }
         }()
@@ -1041,7 +1033,7 @@ public struct StatsTabView: View {
     private var footnotes: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(priceNote)
-            Text(L("总数与热力图只算 CLI 日志（Claude / Codex / opencode，含远程与挂载设备）；经记账代理的 API 调用多半已在 CLI 日志里，单列不重复计入。思考包含在输出中。", "Totals and the heatmap use CLI logs (Claude / Codex / opencode, including remote and mounted devices). Proxy API requests are shown separately to avoid counting CLI usage twice. Reasoning is included in output."))
+            Text(L("总数与热力图只算 CLI 日志（Claude / Codex / opencode / Antigravity，含远程与挂载设备）；经记账代理的 API 调用多半已在 CLI 日志里，单列不重复计入。思考包含在输出中。", "Totals and the heatmap use CLI logs (Claude / Codex / opencode / Antigravity, including remote and mounted devices). Proxy API requests are shown separately to avoid counting CLI usage twice. Reasoning is included in output."))
             if snapshot.cumulativeTurns > 0 {
                 Text(L("\(snapshot.cumulativeTurns) 次旧格式 Codex 记录按累计差归桶，跨日精度受事件时间限制。", "\(snapshot.cumulativeTurns) legacy Codex records use cumulative deltas; daily accuracy depends on event timestamps."))
             }

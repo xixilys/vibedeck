@@ -81,10 +81,12 @@ public final class NerfDetector {
         return s
     }
 
+    private static let versionRegex = try! NSRegularExpression(pattern: #"(?:^|-)(\d+)(?:[.\-](\d{1,2}))?(?=$|-)"#)
+    private static let proUltraRegex = try! NSRegularExpression(pattern: #"(^|-)(pro|ultra)($|-)"#)
+
     /// gpt-6-astra → (6,0)，gpt-5.6-sol → (5,6)，claude-opus-4-8 → (4,8)
     static func modelVersion(_ slug: String) -> (Int, Int)? {
-        guard let re = try? NSRegularExpression(pattern: #"(?:^|-)(\d+)(?:[.\-](\d{1,2}))?(?=$|-)"#),
-              let m = re.firstMatch(in: slug, range: NSRange(slug.startIndex..., in: slug)) else { return nil }
+        guard let m = versionRegex.firstMatch(in: slug, range: NSRange(slug.startIndex..., in: slug)) else { return nil }
         let ns = slug as NSString
         let major = Int(ns.substring(with: m.range(at: 1))) ?? 0
         let minor = m.range(at: 2).location != NSNotFound ? (Int(ns.substring(with: m.range(at: 2))) ?? 0) : 0
@@ -104,7 +106,7 @@ public final class NerfDetector {
         var size = 2
         for (tag, value) in [("nano", 0), ("mini", 1), ("spark", 1), ("lite", 1), ("small", 1), ("flash", 1), ("reserve", 1), ("auto-review", 1)]
             where slug.contains(tag) { size = min(size, value) }
-        if slug.range(of: #"(^|-)(pro|ultra)($|-)"#, options: .regularExpression) != nil { size = 3 }
+        if proUltraRegex.firstMatch(in: slug, range: NSRange(slug.startIndex..., in: slug)) != nil { size = 3 }
         return size
     }
 
@@ -150,6 +152,8 @@ public final class NerfDetector {
 
     private struct CodexScan {
         var offset: UInt64 = 0
+        var size: UInt64 = 0
+        var mtime: TimeInterval = 0
         var model: String?
         var effort: String?
         var ctx: Int?
@@ -163,6 +167,8 @@ public final class NerfDetector {
 
     private struct ClaudeScan {
         var offset: UInt64 = 0
+        var size: UInt64 = 0
+        var mtime: TimeInterval = 0
         var model: String?
         var pendingUserSwitch = false
         var turns = 0
@@ -182,6 +188,7 @@ public final class NerfDetector {
     private var codex: [String: CodexScan] = [:]
     private var claude: [String: ClaudeScan] = [:]
     private var catalog: (at: TimeInterval, entries: [String: CatalogEntry]) = (0, [:])
+    private var cachedProbes: (mtime: TimeInterval, size: UInt64, rows: [ProbeVerdict])?
     private var report = NerfReport()
     private var timer: DispatchSourceTimer?
     private let iso = ISO8601DateFormatter()
@@ -217,6 +224,7 @@ public final class NerfDetector {
     }
 
     private func refresh(history: UsageHistory.Snapshot? = nil) {
+        autoreleasepool {
         let now = Date().timeIntervalSince1970
         let horizon = now - 48 * 3600
         loadCatalogIfStale(now)
@@ -224,20 +232,28 @@ public final class NerfDetector {
 
         // Codex rollouts（近 48 小时动过的）
         var seenCodex = Set<String>()
-        for path in recentFiles(under: ["\(home)/.codex/sessions"], since: horizon) {
-            seenCodex.insert(path)
-            var st = codex[path] ?? CodexScan()
-            scanCodex(path: path, state: &st, hidden: hidden)
-            codex[path] = st
+        for file in recentFiles(under: ["\(home)/.codex/sessions"], since: horizon) {
+            seenCodex.insert(file.path)
+            var st = codex[file.path] ?? CodexScan()
+            if st.mtime != file.mtime || st.size != file.size || st.offset != file.size {
+                scanCodex(path: file.path, state: &st, hidden: hidden)
+                st.mtime = file.mtime
+                st.size = file.size
+                codex[file.path] = st
+            }
         }
         codex = codex.filter { seenCodex.contains($0.key) }
 
         var seenClaude = Set<String>()
-        for path in recentFiles(under: ["\(home)/.claude/projects", "\(home)/.config/claude/projects"], since: horizon) {
-            seenClaude.insert(path)
-            var st = claude[path] ?? ClaudeScan()
-            scanClaude(path: path, state: &st)
-            claude[path] = st
+        for file in recentFiles(under: ["\(home)/.claude/projects", "\(home)/.config/claude/projects"], since: horizon) {
+            seenClaude.insert(file.path)
+            var st = claude[file.path] ?? ClaudeScan()
+            if st.mtime != file.mtime || st.size != file.size || st.offset != file.size {
+                scanClaude(path: file.path, state: &st)
+                st.mtime = file.mtime
+                st.size = file.size
+                claude[file.path] = st
+            }
         }
         claude = claude.filter { seenClaude.contains($0.key) }
 
@@ -318,6 +334,7 @@ public final class NerfDetector {
             r.headline = "没发现模型被换、推理被降或上下文被缩"
         }
         lock.lock(); report = r; lock.unlock()
+        }
     }
 
     static func verdictTitle(_ p: ProbeVerdict) -> String {
@@ -364,160 +381,180 @@ public final class NerfDetector {
 
     // MARK: 读文件
 
-    private func recentFiles(under roots: [String], since: TimeInterval) -> [String] {
-        var out: [String] = []
+    private func recentFiles(under roots: [String], since: TimeInterval) -> [(path: String, mtime: TimeInterval, size: UInt64)] {
+        var out: [(path: String, mtime: TimeInterval, size: UInt64)] = []
         let fm = FileManager.default
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
+        let keySet = Set(keys)
         for root in roots where fm.fileExists(atPath: root) {
-            guard let en = fm.enumerator(at: URL(fileURLWithPath: root), includingPropertiesForKeys: [.contentModificationDateKey]) else { continue }
+            guard let en = fm.enumerator(at: URL(fileURLWithPath: root), includingPropertiesForKeys: keys) else { continue }
             for case let url as URL in en where url.pathExtension == "jsonl" {
-                let mt = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?.timeIntervalSince1970 ?? 0
-                if mt >= since { out.append(url.path) }
+                guard let rv = try? url.resourceValues(forKeys: keySet),
+                      let mt = rv.contentModificationDate?.timeIntervalSince1970,
+                      mt >= since else { continue }
+                out.append((url.path, mt, UInt64(max(0, rv.fileSize ?? 0))))
             }
         }
         return out
     }
 
-    /// 从上次的位置读到文件末尾最后一个换行；单次最多 64MB（超大文件分几轮追上）。
-    private func readNew(_ path: String, offset: inout UInt64) -> [Data] {
-        guard let fh = FileHandle(forReadingAtPath: path) else { return [] }
+    /// 从上次的位置流式读到文件末尾最后一个换行；单次最多 64MB（超大文件分几轮追上），避免为整块非匹配行分配 Data 数组。
+    private func forEachNewLine(_ path: String, offset: inout UInt64, body: (Data.SubSequence) -> Void) {
+        guard let fh = FileHandle(forReadingAtPath: path) else { return }
         defer { try? fh.close() }
         let size = (try? fh.seekToEnd()) ?? 0
         if size < offset { offset = 0 }
-        guard size > offset else { return [] }
-        do { try fh.seek(toOffset: offset) } catch { return [] }
-        guard let data = try? fh.read(upToCount: Int(min(size - offset, 64 << 20))),
-              let lastNL = data.lastIndex(of: 0x0A) else { return [] }
-        let chunk = data[data.startIndex...lastNL]
-        offset += UInt64(chunk.count)
-        return chunk.split(separator: 0x0A).map { Data($0) }
+        guard size > offset else { return }
+        do { try fh.seek(toOffset: offset) } catch { return }
+        var remaining = min(size - offset, 64 << 20)
+        var pending = Data()
+        while remaining > 0 {
+            guard let chunk = try? fh.read(upToCount: Int(min(4 << 20, remaining))), !chunk.isEmpty else { break }
+            remaining -= UInt64(chunk.count)
+            pending.append(chunk)
+            guard let lastNL = pending.lastIndex(of: 0x0A) else { continue }
+            let end = pending.index(after: lastNL)
+            let complete = pending[pending.startIndex..<end]
+            for line in complete.split(separator: 0x0A) {
+                body(line)
+            }
+            offset += UInt64(complete.count)
+            pending = Data(pending[end...])
+        }
     }
 
     private func ts(_ raw: Any?) -> TimeInterval {
         guard var text = raw as? String else { return Date().timeIntervalSince1970 }
+        if let parsed = Fmt.parseISODate(text) { return parsed }
         if let range = text.range(of: #"\.\d{4,}"#, options: .regularExpression) { text.replaceSubrange(range, with: text[range].prefix(4)) }
         return (iso.date(from: text) ?? isoPlain.date(from: text))?.timeIntervalSince1970 ?? Date().timeIntervalSince1970
     }
 
     private static let codexMarkers = ["\"turn_context\"", "\"thread_settings_applied\"", "\"token_count\"", "\"session_meta\""].map { Data($0.utf8) }
+    private static let assistantMarker = Data("\"assistant\"".utf8)
+    private static let modelCommandMarker = Data("<command-name>/model</command-name>".utf8)
 
     private func scanCodex(path: String, state st: inout CodexScan, hidden: Set<String>) {
         let file = (path as NSString).lastPathComponent
-        for line in readNew(path, offset: &st.offset) {
-            guard Self.codexMarkers.contains(where: { line.range(of: $0) != nil }),
-                  let j = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
-                  let p = j["payload"] as? [String: Any] else { continue }
-            let type = j["type"] as? String ?? ""
-            let t = ts(j["timestamp"])
-            let project = (st.cwd as NSString).lastPathComponent
-            func add(_ kind: String, _ sev: NerfFinding.Severity, _ title: String, _ detail: String) {
-                let id = "\(file)|\(kind)|\(detail)|\(Int(t))"
-                guard !st.findings.contains(where: { $0.id == id }) else { return }
-                st.findings.append(NerfFinding(id: id, source: "Codex", severity: sev, title: title, detail: detail, timestamp: t, session: project))
-            }
-            switch type {
-            case "session_meta":
-                if let cwd = p["cwd"] as? String { st.cwd = cwd }
-            case "turn_context":
-                st.turns += 1
-                st.lastTS = t
-                if let cwd = p["cwd"] as? String, st.cwd.isEmpty { st.cwd = cwd }
-                let settings = (p["collaboration_mode"] as? [String: Any])?["settings"] as? [String: Any] ?? [:]
-                let effort = (settings["reasoning_effort"] as? String) ?? (p["reasoning_effort"] as? String) ?? (p["effort"] as? String)
-                if let model = p["model"] as? String, !model.isEmpty {
-                    if hidden.contains(model.lowercased()) || model.lowercased().contains("reserve") {
-                        add("hidden_model", .hard, "内部隐藏模型回答了本轮", "\(model) 不是你能选的公开模型")
-                    }
-                    if let old = st.model, old != model {
-                        let cmp = Self.compare(old, model, catalog: catalog.entries, hidden: hidden)
-                        let good = cmp.direction == "upgrade" && cmp.confidence != "low"
-                        if st.applied.model == model {
-                            // 走了设置（thread_settings_applied）= 多半是你自己切的：只提示，不影响总状态
-                            add("applied_model_change", good ? .good : .info,
-                                cmp.direction == "downgrade" ? "设置里换成了更弱的模型（是你改的吗？）" : "设置里换了模型",
-                                "\(old) → \(model)：\(cmp.reason)")
-                        } else {
-                            add("silent_model_change", cmp.direction == "downgrade" ? .hard : (good ? .good : .soft),
-                                cmp.direction == "downgrade" ? "没改设置，模型被换成更弱的" : (good ? "没改设置，模型升级了" : "没改设置，模型变了"),
-                                "\(old) → \(model)：\(cmp.reason)")
+        forEachNewLine(path, offset: &st.offset) { line in
+            guard Self.codexMarkers.contains(where: { line.range(of: $0) != nil }) else { return }
+            autoreleasepool {
+                guard let j = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
+                      let p = j["payload"] as? [String: Any] else { return }
+                let type = j["type"] as? String ?? ""
+                let t = ts(j["timestamp"])
+                let project = (st.cwd as NSString).lastPathComponent
+                func add(_ kind: String, _ sev: NerfFinding.Severity, _ title: String, _ detail: String) {
+                    let id = "\(file)|\(kind)|\(detail)|\(Int(t))"
+                    guard !st.findings.contains(where: { $0.id == id }) else { return }
+                    st.findings.append(NerfFinding(id: id, source: "Codex", severity: sev, title: title, detail: detail, timestamp: t, session: project))
+                }
+                switch type {
+                case "session_meta":
+                    if let cwd = p["cwd"] as? String { st.cwd = cwd }
+                case "turn_context":
+                    st.turns += 1
+                    st.lastTS = t
+                    if let cwd = p["cwd"] as? String, st.cwd.isEmpty { st.cwd = cwd }
+                    let settings = (p["collaboration_mode"] as? [String: Any])?["settings"] as? [String: Any] ?? [:]
+                    let effort = (settings["reasoning_effort"] as? String) ?? (p["reasoning_effort"] as? String) ?? (p["effort"] as? String)
+                    if let model = p["model"] as? String, !model.isEmpty {
+                        if hidden.contains(model.lowercased()) || model.lowercased().contains("reserve") {
+                            add("hidden_model", .hard, "内部隐藏模型回答了本轮", "\(model) 不是你能选的公开模型")
                         }
-                    }
-                    st.model = model
-                }
-                if let effort, !effort.isEmpty {
-                    if let old = st.effort, old != effort {
-                        let lower = (Self.effortIndex(effort) ?? 0) < (Self.effortIndex(old) ?? 0)
-                        if st.applied.effort == effort {
-                            add("applied_effort_change", lower ? .soft : .info, lower ? "设置里调低了推理级别" : "设置里调整了推理级别", "\(old) → \(effort)")
-                        } else {
-                            add("silent_effort_change", lower ? .hard : .soft, lower ? "没改设置，推理级别被调低" : "没改设置，推理级别变了", "\(old) → \(effort)")
+                        if let old = st.model, old != model {
+                            let cmp = Self.compare(old, model, catalog: catalog.entries, hidden: hidden)
+                            let good = cmp.direction == "upgrade" && cmp.confidence != "low"
+                            if st.applied.model == model {
+                                // 走了设置（thread_settings_applied）= 多半是你自己切的：只提示，不影响总状态
+                                add("applied_model_change", good ? .good : .info,
+                                    cmp.direction == "downgrade" ? "设置里换成了更弱的模型（是你改的吗？）" : "设置里换了模型",
+                                    "\(old) → \(model)：\(cmp.reason)")
+                            } else {
+                                add("silent_model_change", cmp.direction == "downgrade" ? .hard : (good ? .good : .soft),
+                                    cmp.direction == "downgrade" ? "没改设置，模型被换成更弱的" : (good ? "没改设置，模型升级了" : "没改设置，模型变了"),
+                                    "\(old) → \(model)：\(cmp.reason)")
+                            }
                         }
+                        st.model = model
                     }
-                    st.effort = effort
+                    if let effort, !effort.isEmpty {
+                        if let old = st.effort, old != effort {
+                            let lower = (Self.effortIndex(effort) ?? 0) < (Self.effortIndex(old) ?? 0)
+                            if st.applied.effort == effort {
+                                add("applied_effort_change", lower ? .soft : .info, lower ? "设置里调低了推理级别" : "设置里调整了推理级别", "\(old) → \(effort)")
+                            } else {
+                                add("silent_effort_change", lower ? .hard : .soft, lower ? "没改设置，推理级别被调低" : "没改设置，推理级别变了", "\(old) → \(effort)")
+                            }
+                        }
+                        st.effort = effort
+                    }
+                case "event_msg":
+                    let et = p["type"] as? String ?? ""
+                    if et == "thread_settings_applied" {
+                        let s = p["thread_settings"] as? [String: Any] ?? [:]
+                        st.applied = Applied(model: s["model"] as? String, effort: s["reasoning_effort"] as? String, tier: s["service_tier"] as? String)
+                        if let tier = s["service_tier"] as? String {
+                            if let old = st.tier, old != tier { add("service_tier_change", .info, "服务档位变化（只影响速度）", "\(old) → \(tier)") }
+                            st.tier = tier
+                        }
+                    } else if et == "token_count", let ctx = (p["info"] as? [String: Any])?["model_context_window"] as? Int, ctx > 0 {
+                        if let old = st.ctx, old != ctx {
+                            add("context_window_change", ctx < old ? .hard : .info, ctx < old ? "上下文窗口被缩小" : "上下文窗口变大", "\(old) → \(ctx)")
+                        }
+                        st.ctx = ctx
+                    }
+                default:
+                    break
                 }
-            case "event_msg":
-                let et = p["type"] as? String ?? ""
-                if et == "thread_settings_applied" {
-                    let s = p["thread_settings"] as? [String: Any] ?? [:]
-                    st.applied = Applied(model: s["model"] as? String, effort: s["reasoning_effort"] as? String, tier: s["service_tier"] as? String)
-                    if let tier = s["service_tier"] as? String {
-                        if let old = st.tier, old != tier { add("service_tier_change", .info, "服务档位变化（只影响速度）", "\(old) → \(tier)") }
-                        st.tier = tier
-                    }
-                } else if et == "token_count", let ctx = (p["info"] as? [String: Any])?["model_context_window"] as? Int, ctx > 0 {
-                    if let old = st.ctx, old != ctx {
-                        add("context_window_change", ctx < old ? .hard : .info, ctx < old ? "上下文窗口被缩小" : "上下文窗口变大", "\(old) → \(ctx)")
-                    }
-                    st.ctx = ctx
-                }
-            default:
-                break
             }
         }
     }
 
     private func scanClaude(path: String, state st: inout ClaudeScan) {
         let file = (path as NSString).lastPathComponent
-        let modelCommand = Data("<command-name>/model</command-name>".utf8)
-        for line in readNew(path, offset: &st.offset) {
-            let isUserSwitch = line.range(of: modelCommand) != nil
-            guard isUserSwitch || line.range(of: Data("\"assistant\"".utf8)) != nil,
-                  let j = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { continue }
-            if let cwd = j["cwd"] as? String { st.cwd = cwd }
-            let type = j["type"] as? String ?? ""
-            if type == "user" || isUserSwitch { if isUserSwitch { st.pendingUserSwitch = true }; continue }
-            guard type == "assistant", j["isSidechain"] as? Bool != true, let msg = j["message"] as? [String: Any] else { continue }
-            let t = ts(j["timestamp"])
-            if j["isApiErrorMessage"] as? Bool == true {
-                st.errors += 1
-                st.errorsRecent.append(t)
-                if st.errorsRecent.count > 500 { st.errorsRecent.removeFirst(st.errorsRecent.count - 500) }
-                continue
-            }
-            guard let model = msg["model"] as? String, !model.isEmpty, !model.contains("synthetic") else { continue }
-            st.turns += 1
-            st.lastTS = t
-            st.turnsRecent.append(t)
-            if st.turnsRecent.count > 2000 { st.turnsRecent.removeFirst(st.turnsRecent.count - 2000) }
-            if let old = st.model, old != model {
-                let cmp = Self.compare(old, model)
-                let pair = [old, model].sorted().joined(separator: "↔")
-                st.pairs[pair, default: 0] += 1
-                let project = (st.cwd as NSString).lastPathComponent
-                let id = "\(file)|claude_model|\(Int(t))|pair=\(pair)"
-                let sev: NerfFinding.Severity
-                let title: String
-                if st.pendingUserSwitch {
-                    sev = .info
-                    title = "你用 /model 换了模型"
-                } else {
-                    sev = cmp.direction == "downgrade" ? .hard : (cmp.direction == "upgrade" ? .good : .soft)
-                    title = cmp.direction == "downgrade" ? "没用 /model，模型被换成更弱的" : "没用 /model，模型变了"
+        forEachNewLine(path, offset: &st.offset) { line in
+            let isUserSwitch = line.range(of: Self.modelCommandMarker) != nil
+            guard isUserSwitch || line.range(of: Self.assistantMarker) != nil else { return }
+            autoreleasepool {
+                guard let j = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any] else { return }
+                if let cwd = j["cwd"] as? String { st.cwd = cwd }
+                let type = j["type"] as? String ?? ""
+                if type == "user" || isUserSwitch { if isUserSwitch { st.pendingUserSwitch = true }; return }
+                guard type == "assistant", j["isSidechain"] as? Bool != true, let msg = j["message"] as? [String: Any] else { return }
+                let t = ts(j["timestamp"])
+                if j["isApiErrorMessage"] as? Bool == true {
+                    st.errors += 1
+                    st.errorsRecent.append(t)
+                    if st.errorsRecent.count > 500 { st.errorsRecent.removeFirst(st.errorsRecent.count - 500) }
+                    return
                 }
-                st.findings.append(NerfFinding(id: id, source: "Claude", severity: sev, title: title,
-                                               detail: "\(old) → \(model)：\(cmp.reason)", timestamp: t, session: project))
+                guard let model = msg["model"] as? String, !model.isEmpty, !model.contains("synthetic") else { return }
+                st.turns += 1
+                st.lastTS = t
+                st.turnsRecent.append(t)
+                if st.turnsRecent.count > 2000 { st.turnsRecent.removeFirst(st.turnsRecent.count - 2000) }
+                if let old = st.model, old != model {
+                    let cmp = Self.compare(old, model)
+                    let pair = [old, model].sorted().joined(separator: "↔")
+                    st.pairs[pair, default: 0] += 1
+                    let project = (st.cwd as NSString).lastPathComponent
+                    let id = "\(file)|claude_model|\(Int(t))|pair=\(pair)"
+                    let sev: NerfFinding.Severity
+                    let title: String
+                    if st.pendingUserSwitch {
+                        sev = .info
+                        title = "你用 /model 换了模型"
+                    } else {
+                        sev = cmp.direction == "downgrade" ? .hard : (cmp.direction == "upgrade" ? .good : .soft)
+                        title = cmp.direction == "downgrade" ? "没用 /model，模型被换成更弱的" : "没用 /model，模型变了"
+                    }
+                    st.findings.append(NerfFinding(id: id, source: "Claude", severity: sev, title: title,
+                                                   detail: "\(old) → \(model)：\(cmp.reason)", timestamp: t, session: project))
+                }
+                st.model = model
+                st.pendingUserSwitch = false
             }
-            st.model = model
-            st.pendingUserSwitch = false
         }
     }
 
@@ -549,20 +586,28 @@ public final class NerfDetector {
     }
 
     private func readProbes(_ path: String, since: TimeInterval) -> [ProbeVerdict] {
-        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
-        var out: [ProbeVerdict] = []
-        for line in text.split(separator: "\n").suffix(400) {
-            guard let d = line.data(using: .utf8),
-                  let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
-                  let verdict = o["verdict"] as? String else { continue }
-            let finished = ts(o["finished"])
-            guard finished >= since else { continue }
-            out.append(ProbeVerdict(id: o["id"] as? String ?? UUID().uuidString, finished: finished,
-                                    expected: o["expected"] as? String ?? "?", prediction: o["prediction"] as? String ?? "?",
-                                    probability: (o["probability"] as? NSNumber)?.doubleValue, verdict: verdict,
-                                    direction: o["direction"] as? String ?? "", thread: o["thread_id"] as? String ?? "",
-                                    mode: o["mode"] as? String ?? ""))
+        guard let stat = vgFileStat(path) else { return [] }
+        let rows: [ProbeVerdict]
+        if let cached = cachedProbes, cached.mtime == stat.mtime, cached.size == stat.size {
+            rows = cached.rows
+        } else {
+            guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
+            var parsed: [ProbeVerdict] = []
+            for line in text.split(separator: "\n").suffix(400) {
+                guard let d = line.data(using: .utf8),
+                      let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+                      let verdict = o["verdict"] as? String else { continue }
+                let finished = ts(o["finished"])
+                parsed.append(ProbeVerdict(id: o["id"] as? String ?? UUID().uuidString, finished: finished,
+                                           expected: o["expected"] as? String ?? "?", prediction: o["prediction"] as? String ?? "?",
+                                           probability: (o["probability"] as? NSNumber)?.doubleValue, verdict: verdict,
+                                           direction: o["direction"] as? String ?? "", thread: o["thread_id"] as? String ?? "",
+                                           mode: o["mode"] as? String ?? ""))
+            }
+            parsed.sort { $0.finished > $1.finished }
+            cachedProbes = (stat.mtime, stat.size, parsed)
+            rows = parsed
         }
-        return out.sorted { $0.finished > $1.finished }
+        return rows.filter { $0.finished >= since }
     }
 }

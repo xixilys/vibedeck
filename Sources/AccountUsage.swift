@@ -8,15 +8,32 @@ public struct AccountUsagePoint: Equatable {
     public var account: AccountIdentity?
     public var pool: String
     public var usage: UsageHistory.ModelTotals
-    public var requests: Int
-    public var unpricedRequests: Int
-    public var exactRequestID: String?
     public var origin: String
-    public var timestampResolution: TimeInterval = 0
     /// One request is billed in exactly one currency. Keeping a dictionary per point allocated ~590k
     /// one-entry dictionaries on a 600k-row ledger; currency + value carries the same information.
     public var costCurrency: String = ""
     public var costValue: Double = 0
+    public var packedRequestID = UsageHistory.PackedRequestID()
+    private var requestsRaw: Int32 = 0
+    private var unpricedRequestsRaw: Int32 = 0
+    private var resolutionRaw: Float = 0
+
+    public var requests: Int {
+        get { Int(requestsRaw) }
+        set { requestsRaw = Int32(clamping: newValue) }
+    }
+    public var unpricedRequests: Int {
+        get { Int(unpricedRequestsRaw) }
+        set { unpricedRequestsRaw = Int32(clamping: newValue) }
+    }
+    public var timestampResolution: TimeInterval {
+        get { TimeInterval(resolutionRaw) }
+        set { resolutionRaw = Float(newValue) }
+    }
+    public var exactRequestID: String? {
+        get { packedRequestID.stringValue }
+        set { packedRequestID = UsageHistory.PackedRequestID(newValue) }
+    }
 
     public var equivalentCostByCurrency: [String: Double] {
         get { costCurrency.isEmpty ? [:] : [costCurrency: costValue] }
@@ -26,42 +43,41 @@ public struct AccountUsagePoint: Equatable {
         }
     }
 
-    /// Zero-allocation convenience for the collectors, which already hold the cost as a single pair.
     public init(timestamp: TimeInterval, source: String, model: String, account: AccountIdentity?, pool: String,
                 usage: UsageHistory.ModelTotals, requests: Int, cost: (value: Double, currency: String)?,
-                unpricedRequests: Int, exactRequestID: String?, origin: String, timestampResolution: TimeInterval = 0) {
+                unpricedRequests: Int, packedRequestID: UsageHistory.PackedRequestID, origin: String, timestampResolution: TimeInterval = 0) {
         self.timestamp = timestamp
         self.source = source
         self.model = model
         self.account = account
         self.pool = pool
         self.usage = usage
-        self.requests = requests
-        self.unpricedRequests = unpricedRequests
-        self.exactRequestID = exactRequestID
         self.origin = origin
-        self.timestampResolution = timestampResolution
         self.costCurrency = cost?.currency ?? ""
         self.costValue = cost?.value ?? 0
+        self.packedRequestID = packedRequestID
+        self.requestsRaw = Int32(clamping: requests)
+        self.unpricedRequestsRaw = Int32(clamping: unpricedRequests)
+        self.resolutionRaw = Float(timestampResolution)
+    }
+
+    /// Zero-allocation convenience for the collectors, which already hold the cost as a single pair.
+    public init(timestamp: TimeInterval, source: String, model: String, account: AccountIdentity?, pool: String,
+                usage: UsageHistory.ModelTotals, requests: Int, cost: (value: Double, currency: String)?,
+                unpricedRequests: Int, exactRequestID: String?, origin: String, timestampResolution: TimeInterval = 0) {
+        self.init(timestamp: timestamp, source: source, model: model, account: account, pool: pool, usage: usage,
+                  requests: requests, cost: cost, unpricedRequests: unpricedRequests,
+                  packedRequestID: UsageHistory.PackedRequestID(exactRequestID), origin: origin,
+                  timestampResolution: timestampResolution)
     }
 
     public init(timestamp: TimeInterval, source: String, model: String, account: AccountIdentity?, pool: String,
                 usage: UsageHistory.ModelTotals, requests: Int, equivalentCostByCurrency: [String: Double],
                 unpricedRequests: Int, exactRequestID: String?, origin: String, timestampResolution: TimeInterval = 0) {
-        self.timestamp = timestamp
-        self.source = source
-        self.model = model
-        self.account = account
-        self.pool = pool
-        self.usage = usage
-        self.requests = requests
-        self.unpricedRequests = unpricedRequests
-        self.exactRequestID = exactRequestID
-        self.origin = origin
-        self.timestampResolution = timestampResolution
-        self.costCurrency = ""
-        self.costValue = 0
-        if let entry = equivalentCostByCurrency.first { costCurrency = entry.key; costValue = entry.value }
+        self.init(timestamp: timestamp, source: source, model: model, account: account, pool: pool, usage: usage,
+                  requests: requests, cost: equivalentCostByCurrency.first.map { (value: $0.value, currency: $0.key) },
+                  unpricedRequests: unpricedRequests, packedRequestID: UsageHistory.PackedRequestID(exactRequestID),
+                  origin: origin, timestampResolution: timestampResolution)
     }
 }
 
@@ -78,6 +94,11 @@ public struct AccountUsageTotals: Equatable {
     mutating func add(_ point: AccountUsagePoint) {
         usage.add(point.usage); requests += point.requests; unpricedRequests += point.unpricedRequests
         if !point.costCurrency.isEmpty { equivalentCostByCurrency[point.costCurrency, default: 0] += point.costValue }
+    }
+    mutating func addValues(usage u: UsageHistory.ModelTotals, requests r: Int, unpricedRequests uReq: Int,
+                            costCurrency: String, costValue: Double) {
+        usage.add(u); requests += r; unpricedRequests += uReq
+        if !costCurrency.isEmpty { equivalentCostByCurrency[costCurrency, default: 0] += costValue }
     }
     mutating func merge(_ other: AccountUsageTotals) {
         usage.add(other.usage); requests += other.requests; unpricedRequests += other.unpricedRequests
@@ -340,54 +361,81 @@ public enum AccountUsage {
     /// per-device detail; quota windows (5 h / week) never include them. Exact request IDs still fold
     /// copies across devices, exactly like `merge`.
     public struct HistoricalGroupBuilder {
+        private struct SeenEntry {
+            var usage: UsageHistory.ModelTotals
+            var cost: Double
+            var currency: String
+            var requests: Int32
+            var unpriced: Int32
+        }
         private var groups: [String: AccountUsageGroup] = [:]
         private var unassigned = AccountUsageTotals()
-        private var seen: [DedupKey: (group: String, origin: String, usage: UsageHistory.ModelTotals, requests: Int,
-                                     unpriced: Int, currency: String, cost: Double)] = [:]
+        private var seen: [DedupKey: SeenEntry] = [:]
 
         public init() {}
 
+        public mutating func reserveSeenCapacity(_ capacity: Int) {
+            if capacity > 0 { seen.reserveCapacity(capacity) }
+        }
+
         public mutating func add(_ point: AccountUsagePoint) {
             let key = point.account?.key ?? "unassigned:" + point.source
-            var group = groups[key] ?? AccountUsageGroup(id: key, account: point.account,
-                firstObservedAt: point.timestamp, lastObservedAt: point.timestamp)
-            group.bySource[point.source, default: AccountUsageTotals()].add(point)
-            group.firstObservedAt = min(group.firstObservedAt, point.timestamp)
-            group.lastObservedAt = max(group.lastObservedAt, point.timestamp)
-            if point.account == nil && point.origin == "cli" { unassigned.add(point) }
-            guard let account = point.account, let id = point.exactRequestID else {
-                group.byOrigin[point.origin, default: AccountUsageTotals()].add(point)
-                groups[key] = group
+            let scope = point.account.map {
+                AccountUsage.scopeID(account: $0.key, origin: point.origin, cli: UsageHistory.cli(of: point.source), pool: point.pool)
+            } ?? 0
+            addFrozen(timestamp: point.timestamp, source: point.source, account: point.account, origin: point.origin,
+                      groupKey: key, dedupScope: scope, usage: point.usage, requests: point.requests,
+                      unpricedRequests: point.unpricedRequests, costCurrency: point.costCurrency,
+                      costValue: point.costValue, packedRequestID: point.packedRequestID)
+        }
+
+        public mutating func addFrozen(timestamp: TimeInterval, source: String, account: AccountIdentity?,
+                                       origin: String, groupKey: String, dedupScope: UInt32,
+                                       usage: UsageHistory.ModelTotals, requests: Int, unpricedRequests: Int,
+                                       costCurrency: String, costValue: Double,
+                                       packedRequestID: UsageHistory.PackedRequestID) {
+            var group = groups[groupKey] ?? AccountUsageGroup(id: groupKey, account: account,
+                firstObservedAt: timestamp, lastObservedAt: timestamp)
+            group.bySource[source, default: AccountUsageTotals()].addValues(usage: usage, requests: requests,
+                unpricedRequests: unpricedRequests, costCurrency: costCurrency, costValue: costValue)
+            group.firstObservedAt = min(group.firstObservedAt, timestamp)
+            group.lastObservedAt = max(group.lastObservedAt, timestamp)
+            if account == nil && origin == "cli" {
+                unassigned.addValues(usage: usage, requests: requests, unpricedRequests: unpricedRequests,
+                                     costCurrency: costCurrency, costValue: costValue)
+            }
+            guard account != nil, !packedRequestID.isEmpty else {
+                group.byOrigin[origin, default: AccountUsageTotals()].addValues(usage: usage, requests: requests,
+                    unpricedRequests: unpricedRequests, costCurrency: costCurrency, costValue: costValue)
+                groups[groupKey] = group
                 return
             }
-            let dedup = DedupKey(account: account.key, origin: point.origin,
-                                 cli: UsageHistory.cli(of: point.source), pool: point.pool, id: id)
+            let dedup = DedupKey(scope: dedupScope, id: packedRequestID)
             if let old = seen[dedup] {
-                let wins = point.usage.tokenTotal > old.usage.tokenTotal
-                    || (point.usage.tokenTotal == old.usage.tokenTotal && point.unpricedRequests < old.unpriced)
+                let wins = usage.tokenTotal > old.usage.tokenTotal
+                    || (usage.tokenTotal == old.usage.tokenTotal && unpricedRequests < Int(old.unpriced))
                 if wins {
                     // Replace the old winner in its own group/origin; the losing observation stays in bySource.
-                    let previous = AccountUsageTotals(usage: old.usage, requests: old.requests,
+                    let previous = AccountUsageTotals(usage: old.usage, requests: Int(old.requests),
                                                       equivalentCostByCurrency: old.currency.isEmpty ? [:] : [old.currency: old.cost],
-                                                      unpricedRequests: old.unpriced)
-                    if var oldGroup = groups[old.group], var totals = oldGroup.byOrigin[old.origin] {
-                        totals.subtract(previous)
-                        oldGroup.byOrigin[old.origin] = totals
-                        groups[old.group] = oldGroup
-                    }
-                    group.byOrigin[point.origin, default: AccountUsageTotals()].add(point)
-                    seen[dedup] = (key, point.origin, point.usage, point.requests, point.unpricedRequests,
-                                   point.costCurrency, point.costValue)
+                                                      unpricedRequests: Int(old.unpriced))
+                    group.byOrigin[origin]?.subtract(previous)
+                    group.byOrigin[origin, default: AccountUsageTotals()].addValues(usage: usage, requests: requests,
+                        unpricedRequests: unpricedRequests, costCurrency: costCurrency, costValue: costValue)
+                    seen[dedup] = SeenEntry(usage: usage, cost: costValue, currency: costCurrency,
+                                            requests: Int32(clamping: requests), unpriced: Int32(clamping: unpricedRequests))
                 }
             } else {
-                group.byOrigin[point.origin, default: AccountUsageTotals()].add(point)
-                seen[dedup] = (key, point.origin, point.usage, point.requests, point.unpricedRequests,
-                               point.costCurrency, point.costValue)
+                group.byOrigin[origin, default: AccountUsageTotals()].addValues(usage: usage, requests: requests,
+                    unpricedRequests: unpricedRequests, costCurrency: costCurrency, costValue: costValue)
+                seen[dedup] = SeenEntry(usage: usage, cost: costValue, currency: costCurrency,
+                                        requests: Int32(clamping: requests), unpriced: Int32(clamping: unpricedRequests))
             }
-            groups[key] = group
+            groups[groupKey] = group
         }
 
         public mutating func finish() -> (groups: [AccountUsageGroup], unassigned: AccountUsageTotals) {
+            seen.removeAll(keepingCapacity: false)
             for key in groups.keys {
                 var group = groups[key]!
                 let origins = group.byOrigin
@@ -411,32 +459,88 @@ public enum AccountUsage {
 
     public static func pool(model: String, source: String) -> String {
         if CostEngine.isSubscriptionIncluded(model) { return "chatgpt-web" }
-        let tool = UsageHistory.cli(of: source).lowercased()
-        if tool == "codex" { return "codex" }
-        // A CLIProxyAPI relay spends the same pools as the CLIs whose accounts it holds.
-        if tool == "cpa" { return model.lowercased().contains("claude") ? "claude" : "codex" }
-        if tool == "claude" { return "claude" }
-        return tool
+        let cli = UsageHistory.cli(of: source)
+        switch cli {
+        case "Codex", "codex": return "codex"
+        case "Claude", "claude": return "claude"
+        case "OpenCode", "opencode": return "opencode"
+        case "DSH", "dsh": return "dsh"
+        case "Grok", "grok": return "grok"
+        case "CPA", "cpa": return model.range(of: "claude", options: .caseInsensitive) != nil ? "claude" : "codex"
+        default: return cli.lowercased()
+        }
     }
 
     /// Only real provider request/response IDs may cross devices. Offsets and fallback UUIDs remain local.
     public static func exactRequestID(_ raw: String, source: String) -> String? {
-        var id = raw
-        let tool = UsageHistory.cli(of: source).lowercased()
-        if id.hasPrefix(tool + ":") { id = String(id.dropFirst(tool.count + 1)) }
-        if tool == "codex", id.hasPrefix("resp"), !id.hasPrefix("resp-off-") { return id }
-        if tool == "claude", id.hasPrefix("req_") || id.hasPrefix("msg_") { return id }
-        return nil
+        packedExactRequestID(raw, source: source).stringValue
     }
 
-    /// Identity used to fold copied requests. A struct key hashes without allocating a joined string —
-    /// the old sort + string join over every identified row dominated the 2-minute ledger rebuild.
-    struct DedupKey: Hashable {
+    public static func packedExactRequestID(_ raw: String, source: String) -> UsageHistory.PackedRequestID {
+        let cli = UsageHistory.cli(of: source)
+        if cli == "Codex" || cli == "codex" {
+            if raw.hasPrefix("resp") {
+                return raw.hasPrefix("resp-off-") ? UsageHistory.PackedRequestID() : UsageHistory.PackedRequestID(raw)
+            }
+            if raw.hasPrefix("codex:resp") {
+                let sub = raw.dropFirst(6)
+                return sub.hasPrefix("resp-off-") ? UsageHistory.PackedRequestID() : UsageHistory.PackedRequestID(substring: sub)
+            }
+            let lower = cli.lowercased()
+            var sub = Substring(raw)
+            if sub.hasPrefix(lower + ":") { sub = sub.dropFirst(lower.count + 1) }
+            return (sub.hasPrefix("resp") && !sub.hasPrefix("resp-off-")) ? UsageHistory.PackedRequestID(substring: sub) : UsageHistory.PackedRequestID()
+        }
+        if cli == "Claude" || cli == "claude" {
+            if raw.hasPrefix("req_") || raw.hasPrefix("msg_") { return UsageHistory.PackedRequestID(raw) }
+            if raw.hasPrefix("claude:req_") || raw.hasPrefix("claude:msg_") {
+                return UsageHistory.PackedRequestID(substring: raw.dropFirst(7))
+            }
+            let lower = cli.lowercased()
+            var sub = Substring(raw)
+            if sub.hasPrefix(lower + ":") { sub = sub.dropFirst(lower.count + 1) }
+            return (sub.hasPrefix("req_") || sub.hasPrefix("msg_")) ? UsageHistory.PackedRequestID(substring: sub) : UsageHistory.PackedRequestID()
+        }
+        return UsageHistory.PackedRequestID()
+    }
+
+    private struct ScopeTuple: Hashable {
         let account: String
         let origin: String
         let cli: String
         let pool: String
-        let id: String
+    }
+    private static let scopeLock = NSLock()
+    private static var scopeTable: [ScopeTuple: UInt32] = [:]
+
+    public static func scopeID(account: String, origin: String, cli: String, pool: String) -> UInt32 {
+        let tuple = ScopeTuple(account: account, origin: origin, cli: cli, pool: pool)
+        scopeLock.lock()
+        if let existing = scopeTable[tuple] {
+            scopeLock.unlock()
+            return existing
+        }
+        let next = UInt32(scopeTable.count + 1)
+        scopeTable[tuple] = next
+        scopeLock.unlock()
+        return next
+    }
+
+    /// Identity used to fold copied requests. Interning the 4-string scope tuple into a 32-bit ID and packing
+    /// request IDs into integer words eliminates heap String allocations and hashing overhead.
+    struct DedupKey: Hashable {
+        let id: UsageHistory.PackedRequestID
+        let scope: UInt32
+
+        init(scope: UInt32, id: UsageHistory.PackedRequestID) {
+            self.scope = scope
+            self.id = id
+        }
+
+        init(account: String, origin: String, cli: String, pool: String, id: UsageHistory.PackedRequestID) {
+            self.scope = AccountUsage.scopeID(account: account, origin: origin, cli: cli, pool: pool)
+            self.id = id
+        }
     }
 
     /// Appends one file's points into the ledger, folding duplicates as it goes. Building all points first
@@ -446,10 +550,10 @@ public enum AccountUsage {
                                    indices: inout [DedupKey: Int], duplicates: inout [AccountUsagePoint])
     where S.Element == AccountUsagePoint {
         for point in chunk {
-            guard let account = point.account, let id = point.exactRequestID else { points.append(point); continue }
+            guard let account = point.account, !point.packedRequestID.isEmpty else { points.append(point); continue }
             // CPA has no proven ID correlation with native CLI, so origins deliberately remain independent.
             let key = DedupKey(account: account.key, origin: point.origin,
-                               cli: UsageHistory.cli(of: point.source), pool: point.pool, id: id)
+                               cli: UsageHistory.cli(of: point.source), pool: point.pool, id: point.packedRequestID)
             if let index = indices[key] {
                 let old = points[index]
                 if point.usage.tokenTotal > old.usage.tokenTotal ||

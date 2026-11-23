@@ -107,18 +107,18 @@ public enum PricingCatalog {
     }
 
     // Only the pure string conversion is memoized; prices and catalog lookups
-    // remain live. NSCache is thread-safe and can discard results under pressure.
-    private static let normalizationCache: NSCache<NSString, NSString> = {
-        let cache = NSCache<NSString, NSString>()
-        cache.countLimit = 4096
-        cache.totalCostLimit = 1024 * 1024
-        return cache
-    }()
+    // remain live. Bounded lock-protected Swift dictionary avoids NSString bridging.
+    private static let normalizationLock = NSLock()
+    private static var normalizationCache: [String: String] = [:]
 
     /// 把日志里的各种写法归一：去 provider 前缀、`[1m]`、`@区域`、日期后缀；Claude 的 `4.5` 写成 `4-5`。
     public static func normalize(_ raw: String) -> String {
-        let key = raw as NSString
-        if let normalized = normalizationCache.object(forKey: key) { return normalized as String }
+        normalizationLock.lock()
+        if let normalized = normalizationCache[raw] {
+            normalizationLock.unlock()
+            return normalized
+        }
+        normalizationLock.unlock()
         var m = raw.lowercased().trimmingCharacters(in: .whitespaces)
         if let slash = m.lastIndex(of: "/") { m = String(m[m.index(after: slash)...]) }
         if let bracket = m.firstIndex(of: "[") { m = String(m[..<bracket]) }
@@ -127,7 +127,10 @@ public enum PricingCatalog {
         for pattern in [#"-\d{8}$"#, #"-\d{4}-\d{2}-\d{2}$"#, #"-v\d+(:\d+)?$"#] {
             if let r = m.range(of: pattern, options: .regularExpression) { m.removeSubrange(r) }
         }
-        normalizationCache.setObject(m as NSString, forKey: key, cost: (raw.utf16.count + m.utf16.count) * 2)
+        normalizationLock.lock()
+        if normalizationCache.count >= 4096 { normalizationCache.removeAll(keepingCapacity: true) }
+        normalizationCache[raw] = m
+        normalizationLock.unlock()
         return m
     }
 
@@ -164,19 +167,24 @@ public enum PricingCatalog {
         precondition(entry(for: unknown, in: catalog)?.base.input == 5, "Unknown names must not cache a missing price")
     }
 
+    private static let singleSegmentModes: Set<Substring> = ["low", "medium", "high", "xhigh", "max", "fast", "thinking"]
+
     /// 查价：别名 → 精确 → 日志里的已知模式后缀。独立模型不能借用同族价格。
     public static func entry(for model: String, in catalog: Catalog = builtin) -> Entry? {
         guard !catalog.isEmpty else { return nil }
         var m = normalize(model)
         if let alias = catalog.aliases[m] { m = alias }
         if let exact = catalog.entries[m] { return exact }
-        let modes = ["low", "medium", "high", "xhigh", "max", "fast", "thinking", "thinking-max"]
-        let hit = catalog.entries.keys.filter { key in
-            guard m.hasPrefix(key + "-") else { return false }
-            let suffix = String(m.dropFirst(key.count + 1))
-            return modes.contains(suffix) || (key.hasPrefix("gemini-") && suffix == "preview")
-        }.max { $0.count < $1.count }
-        return hit.flatMap { catalog.entries[$0] }
+        if let dash = m.lastIndex(of: "-") {
+            let suffix = m[m.index(after: dash)...]
+            if singleSegmentModes.contains(suffix) || (suffix == "preview" && m.hasPrefix("gemini-")) {
+                if let hit = catalog.entries[String(m[..<dash])] { return hit }
+            }
+        }
+        if m.hasSuffix("-thinking-max"), m.count > 13 {
+            if let hit = catalog.entries[String(m.dropLast(13))] { return hit }
+        }
+        return nil
     }
 
     /// 一次请求的 API 等价成本（USD）。ctx = 全部输入（新鲜 + 缓存读 + 缓存写，缓存写含 1h 那部分）。
@@ -252,7 +260,13 @@ public struct CostEngine {
     }
 
     /// ChatGPT 网页订阅里的请求（chatgpt-web/*）：包含在订阅费里，没有按量成本，记 0 而不是「未定价」。
-    public static func isSubscriptionIncluded(_ model: String) -> Bool { model.lowercased().hasPrefix("chatgpt-web/") }
+    public static func isSubscriptionIncluded(_ model: String) -> Bool {
+        if model.hasPrefix("chatgpt-web/") { return true }
+        guard model.utf8.count >= 12 else { return false }
+        let first = model.utf8.first ?? 0
+        guard first == 99 || first == 67 else { return false } // 'c' or 'C'
+        return model.prefix(12).lowercased() == "chatgpt-web/"
+    }
 
     public func isPriced(_ model: String) -> Bool { Self.isSubscriptionIncluded(model) || origin(for: model) != nil }
 

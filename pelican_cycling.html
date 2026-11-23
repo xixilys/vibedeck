@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Pelican Cycling Animation</title>
+    <style>
+        body {
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            margin: 0;
+            background-color: #f0f8ff;
+            overflow: hidden;
+        }
+        .scene {
+            perspective: 1000px;
+        }
+        svg {
+            width: 500px;
+            height: 400px;
+            transform-style: preserve-3d;
+            /* Applying slight rotation to simulate 3D perspective */
+            transform: rotateY(20deg) rotateX(5deg);
+        }
+        
+        /* Animation for wheels */
+        .wheel {
+            animation: rotateWheel 2s linear infinite;
+            transform-origin: center;
+        }
+        @keyframes rotateWheel {
+            from { transform: rotate(0deg); }
+            to { transform: rotate(360deg); }
+        }
+
+        /* Animation for pelican body bobbing */
+        .pelican {
+            animation: bobBody 1s ease-in-out infinite;
+        }
+        @keyframes bobBody {
+            0%, 100% { transform: translateY(0); }
+            50% { transform: translateY(-15px); }
+        }
+    </style>
+</head>
+<body>
+
+<div class="scene">
+    <svg viewBox="0 0 400 300">
+        <!-- Road -->
+        <line x1="0" y1="250" x2="400" y2="250" stroke="#555" stroke-width="5" />
+
+        <!-- Bicycle -->
+        <g stroke="black" stroke-width="3" fill="none">
+            <circle class="wheel" cx="100" cy="220" r="30" />
+            <circle class="wheel" cx="300" cy="220" r="30" />
+            <line x1="100" y1="220" x2="300" y2="220" />
+            <line x1="200" y1="220" x2="200" y2="140" />
+            <line x1="200" y1="140" x2="250" y2="140" />
+        </g>
+
+        <!-- Pelican -->
+        <g class="pelican">
+            <!-- Body -->
+            <ellipse cx="200" cy="120" rx="40" ry="35" fill="#ffb74d" />
+            <!-- Head/Beak -->
+            <path d="M 230 100 L 300 80 L 230 130 Z" fill="#ffa000" />
+            <circle cx="230" cy="100" r="5" fill="black" />
+        </g>
+    </svg>
+</div>
+
+</body>
+</html>

@@ -1,0 +1,2237 @@
+import Cocoa
+import Combine
+import Darwin
+import Foundation
+import os
+
+private let orcaLog = Logger(subsystem: "io.github.xixilys.vibedeck", category: "orca")
+
+struct OrcaAgentItem: Identifiable, Equatable {
+    var id: String
+    var agentType: String
+    var state: String
+    var workspace: String
+    var repo: String
+    var worktreeId: String
+    var paneKey: String
+    var title: String
+    var lastAssistantMessage: String?
+    var updatedAt: TimeInterval
+    var environment: String? = nil
+}
+
+enum OrcaPendingKind: String, Equatable {
+    case approval
+    case inbox
+    case unread
+}
+
+struct OrcaPendingItem: Identifiable, Equatable {
+    var id: String
+    var kind: OrcaPendingKind
+    var title: String
+    var subtitle: String
+    var preview: String
+    var worktreeId: String?
+    var paneKey: String?
+    var orcaSessionId: String?
+    var messageId: String?
+    var updatedAt: TimeInterval
+    var environment: String? = nil
+    var isUrgent: Bool { kind == .approval || kind == .inbox }
+}
+
+enum TaskHost: String, Equatable {
+    case mac
+    case wsl
+    case remote
+}
+
+enum TaskSource: String, Equatable {
+    case orcaAgent
+    case orcaWorker
+    case agyRound
+    case agyJob
+    case swarm
+    case wslAgent
+    case wslSched
+
+    var badgeLabel: String {
+        switch self {
+        case .orcaAgent: return "Orca"
+        case .orcaWorker: return "Worker"
+        case .agyRound: return "Agy"
+        case .agyJob: return "BG"
+        case .swarm: return "Swarm"
+        case .wslAgent: return "WSL"
+        case .wslSched: return "Sched"
+        }
+    }
+}
+
+enum TaskStatus: String, Equatable {
+    case running
+    case waiting
+    case blocked
+    case failed
+    case done
+}
+
+struct MonitoredTask: Identifiable, Equatable {
+    var id: String
+    var host: TaskHost
+    var hostLabel: String
+    var source: TaskSource
+    var status: TaskStatus
+    var project: String
+    var title: String
+    var agentOrModel: String
+    var phaseText: String
+    var logTail: String
+    var startedAt: TimeInterval?
+    var lastActivityAt: TimeInterval?
+    var pid: Int?
+    var rssMB: Double?
+    var cwd: String?
+    var logPath: String?
+    var terminalHandle: String?
+    var worktreeId: String?
+    var paneKey: String?
+    var environment: String?
+    var commandPreview: String?
+
+    func isStaleSilent(at now: TimeInterval) -> Bool {
+        guard status == .running, let lastActivityAt, now - lastActivityAt >= 180 else { return false }
+        return !phaseText.contains("子进程:") && !phaseText.contains("child:")
+    }
+}
+
+struct CollectorHealth: Identifiable, Equatable {
+    var id: String
+    var label: String
+    var reachable: Bool
+    var latencyMs: Int?
+    var updatedAt: TimeInterval?
+    var activeCount: Int
+    var detail: String
+    var warning: String?
+
+    func contentEquals(_ other: CollectorHealth) -> Bool {
+        id == other.id
+            && label == other.label
+            && reachable == other.reachable
+            && activeCount == other.activeCount
+            && detail == other.detail
+            && warning == other.warning
+    }
+}
+
+struct WSLHostSummary: Equatable {
+    var host: String
+    var reachable: Bool
+    var updatedAt: TimeInterval
+    var memFreeGB: Double?
+    var memTotalGB: Double?
+    var rootDiskFreeGB: Double?
+    var scratchDiskFreeGB: Double?
+    var coresFree: Double?
+    var load1m: Double?
+    var schedHubAlive: Bool
+    var schedStateAgeSec: Int?
+    var schedBudgetText: String?
+    var warnings: [String]
+    var error: String?
+
+    func contentEquals(_ other: WSLHostSummary?) -> Bool {
+        guard let other else { return false }
+        return host == other.host
+            && reachable == other.reachable
+            && memFreeGB == other.memFreeGB
+            && memTotalGB == other.memTotalGB
+            && rootDiskFreeGB == other.rootDiskFreeGB
+            && scratchDiskFreeGB == other.scratchDiskFreeGB
+            && coresFree == other.coresFree
+            && schedHubAlive == other.schedHubAlive
+            && schedBudgetText == other.schedBudgetText
+            && warnings == other.warnings
+            && error == other.error
+    }
+}
+
+struct OrcaTerminalInfo: Equatable {
+    var handle: String
+    var worktreeId: String
+    var worktreePath: String
+    var tabId: String
+    var leafId: String
+    var paneKey: String
+    var title: String
+    var preview: String
+    var lastOutputAt: TimeInterval?
+    var connected: Bool
+    var agentIdentity: String?
+}
+
+struct AgyScanResult: Equatable {
+    var active: [MonitoredTask]
+    var recent: [MonitoredTask]
+    var health: CollectorHealth
+    var matchedTerminalHandles: Set<String>
+    var matchedPaneKeys: Set<String>
+}
+
+struct OrcaSnapshot: Equatable {
+    var reachable: Bool = false
+    var updatedAt: TimeInterval = 0
+    var running: [OrcaAgentItem] = []
+    var pending: [OrcaPendingItem] = []
+    var tasks: [MonitoredTask] = []
+    var recentTasks: [MonitoredTask] = []
+    var collectors: [CollectorHealth] = []
+    var wslSummary: WSLHostSummary? = nil
+
+    var runningCount: Int { running.count }
+    var pendingCount: Int { pending.count }
+    var urgentCount: Int { pending.filter(\.isUrgent).count }
+    var activeTaskCount: Int { tasks.filter { $0.status == .running }.count }
+    var macActiveCount: Int { tasks.filter { $0.status == .running && $0.host == .mac }.count }
+    var wslActiveCount: Int { tasks.filter { $0.status == .running && $0.host != .mac }.count }
+    var blockedTaskCount: Int {
+        tasks.filter { $0.status == .blocked }.count
+    }
+    var recentFailedCount: Int {
+        recentTasks.filter { $0.status == .failed || $0.status == .blocked }.count
+    }
+    var urgentPending: [OrcaPendingItem] { pending.filter(\.isUrgent) }
+    var unreadPending: [OrcaPendingItem] { pending.filter { !$0.isUrgent } }
+    var anyReachable: Bool { reachable || collectors.contains(where: \.reachable) }
+
+    /// Compare functional state without `updatedAt` timestamp churn so SwiftUI doesn't re-render every idle tick.
+    func contentEquals(_ other: OrcaSnapshot) -> Bool {
+        guard reachable == other.reachable,
+              running == other.running,
+              pending == other.pending,
+              tasks == other.tasks,
+              recentTasks == other.recentTasks,
+              collectors.count == other.collectors.count else { return false }
+        for (a, b) in zip(collectors, other.collectors) where !a.contentEquals(b) {
+            return false
+        }
+        switch (wslSummary, other.wslSummary) {
+        case (nil, nil): return true
+        case (let a?, let b?): return a.contentEquals(b)
+        default: return false
+        }
+    }
+}
+
+/// Quiet background monitor for local Orca agents, unread completions, orchestration inbox approvals,
+/// agy-rounds / bg.py / multipool_swarm jobs, and remote WSL Orca & process/sched state.
+/// Never steals window focus or spawns Orca UI during polling; only activates Orca on explicit user confirmation.
+final class OrcaMonitor: ObservableObject {
+    static let shared = OrcaMonitor()
+    private static let dismissedKey = "vg.orca.dismissedPending"
+    private static let maxPersistedDismissals = 100
+
+    @Published private(set) var snapshot = OrcaSnapshot()
+
+    private let queue = DispatchQueue(label: "io.github.xixilys.vibedeck.orca-monitor", qos: .utility)
+    private let remoteQueue = DispatchQueue(label: "io.github.xixilys.vibedeck.remote-task-monitor", qos: .utility)
+    private let stateLock = NSLock()
+    private var started = false
+    private var polling = false
+    private var remotePolling = false
+    private var nextPollTimer: DispatchSourceTimer?
+    private var nextRemotePollTimer: DispatchSourceTimer?
+    private var dismissed: [String: TimeInterval]
+    private var openWorktreeInFlight = false
+    private var lastLoggedSignature = ""
+
+    // Split local / remote caches under `stateLock` so fast local updates never wait on SSH.
+    private struct LocalCache {
+        var agentData: Data?
+        var worktreeData: Data?
+        var inboxData: Data?
+        var terminals: [OrcaTerminalInfo] = []
+        var workerData: Data?
+        var agyScan: AgyScanResult?
+        var latencyMs: Int?
+        var updatedAt: TimeInterval = 0
+        var omittedEnvironments: [String] = []
+    }
+
+    private struct RemoteCache {
+        var hasWSLEnvironment: Bool = true
+        var wslAgentData: Data?
+        var wslWorktreeData: Data?
+        var wslInboxData: Data?
+        var wslWorkerData: Data?
+        var wslOrcaLatencyMs: Int?
+        var wslOrcaUpdatedAt: TimeInterval?
+        var wslOrcaError: String?
+        var probes: [String: RemoteCollector.RemoteTaskProbe] = [:]
+        var probeErrors: [String: String] = [:]
+        var probeUpdatedAt: [String: TimeInterval] = [:]
+        var lastRemoteAttemptAt: TimeInterval = 0
+        var consecutiveFailures: Int = 0
+        var cooldownUntil: TimeInterval = 0
+    }
+
+    private var localCache = LocalCache()
+    private var remoteCache = RemoteCache()
+
+    private static let runningStates: Set<String> = [
+        "working", "running", "thinking", "in_progress", "in-progress"
+    ]
+    private static let approvalStates: Set<String> = [
+        "waiting", "waiting_for_input", "needs_input", "permission", "approval", "blocked", "paused", "error"
+    ]
+
+    private init() {
+        let saved = UserDefaults.standard.dictionary(forKey: Self.dismissedKey) ?? [:]
+        var loaded: [String: TimeInterval] = [:]
+        for (k, v) in saved {
+            if let num = v as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID(), num.doubleValue.isFinite {
+                loaded[k] = num.doubleValue
+            }
+        }
+        self.dismissed = loaded
+    }
+
+    func start() {
+        stateLock.lock()
+        guard !started else { stateLock.unlock(); return }
+        started = true
+        stateLock.unlock()
+        refreshNow(includeRemote: true)
+    }
+
+    func stop() {
+        stateLock.lock()
+        started = false
+        nextPollTimer?.cancel()
+        nextPollTimer = nil
+        nextRemotePollTimer?.cancel()
+        nextRemotePollTimer = nil
+        stateLock.unlock()
+    }
+
+    func refreshNow(includeRemote: Bool = true) {
+        queue.async { [weak self] in
+            self?.pollOnce()
+        }
+        if includeRemote {
+            remoteQueue.async { [weak self] in
+                self?.pollRemoteOnce(force: true)
+            }
+        }
+    }
+
+    func refreshRemoteIfStale(minInterval: TimeInterval = 10.0) {
+        stateLock.lock()
+        let due = (Date().timeIntervalSince1970 - remoteCache.lastRemoteAttemptAt) >= minInterval
+        stateLock.unlock()
+        if due {
+            remoteQueue.async { [weak self] in
+                self?.pollRemoteOnce(force: true)
+            }
+        }
+    }
+
+    func dismissPending(_ item: OrcaPendingItem) {
+        stateLock.lock()
+        dismissed[item.id] = max(dismissed[item.id] ?? 0, item.updatedAt)
+        persistDismissedLocked()
+        stateLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            var updated = self.snapshot
+            updated.pending.removeAll { $0.id == item.id }
+            self.snapshot = updated
+        }
+    }
+
+    func focusAgent(_ agent: OrcaAgentItem) {
+        focusWorktree(worktreeId: agent.worktreeId, paneKey: agent.paneKey, terminalHandle: nil, environment: agent.environment)
+    }
+
+    func focusItem(_ item: OrcaPendingItem) {
+        focusWorktree(worktreeId: item.worktreeId, paneKey: item.paneKey, terminalHandle: nil, environment: item.environment)
+    }
+
+    func focusTask(_ task: MonitoredTask) {
+        focusWorktree(
+            worktreeId: task.worktreeId,
+            paneKey: task.paneKey,
+            terminalHandle: task.terminalHandle,
+            environment: task.environment
+        )
+    }
+
+    @discardableResult
+    func openTaskLog(_ task: MonitoredTask) -> String? {
+        if task.host == .mac {
+            let candidate = [task.logPath, task.cwd].compactMap { $0 }.first { !$0.isEmpty && FileManager.default.fileExists(atPath: $0) }
+            if let path = candidate {
+                NSWorkspace.shared.open(URL(fileURLWithPath: path))
+                return nil
+            }
+            return L("暂无本地日志文件", "No local log file")
+        }
+        let target = task.hostLabel.lowercased() == "remote" ? "wsl" : task.hostLabel.lowercased()
+        let cmd: String
+        if let lp = task.logPath, !lp.isEmpty {
+            cmd = "ssh \(target) \"tail -n 80 '\(lp)'\""
+        } else if let pid = task.pid {
+            cmd = "ssh \(target) \"ps -fp \(pid) && ps --ppid \(pid) -o pid,etime,cmd 2>/dev/null || true\""
+        } else {
+            cmd = "ssh \(target) \"ps -ef | grep -E 'claude|codex|agydisp|sched'\""
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(cmd, forType: .string)
+        return L("已复制 WSL 查看命令", "Copied WSL inspect command")
+    }
+
+    func quickConfirmInbox(messageId: String, reply: String, environment: String? = nil, completion: @escaping (Bool) -> Void) {
+        let body = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !messageId.isEmpty, !body.isEmpty else {
+            DispatchQueue.main.async { completion(false) }
+            return
+        }
+        queue.async { [weak self] in
+            var args = ["orchestration", "reply", "--id", messageId, "--body", body, "--json"]
+            if let env = environment, !env.isEmpty {
+                args.insert(contentsOf: ["--environment", env], at: 2)
+            }
+            let data = Self.runOrca(args, timeout: 8.0)
+            let ok: Bool = {
+                guard let data,
+                      let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+                return (root["ok"] as? Bool) ?? false
+            }()
+            if ok {
+                self?.stateLock.lock()
+                self?.dismissed["inbox:\(messageId)"] = Date().timeIntervalSince1970
+                self?.persistDismissedLocked()
+                self?.stateLock.unlock()
+                self?.pollOnce()
+                if environment != nil {
+                    self?.remoteQueue.async { self?.pollRemoteOnce(force: true) }
+                }
+            }
+            DispatchQueue.main.async { completion(ok) }
+        }
+    }
+
+    private func persistDismissedLocked() {
+        if dismissed.count > Self.maxPersistedDismissals {
+            let kept = dismissed.sorted { $0.value > $1.value }.prefix(Self.maxPersistedDismissals)
+            dismissed = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+        }
+        UserDefaults.standard.set(dismissed, forKey: Self.dismissedKey)
+    }
+
+    private func focusWorktree(worktreeId: String?, paneKey: String?, terminalHandle: String? = nil, environment: String? = nil) {
+        stateLock.lock()
+        if openWorktreeInFlight {
+            stateLock.unlock()
+            return
+        }
+        openWorktreeInFlight = true
+        stateLock.unlock()
+
+        queue.async { [weak self] in
+            defer {
+                self?.stateLock.lock()
+                self?.openWorktreeInFlight = false
+                self?.stateLock.unlock()
+            }
+            let envArgs = (environment?.isEmpty == false) ? ["--environment", environment!] : []
+            var switchedTerminal = false
+
+            if let handle = terminalHandle, !handle.isEmpty {
+                var args = ["terminal", "switch"] + envArgs + ["--terminal", handle, "--json"]
+                if let res = Self.runOrca(args, timeout: 4.0),
+                   let root = try? JSONSerialization.jsonObject(with: res) as? [String: Any],
+                   (root["ok"] as? Bool) == true {
+                    switchedTerminal = true
+                }
+                args.removeAll()
+            }
+
+            let hasWorktree = !(worktreeId ?? "").isEmpty
+            let hasPane = !(paneKey ?? "").isEmpty
+            if !switchedTerminal && (hasWorktree || hasPane) {
+                if let termData = Self.runOrca(["terminal", "list"] + envArgs + ["--json"], timeout: 4.0),
+                   let termRoot = try? JSONSerialization.jsonObject(with: termData) as? [String: Any],
+                   let res = termRoot["result"] as? [String: Any],
+                   let terms = res["terminals"] as? [[String: Any]] {
+                    var matchedHandle: String?
+                    if let paneKey, !paneKey.isEmpty {
+                        matchedHandle = terms.first(where: {
+                            let tabId = ($0["tabId"] as? String) ?? ""
+                            let leafId = ($0["leafId"] as? String) ?? ""
+                            return !tabId.isEmpty && !leafId.isEmpty && "\(tabId):\(leafId)" == paneKey
+                        })?["handle"] as? String
+                    }
+                    if matchedHandle == nil, let worktreeId, !worktreeId.isEmpty {
+                        matchedHandle = terms.first(where: { ($0["worktreeId"] as? String) == worktreeId })?["handle"] as? String
+                    }
+                    if let handle = matchedHandle, !handle.isEmpty {
+                        _ = Self.runOrca(["terminal", "switch"] + envArgs + ["--terminal", handle, "--json"], timeout: 4.0)
+                        switchedTerminal = true
+                    }
+                }
+                if !switchedTerminal, let worktreeId, !worktreeId.isEmpty, !worktreeId.hasPrefix("folder:") {
+                    _ = Self.runOrca(["worktree", "activate"] + envArgs + ["--worktree", "id:\(worktreeId)", "--json"], timeout: 5.0)
+                }
+            }
+            DispatchQueue.main.async {
+                let appURL = URL(fileURLWithPath: "/Applications/Orca.app")
+                if FileManager.default.fileExists(atPath: appURL.path) {
+                    NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration()) { _, _ in }
+                }
+            }
+        }
+    }
+
+    private func pollOnce() {
+        stateLock.lock()
+        guard started else { stateLock.unlock(); return }
+        if polling { stateLock.unlock(); return }
+        polling = true
+        stateLock.unlock()
+
+        defer {
+            stateLock.lock()
+            polling = false
+            stateLock.unlock()
+        }
+
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        var agentData: Data?
+        var worktreeData: Data?
+        var inboxData: Data?
+        var terminalData: Data?
+        var workerData: Data?
+        let group = DispatchGroup()
+        let concurrent = DispatchQueue.global(qos: .utility)
+
+        group.enter()
+        concurrent.async {
+            agentData = Self.runOrca(["agent", "list", "--json"], timeout: 4.0)
+            group.leave()
+        }
+        group.enter()
+        concurrent.async {
+            worktreeData = Self.runOrca(["worktree", "ps", "--limit", "40", "--json"], timeout: 4.0)
+            group.leave()
+        }
+        group.enter()
+        concurrent.async {
+            inboxData = Self.runOrca(["orchestration", "inbox", "--json"], timeout: 4.0)
+            group.leave()
+        }
+        group.enter()
+        concurrent.async {
+            terminalData = Self.runOrca(["terminal", "list", "--json"], timeout: 4.0)
+            group.leave()
+        }
+        group.enter()
+        concurrent.async {
+            workerData = Self.runOrca(["orchestration", "worker-list", "--json"], timeout: 4.0)
+            group.leave()
+        }
+        group.wait()
+
+        let now = Date().timeIntervalSince1970
+        let latencyMs = Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000)
+        let terminals = Self.parseTerminals(terminalData)
+        let agyScan = Self.scanAgyRounds(terminals: terminals, now: now)
+        let omittedEnvs = Self.parseOmittedEnvironments(agentData)
+
+        stateLock.lock()
+        localCache.agentData = agentData
+        localCache.worktreeData = worktreeData
+        localCache.inboxData = inboxData
+        localCache.terminals = terminals
+        localCache.workerData = workerData
+        localCache.agyScan = agyScan
+        localCache.latencyMs = latencyMs
+        localCache.updatedAt = now
+        localCache.omittedEnvironments = omittedEnvs
+        if !omittedEnvs.isEmpty {
+            remoteCache.hasWSLEnvironment = omittedEnvs.contains("wsl")
+        }
+        stateLock.unlock()
+
+        let next = publishMergedSnapshot(now: now)
+        scheduleNextPoll(snapshot: next)
+    }
+
+    private func pollRemoteOnce(force: Bool) {
+        let now = Date().timeIntervalSince1970
+        stateLock.lock()
+        guard started else { stateLock.unlock(); return }
+        if remotePolling { stateLock.unlock(); return }
+        if !force && now < remoteCache.cooldownUntil {
+            let delay = max(5.0, remoteCache.cooldownUntil - now)
+            stateLock.unlock()
+            scheduleNextRemotePoll(interval: delay)
+            return
+        }
+        remotePolling = true
+        remoteCache.lastRemoteAttemptAt = now
+        let shouldQueryWSLOrca = remoteCache.hasWSLEnvironment
+        stateLock.unlock()
+
+        defer {
+            stateLock.lock()
+            remotePolling = false
+            stateLock.unlock()
+        }
+
+        RemoteCollector.refreshDiscoveryIfDue()
+        let taskHosts = RemoteCollector.taskHosts()
+
+        let group = DispatchGroup()
+        let concurrent = DispatchQueue.global(qos: .utility)
+
+        var wslAgentData: Data?
+        var wslWorktreeData: Data?
+        var wslInboxData: Data?
+        var wslWorkerData: Data?
+        var wslOrcaLatency: Int?
+        let tRemoteStart = DispatchTime.now().uptimeNanoseconds
+
+        if shouldQueryWSLOrca {
+            group.enter()
+            concurrent.async {
+                wslAgentData = Self.runOrca(["agent", "list", "--environment", "wsl", "--json"], timeout: 4.5)
+                group.leave()
+            }
+            group.enter()
+            concurrent.async {
+                wslWorktreeData = Self.runOrca(["worktree", "ps", "--environment", "wsl", "--limit", "30", "--json"], timeout: 4.5)
+                group.leave()
+            }
+            group.enter()
+            concurrent.async {
+                wslInboxData = Self.runOrca(["orchestration", "inbox", "--environment", "wsl", "--json"], timeout: 4.5)
+                group.leave()
+            }
+            group.enter()
+            concurrent.async {
+                wslWorkerData = Self.runOrca(["orchestration", "worker-list", "--environment", "wsl", "--json"], timeout: 4.5)
+                group.leave()
+            }
+        }
+
+        let probeLock = NSLock()
+        var newProbes: [String: RemoteCollector.RemoteTaskProbe] = [:]
+        var newErrors: [String: String] = [:]
+
+        for host in taskHosts {
+            group.enter()
+            concurrent.async {
+                switch RemoteCollector.pullTasks(host: host, timeout: 8.0) {
+                case .success(let probe):
+                    probeLock.lock()
+                    newProbes[host] = probe
+                    probeLock.unlock()
+                case .failure(let err):
+                    probeLock.lock()
+                    newErrors[host] = err.message
+                    probeLock.unlock()
+                }
+                group.leave()
+            }
+        }
+
+        group.wait()
+        let doneAt = Date().timeIntervalSince1970
+        let totalRemoteMs = Int((DispatchTime.now().uptimeNanoseconds - tRemoteStart) / 1_000_000)
+        if shouldQueryWSLOrca {
+            wslOrcaLatency = totalRemoteMs
+        }
+
+        let anyRemoteOK = !newProbes.isEmpty || (shouldQueryWSLOrca && wslAgentData != nil)
+        stateLock.lock()
+        if shouldQueryWSLOrca {
+            remoteCache.wslAgentData = wslAgentData
+            remoteCache.wslWorktreeData = wslWorktreeData
+            remoteCache.wslInboxData = wslInboxData
+            remoteCache.wslWorkerData = wslWorkerData
+            remoteCache.wslOrcaLatencyMs = wslOrcaLatency
+            remoteCache.wslOrcaUpdatedAt = doneAt
+            remoteCache.wslOrcaError = wslAgentData == nil ? L("WSL Orca 无响应", "WSL Orca offline") : nil
+        }
+        for (h, p) in newProbes {
+            remoteCache.probes[h] = p
+            remoteCache.probeErrors.removeValue(forKey: h)
+            remoteCache.probeUpdatedAt[h] = doneAt
+        }
+        for (h, msg) in newErrors {
+            remoteCache.probeErrors[h] = msg
+            remoteCache.probeUpdatedAt[h] = doneAt
+        }
+        if anyRemoteOK || taskHosts.isEmpty {
+            remoteCache.consecutiveFailures = 0
+            remoteCache.cooldownUntil = 0
+        } else {
+            remoteCache.consecutiveFailures += 1
+            let backoff: TimeInterval = remoteCache.consecutiveFailures == 1 ? 30.0 : 60.0
+            remoteCache.cooldownUntil = doneAt + backoff
+        }
+        let failureStreak = remoteCache.consecutiveFailures
+        stateLock.unlock()
+
+        let next = publishMergedSnapshot(now: doneAt)
+        let interval: TimeInterval = {
+            if !anyRemoteOK && !taskHosts.isEmpty {
+                return failureStreak == 1 ? 30.0 : 60.0
+            }
+            return next.wslActiveCount > 0 ? 15.0 : 25.0
+        }()
+        scheduleNextRemotePoll(interval: interval)
+    }
+
+    @discardableResult
+    private func publishMergedSnapshot(now: TimeInterval) -> OrcaSnapshot {
+        stateLock.lock()
+        let lc = localCache
+        let rc = remoteCache
+        let dismissedCopy = dismissed
+        stateLock.unlock()
+
+        let next = Self.mergeSnapshot(
+            localAgentsJSON: lc.agentData,
+            localWorktreesJSON: lc.worktreeData,
+            localInboxJSON: lc.inboxData,
+            localTerminals: lc.terminals,
+            localWorkersJSON: lc.workerData,
+            macLatencyMs: lc.latencyMs,
+            macUpdatedAt: lc.updatedAt,
+            agyScan: lc.agyScan,
+            wslOrcaAgentsJSON: rc.wslAgentData,
+            wslOrcaWorktreesJSON: rc.wslWorktreeData,
+            wslOrcaInboxJSON: rc.wslInboxData,
+            wslOrcaWorkersJSON: rc.wslWorkerData,
+            wslOrcaLatencyMs: rc.wslOrcaLatencyMs,
+            wslOrcaUpdatedAt: rc.wslOrcaUpdatedAt,
+            wslOrcaError: rc.wslOrcaError,
+            hasWSLEnvironment: rc.hasWSLEnvironment,
+            remoteProbes: rc.probes,
+            remoteErrors: rc.probeErrors,
+            remoteUpdatedAt: rc.probeUpdatedAt,
+            dismissed: dismissedCopy,
+            now: now
+        )
+
+        let healthSig = next.collectors.map { "\($0.id):\($0.reachable ? "ok" : "off"):\($0.activeCount)" }.joined(separator: ",")
+        let logSig = "mac=\(next.macActiveCount) wsl=\(next.wslActiveCount) pending=\(next.pendingCount) recent=\(next.recentTasks.count) collectors=[\(healthSig)]"
+        stateLock.lock()
+        let changedLog = (logSig != lastLoggedSignature)
+        if changedLog { lastLoggedSignature = logSig }
+        stateLock.unlock()
+        if changedLog {
+            orcaLog.notice("tasks \(logSig, privacy: .public)")
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if !self.snapshot.contentEquals(next) || (self.snapshot.updatedAt == 0 && next.updatedAt > 0) {
+                self.snapshot = next
+            }
+        }
+        return next
+    }
+
+    private func scheduleNextPoll(snapshot: OrcaSnapshot) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard started else { return }
+        nextPollTimer?.cancel()
+        let interval: TimeInterval
+        if !snapshot.reachable {
+            interval = 30.0
+        } else if snapshot.activeTaskCount > 0 || snapshot.pendingCount > 0 {
+            interval = 10.0
+        } else {
+            interval = 20.0
+        }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + interval)
+        timer.setEventHandler { [weak self] in
+            self?.pollOnce()
+        }
+        nextPollTimer = timer
+        timer.resume()
+    }
+
+    private func scheduleNextRemotePoll(interval: TimeInterval) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard started else { return }
+        nextRemotePollTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: remoteQueue)
+        timer.schedule(deadline: .now() + interval)
+        timer.setEventHandler { [weak self] in
+            self?.pollRemoteOnce(force: false)
+        }
+        nextRemotePollTimer = timer
+        timer.resume()
+    }
+
+    static func resolveBinary() -> String? {
+        let candidates = [
+            "/usr/local/bin/orca",
+            "/Applications/Orca.app/Contents/Resources/bin/orca",
+            "/opt/homebrew/bin/orca",
+        ]
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    private static func runOrca(_ args: [String], timeout: TimeInterval = 4.0) -> Data? {
+        guard let bin = resolveBinary() else { return nil }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: bin)
+        process.arguments = args
+        let stdout = Pipe()
+        process.standardOutput = stdout
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+
+        final class Box { var data = Data() }
+        let box = Box()
+        let drained = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            box.data = stdout.fileHandleForReading.readDataToEndOfFile()
+            drained.signal()
+        }
+
+        let deadline = DispatchTime.now() + timeout
+        if exited.wait(timeout: deadline) == .timedOut {
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            _ = drained.wait(timeout: .now() + 0.3)
+            return nil
+        }
+        _ = drained.wait(timeout: .now() + 1.0)
+        guard process.terminationStatus == 0, !box.data.isEmpty else { return nil }
+        return box.data
+    }
+
+    // MARK: - Pure Snapshot Parser
+
+    private static func normalizeEpoch(_ raw: Any?) -> TimeInterval? {
+        guard let num = raw as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+        let val = num.doubleValue
+        guard val.isFinite, val > 0 else { return nil }
+        return val > 10_000_000_000 ? val / 1000.0 : val
+    }
+
+    private static let markdownLinkRegex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\([^)]+\)"#)
+    private static let jobStemSuffixRegex = try? NSRegularExpression(pattern: #"(?i)(?:-(?:r|v|retry)\d+|-(?:codex|claude|opus|sonnet))+$"#)
+
+    static func compactText(_ raw: String?, limit: Int = 140) -> String {
+        guard let raw else { return "" }
+        var cleaned = raw
+        if let regex = markdownLinkRegex {
+            let range = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+            cleaned = regex.stringByReplacingMatches(in: cleaned, options: [], range: range, withTemplate: "$1")
+        }
+        cleaned = cleaned
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "`", with: "")
+        let collapsed = cleaned
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        guard collapsed.count > limit else { return collapsed }
+        return String(collapsed.prefix(limit)) + "…"
+    }
+
+    static func jobStem(_ tag: String) -> String {
+        guard let regex = jobStemSuffixRegex else { return tag }
+        let range = NSRange(tag.startIndex..<tag.endIndex, in: tag)
+        let stripped = regex.stringByReplacingMatches(in: tag, options: [], range: range, withTemplate: "")
+        return stripped.isEmpty ? tag : stripped
+    }
+
+    static func parseSnapshot(
+        agentListJSON: Data?,
+        worktreePSJSON: Data?,
+        inboxJSON: Data?,
+        dismissed: [String: TimeInterval],
+        now: TimeInterval
+    ) -> OrcaSnapshot {
+        var snapshot = OrcaSnapshot(reachable: false, updatedAt: now, running: [], pending: [])
+
+        func decodeResult(_ data: Data?) -> [String: Any]? {
+            guard let data,
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (root["ok"] as? Bool) == true,
+                  let res = root["result"] as? [String: Any] else { return nil }
+            return res
+        }
+
+        var agents: [OrcaAgentItem] = []
+
+        if let agentResult = decodeResult(agentListJSON),
+           let rawAgents = agentResult["agents"] as? [[String: Any]] {
+            snapshot.reachable = true
+            for row in rawAgents {
+                let rawSessionId = (row["orcaSessionId"] as? String) ?? ""
+                let paneKey = (row["paneKey"] as? String) ?? ""
+                let sessionId = rawSessionId.isEmpty ? paneKey : rawSessionId
+                guard !sessionId.isEmpty else { continue }
+                let state = ((row["state"] as? String) ?? "").lowercased()
+                let agentType = (row["agent"] as? String) ?? (row["agentType"] as? String) ?? "agent"
+                let workspace = (row["workspace"] as? String) ?? ""
+                let repo = (row["repo"] as? String) ?? ""
+                let worktreeId = (row["worktreeId"] as? String) ?? ""
+                let title = (row["title"] as? String) ?? (row["conversationName"] as? String) ?? workspace
+                let lastMsg = row["lastAssistantMessage"] as? String
+                let updatedAt = normalizeEpoch(row["updatedAt"]) ?? now
+
+                let item = OrcaAgentItem(
+                    id: sessionId,
+                    agentType: agentType,
+                    state: state,
+                    workspace: workspace.isEmpty ? repo : workspace,
+                    repo: repo,
+                    worktreeId: worktreeId,
+                    paneKey: paneKey,
+                    title: title,
+                    lastAssistantMessage: lastMsg,
+                    updatedAt: updatedAt
+                )
+                agents.append(item)
+                if runningStates.contains(state) {
+                    snapshot.running.append(item)
+                }
+            }
+        }
+
+        var pending: [OrcaPendingItem] = []
+        var seenSessionPending = Set<String>()
+
+        // 1) Agents directly waiting on approval / input
+        for agent in agents where approvalStates.contains(agent.state) {
+            let pid = "agent:\(agent.id)"
+            if let dismissedAt = dismissed[pid], dismissedAt >= agent.updatedAt { continue }
+            seenSessionPending.insert(agent.id)
+            let subtitle = [agent.agentType, agent.workspace].filter { !$0.isEmpty }.joined(separator: " · ")
+            let preview = compactText(agent.lastAssistantMessage)
+            pending.append(OrcaPendingItem(
+                id: pid,
+                kind: .approval,
+                title: agent.title.isEmpty ? agent.workspace : agent.title,
+                subtitle: subtitle,
+                preview: preview.isEmpty ? L("等待确认或输入", "Waiting for approval or input") : preview,
+                worktreeId: agent.worktreeId.isEmpty ? nil : agent.worktreeId,
+                paneKey: agent.paneKey.isEmpty ? nil : agent.paneKey,
+                orcaSessionId: agent.id,
+                messageId: nil,
+                updatedAt: agent.updatedAt
+            ))
+        }
+
+        // 2) Unhandled orchestration inbox questions / asks / handoffs
+        if let inboxResult = decodeResult(inboxJSON),
+           let messages = inboxResult["messages"] as? [[String: Any]] {
+            snapshot.reachable = true
+            let actionableTypes: Set<String> = ["question", "ask", "handoff", "approval"]
+            for (index, msg) in messages.enumerated() {
+                guard let msgId = msg["id"] as? String, !msgId.isEmpty else { continue }
+                let handled = (msg["handled"] as? Bool) ?? false
+                guard !handled else { continue }
+                let msgType = ((msg["type"] as? String) ?? "").lowercased()
+                guard actionableTypes.contains(msgType) else { continue }
+
+                let pid = "inbox:\(msgId)"
+                let msgAt = normalizeEpoch(msg["updatedAt"]) ?? normalizeEpoch(msg["createdAt"]) ?? (now - Double(index) * 0.001)
+                if let dismissedAt = dismissed[pid], dismissedAt >= msgAt { continue }
+
+                let from = (msg["from"] as? String) ?? ""
+                let matchedAgent = agents.first {
+                    $0.id == from || ("orca_session_id:" + $0.id) == from || $0.paneKey == from
+                }
+                let subject = (msg["subject"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let body = compactText(msg["body"] as? String)
+                let subtitle = matchedAgent.map { "\($0.agentType) · \($0.workspace)" } ?? (from.isEmpty ? msgType : from)
+
+                pending.append(OrcaPendingItem(
+                    id: pid,
+                    kind: .inbox,
+                    title: subject.isEmpty ? L("待确认消息", "Pending confirmation") : subject,
+                    subtitle: subtitle,
+                    preview: body,
+                    worktreeId: matchedAgent?.worktreeId,
+                    paneKey: matchedAgent.flatMap { $0.paneKey.isEmpty ? nil : $0.paneKey },
+                    orcaSessionId: matchedAgent?.id,
+                    messageId: msgId,
+                    updatedAt: msgAt
+                ))
+            }
+        }
+
+        // 3) Active / non-archived worktrees marked unread that have at least one agent
+        if let wtResult = decodeResult(worktreePSJSON),
+           let worktrees = wtResult["worktrees"] as? [[String: Any]] {
+            snapshot.reachable = true
+            for wt in worktrees {
+                let isArchived = (wt["isArchived"] as? Bool) ?? false
+                let unread = (wt["unread"] as? Bool) ?? false
+                guard !isArchived, unread else { continue }
+                let wtAgents = wt["agents"] as? [[String: Any]] ?? []
+                guard !wtAgents.isEmpty else { continue }
+
+                let worktreeId = (wt["worktreeId"] as? String) ?? ""
+                let displayName = (wt["displayName"] as? String) ?? ""
+                let repo = (wt["repo"] as? String) ?? ""
+                let wtPreview = compactText(wt["preview"] as? String)
+                let wtAt = normalizeEpoch(wt["lastActivityAt"]) ?? normalizeEpoch(wt["lastOutputAt"]) ?? now
+
+                // Pick most recently updated non-working agent in this worktree
+                let matchingAgents = agents
+                    .filter { $0.worktreeId == worktreeId && !runningStates.contains($0.state) }
+                    .sorted { $0.updatedAt > $1.updatedAt }
+                if let best = matchingAgents.first {
+                    if seenSessionPending.contains(best.id) { continue }
+                    let pid = "unread:\(worktreeId)"
+                    let ts = max(best.updatedAt, wtAt)
+                    if let dismissedAt = dismissed[pid], dismissedAt >= ts { continue }
+                    let preview = compactText(best.lastAssistantMessage)
+                    pending.append(OrcaPendingItem(
+                        id: pid,
+                        kind: .unread,
+                        title: displayName.isEmpty ? best.title : displayName,
+                        subtitle: [best.agentType, repo].filter { !$0.isEmpty }.joined(separator: " · "),
+                        preview: preview.isEmpty ? (wtPreview.isEmpty ? L("有未读完成结果待查看", "Unread agent update") : wtPreview) : preview,
+                        worktreeId: worktreeId.isEmpty ? nil : worktreeId,
+                        paneKey: best.paneKey.isEmpty ? nil : best.paneKey,
+                        orcaSessionId: best.id,
+                        messageId: nil,
+                        updatedAt: ts
+                    ))
+                } else {
+                    // Fallback to worktree's own non-working agent entry
+                    let nonWorking = wtAgents.first { !runningStates.contains((($0["state"] as? String) ?? "").lowercased()) }
+                    guard let agentRow = nonWorking else { continue }
+                    let rowPane = agentRow["paneKey"] as? String
+                    let sid = (agentRow["orcaSessionId"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? rowPane
+                    if let sid, seenSessionPending.contains(sid) { continue }
+                    let pid = "unread:\(worktreeId)"
+                    if let dismissedAt = dismissed[pid], dismissedAt >= wtAt { continue }
+                    let agentType = (agentRow["agentType"] as? String) ?? "agent"
+                    let conv = (agentRow["conversationName"] as? String) ?? ""
+                    let msg = compactText(agentRow["lastAssistantMessage"] as? String)
+                    pending.append(OrcaPendingItem(
+                        id: pid,
+                        kind: .unread,
+                        title: displayName.isEmpty ? conv : displayName,
+                        subtitle: [agentType, repo].filter { !$0.isEmpty }.joined(separator: " · "),
+                        preview: msg.isEmpty ? wtPreview : msg,
+                        worktreeId: worktreeId.isEmpty ? nil : worktreeId,
+                        paneKey: (rowPane?.isEmpty == false) ? rowPane : nil,
+                        orcaSessionId: sid,
+                        messageId: nil,
+                        updatedAt: wtAt
+                    ))
+                }
+            }
+        }
+
+        let rank: (OrcaPendingKind) -> Int = {
+            switch $0 {
+            case .approval: return 0
+            case .inbox: return 1
+            case .unread: return 2
+            }
+        }
+        snapshot.running.sort { $0.updatedAt > $1.updatedAt }
+        snapshot.pending = pending.sorted { a, b in
+            let ra = rank(a.kind), rb = rank(b.kind)
+            if ra != rb { return ra < rb }
+            return a.updatedAt > b.updatedAt
+        }
+        return snapshot
+    }
+
+    // MARK: - Extended Multi-Source Parsers & Merger
+
+    private static let isoFormatterNoFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    private static let isoFormatterFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    static func parseISOTime(_ raw: String?) -> TimeInterval? {
+        guard let raw else { return nil }
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        return isoFormatterFrac.date(from: s)?.timeIntervalSince1970
+            ?? isoFormatterNoFrac.date(from: s)?.timeIntervalSince1970
+    }
+
+    private static func readFileTailLines(atPath path: String, maxLines: Int = 6, maxBytes: Int = 8192, maxChars: Int = 520) -> (tail: String, mtime: TimeInterval?) {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else { return ("", nil) }
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970
+        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        guard size > 0, let fh = FileHandle(forReadingAtPath: path) else { return ("", mtime) }
+        defer { try? fh.close() }
+        let offset = size > UInt64(maxBytes) ? size - UInt64(maxBytes) : 0
+        try? fh.seek(toOffset: offset)
+        let data = fh.readDataToEndOfFile()
+        let raw = String(decoding: data, as: UTF8.self)
+        let lines = raw
+            .replacingOccurrences(of: "\r", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return ("", mtime) }
+        let joined = lines.suffix(maxLines).joined(separator: "\n")
+        if joined.count > maxChars {
+            return ("…" + String(joined.suffix(maxChars - 1)), mtime)
+        }
+        return (joined, mtime)
+    }
+
+    static func parseOmittedEnvironments(_ agentListJSON: Data?) -> [String] {
+        guard let data = agentListJSON,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (root["ok"] as? Bool) == true,
+              let res = root["result"] as? [String: Any],
+              let scope = res["hostScope"] as? [String: Any],
+              let omitted = scope["omittedHostSelectors"] as? [[String: Any]] else { return [] }
+        var envs: [String] = []
+        for entry in omitted {
+            let sel = (entry["selector"] as? String) ?? ""
+            if let range = sel.range(of: "--environment ") {
+                let name = String(sel[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+                if !name.isEmpty && !envs.contains(name) {
+                    envs.append(name)
+                }
+            }
+        }
+        // Only auto-probe `wsl` if present to avoid touching disconnected remote boxes.
+        return envs.filter { $0 == "wsl" }
+    }
+
+    static func parseTerminals(_ data: Data?) -> [OrcaTerminalInfo] {
+        guard let data,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (root["ok"] as? Bool) == true,
+              let res = root["result"] as? [String: Any],
+              let rows = res["terminals"] as? [[String: Any]] else { return [] }
+        return rows.compactMap { row in
+            guard let handle = row["handle"] as? String, !handle.isEmpty else { return nil }
+            let tabId = (row["tabId"] as? String) ?? ""
+            let leafId = (row["leafId"] as? String) ?? ""
+            let paneKey = (!tabId.isEmpty && !leafId.isEmpty) ? "\(tabId):\(leafId)" : ""
+            return OrcaTerminalInfo(
+                handle: handle,
+                worktreeId: (row["worktreeId"] as? String) ?? "",
+                worktreePath: (row["worktreePath"] as? String) ?? "",
+                tabId: tabId,
+                leafId: leafId,
+                paneKey: paneKey,
+                title: (row["title"] as? String) ?? "",
+                preview: (row["preview"] as? String) ?? "",
+                lastOutputAt: normalizeEpoch(row["lastOutputAt"]),
+                connected: (row["connected"] as? Bool) ?? false,
+                agentIdentity: row["agentIdentity"] as? String
+            )
+        }
+    }
+
+    static func parseWorkers(
+        _ data: Data?,
+        host: TaskHost,
+        hostLabel: String,
+        environment: String?,
+        terminalsByHandle: [String: OrcaTerminalInfo] = [:],
+        now: TimeInterval
+    ) -> (active: [MonitoredTask], recent: [MonitoredTask]) {
+        guard let data,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (root["ok"] as? Bool) == true,
+              let res = root["result"] as? [String: Any],
+              let workers = res["workers"] as? [[String: Any]] else { return ([], []) }
+
+        var active: [MonitoredTask] = []
+        var recent: [MonitoredTask] = []
+        let settledStates: Set<String> = ["succeeded", "failed", "abandoned", "stopped", "cancelled", "done", "completed"]
+        let activeStates: Set<String> = ["ready", "running", "starting", "dispatched", "working", "alive", "in_progress", "blocked", "waiting"]
+        let liveLiveness: Set<String> = ["live", "running", "alive", "starting"]
+
+        func dedupPhase(_ rawTokens: [String]) -> String {
+            var seen = Set<String>()
+            var out: [String] = []
+            for tok in rawTokens {
+                let t = tok.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty && seen.insert(t.lowercased()).inserted {
+                    out.append(t)
+                }
+            }
+            return out.joined(separator: " · ")
+        }
+
+        for w in workers {
+            let dispatchId = (w["dispatchId"] as? String) ?? ""
+            guard !dispatchId.isEmpty else { continue }
+            let state = ((w["state"] as? String) ?? "").lowercased()
+            let outcome = ((w["outcome"] as? String) ?? "").lowercased()
+            let liveness = ((w["liveness"] as? String) ?? "").lowercased()
+            let attention = (w["attention"] as? [String]) ?? []
+            let agentLabel = (w["agent"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Worker"
+            let workspaceRaw = (w["workspace"] as? String) ?? ""
+            let wsPath = workspaceRaw.components(separatedBy: "::").last ?? workspaceRaw
+            let project = URL(fileURLWithPath: wsPath).lastPathComponent.isEmpty ? workspaceRaw : URL(fileURLWithPath: wsPath).lastPathComponent
+            let termHandle = w["terminal"] as? String
+            let term = termHandle.flatMap { terminalsByHandle[$0] }
+            let taskId = (w["taskId"] as? String) ?? dispatchId
+            let startedAt = normalizeEpoch(w["startedAt"]) ?? normalizeEpoch(w["createdAt"])
+            let updatedAt = normalizeEpoch(w["updatedAt"]) ?? startedAt
+
+            let isLive = !settledStates.contains(state)
+                && (liveLiveness.contains(liveness) || activeStates.contains(state) || outcome == "in_progress")
+
+            if isLive {
+                let status: TaskStatus = (liveness == "unverifiable" || state == "blocked" || attention.contains("failure")) ? .blocked : .running
+                let phase = dedupPhase([state, outcome, liveness] + attention)
+                let tailLines = (term?.preview ?? "")
+                    .split(separator: "\n", omittingEmptySubsequences: true)
+                    .suffix(5)
+                    .joined(separator: "\n")
+                active.append(MonitoredTask(
+                    id: "worker:\(host.rawValue):\(dispatchId)",
+                    host: host,
+                    hostLabel: hostLabel,
+                    source: .orcaWorker,
+                    status: status,
+                    project: project,
+                    title: taskId,
+                    agentOrModel: agentLabel,
+                    phaseText: phase,
+                    logTail: tailLines,
+                    startedAt: startedAt,
+                    lastActivityAt: term?.lastOutputAt ?? updatedAt,
+                    pid: nil,
+                    rssMB: nil,
+                    cwd: wsPath.isEmpty ? nil : wsPath,
+                    logPath: nil,
+                    terminalHandle: termHandle,
+                    worktreeId: workspaceRaw.isEmpty ? nil : workspaceRaw,
+                    paneKey: term?.paneKey.isEmpty == false ? term?.paneKey : nil,
+                    environment: environment,
+                    commandPreview: nil
+                ))
+            } else if let ts = updatedAt, now - ts <= 1800, (state == "failed" || state == "abandoned") {
+                recent.append(MonitoredTask(
+                    id: "worker-rec:\(host.rawValue):\(dispatchId)",
+                    host: host,
+                    hostLabel: hostLabel,
+                    source: .orcaWorker,
+                    status: state == "abandoned" ? .blocked : .failed,
+                    project: project,
+                    title: taskId,
+                    agentOrModel: agentLabel,
+                    phaseText: dedupPhase([state, liveness] + attention),
+                    logTail: "",
+                    startedAt: startedAt,
+                    lastActivityAt: ts,
+                    pid: nil,
+                    rssMB: nil,
+                    cwd: wsPath.isEmpty ? nil : wsPath,
+                    logPath: nil,
+                    terminalHandle: termHandle,
+                    worktreeId: workspaceRaw.isEmpty ? nil : workspaceRaw,
+                    paneKey: term?.paneKey.isEmpty == false ? term?.paneKey : nil,
+                    environment: environment,
+                    commandPreview: nil
+                ))
+            }
+        }
+        return (active, Array(recent.prefix(4)))
+    }
+
+    private static func commandTokens(from raw: Any?) -> [String] {
+        if let arr = raw as? [String] { return arr }
+        if let str = raw as? String, !str.isEmpty {
+            return str.split(whereSeparator: \.isWhitespace).map(String.init)
+        }
+        return []
+    }
+
+    private static func inferJobAgentAndModel(tokens: [String], tag: String) -> String {
+        let joined = tokens.joined(separator: " ")
+        var model = ""
+        for (i, tok) in tokens.enumerated() {
+            if (tok == "-m" || tok == "--model") && i + 1 < tokens.count {
+                model = tokens[i + 1]
+                break
+            } else if tok.hasPrefix("--model=") {
+                model = String(tok.dropFirst("--model=".count))
+                break
+            }
+        }
+        if joined.contains("codex") {
+            return model.isEmpty ? "codex" : "codex · \(model)"
+        }
+        if joined.contains("claude") {
+            return model.isEmpty ? "claude" : "claude · \(model)"
+        }
+        if let scriptTok = tokens.first(where: { $0.hasSuffix(".py") || $0.hasSuffix(".sh") }) {
+            return URL(fileURLWithPath: scriptTok).lastPathComponent
+        }
+        return tag
+    }
+
+    private static func stripAgyPrefix(_ line: String) -> String {
+        if line.hasPrefix("[agy-rounds "), let idx = line.firstIndex(of: "]") {
+            return String(line[line.index(after: idx)...]).trimmingCharacters(in: .whitespaces)
+        }
+        return line
+    }
+
+    private static func formatSwarmBoardTail(path: String) -> String {
+        let (raw, _) = readFileTailLines(atPath: path, maxLines: 6, maxBytes: 8192, maxChars: 600)
+        guard !raw.isEmpty else { return "" }
+        var formatted: [String] = []
+        for line in raw.split(separator: "\n") {
+            guard let data = line.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                formatted.append(String(line))
+                continue
+            }
+            let seq = (obj["seq"] as? NSNumber)?.intValue
+            let from = (obj["from"] as? String) ?? (obj["author"] as? String) ?? ""
+            let body = compactText((obj["body"] as? String) ?? (obj["text"] as? String) ?? (obj["message"] as? String), limit: 90)
+            let prefix = [seq.map { "#\($0)" }, from.isEmpty ? nil : from].compactMap { $0 }.joined(separator: " ")
+            formatted.append(prefix.isEmpty ? body : "\(prefix): \(body)")
+        }
+        return formatted.joined(separator: "\n")
+    }
+
+    static func scanAgyRounds(
+        rootPath: String = FileManager.default.homeDirectoryForCurrentUser.path + "/.orca/bots/xixi/tools/agy-rounds",
+        terminals: [OrcaTerminalInfo] = [],
+        isPIDAlive: (Int) -> Bool = { pid in
+            pid > 0 && (kill(pid_t(pid), 0) == 0 || errno == EPERM)
+        },
+        now: TimeInterval = Date().timeIntervalSince1970
+    ) -> AgyScanResult {
+        let fm = FileManager.default
+        let runRoot = (rootPath as NSString).appendingPathComponent("run")
+        var peers: [String: [String: Any]] = [:]
+        let peersPath = (rootPath as NSString).appendingPathComponent("peers.json")
+        if let pdata = try? Data(contentsOf: URL(fileURLWithPath: peersPath)),
+           let pjson = try? JSONSerialization.jsonObject(with: pdata) as? [String: [String: Any]] {
+            peers = pjson
+        }
+
+        let dirExists = fm.fileExists(atPath: runRoot)
+        var projectSet = Set(peers.keys)
+        if let subdirs = try? fm.contentsOfDirectory(atPath: runRoot) {
+            for sub in subdirs where !sub.hasPrefix(".") {
+                var isDir: ObjCBool = false
+                let full = (runRoot as NSString).appendingPathComponent(sub)
+                if fm.fileExists(atPath: full, isDirectory: &isDir), isDir.boolValue {
+                    projectSet.insert(sub)
+                }
+            }
+        }
+
+        let terminalsByHandle = Dictionary(terminals.map { ($0.handle, $0) }, uniquingKeysWith: { first, _ in first })
+        var active: [MonitoredTask] = []
+        var recent: [MonitoredTask] = []
+        var matchedHandles = Set<String>()
+        var matchedPaneKeys = Set<String>()
+        var roundCount = 0
+        var jobCount = 0
+        var daemonCount = 0
+        var warnings: [String] = []
+
+        for proj in projectSet.sorted() {
+            let projDir = (runRoot as NSString).appendingPathComponent(proj)
+            let peerEntry = peers[proj] ?? [:]
+            let termHandle = peerEntry["terminal"] as? String
+            let matchedTerm = termHandle.flatMap { terminalsByHandle[$0] }
+
+            // 1) Round supervisor shell
+            let pidPath = (projDir as NSString).appendingPathComponent("shell.pid")
+            let filePID = (try? String(contentsOfFile: pidPath, encoding: .utf8))
+                .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            let peerPID = (peerEntry["pid"] as? NSNumber)?.intValue
+            let shellPID = filePID ?? peerPID
+            let shellAlive = shellPID.map(isPIDAlive) ?? false
+
+            var cfgModel = "agy"
+            var cfgStarted: TimeInterval?
+            var cfgProjectDir = (peerEntry["project_dir"] as? String) ?? ""
+            let cfgPath = (projDir as NSString).appendingPathComponent("config.json")
+            if let cdata = try? Data(contentsOf: URL(fileURLWithPath: cfgPath)),
+               let cfg = try? JSONSerialization.jsonObject(with: cdata) as? [String: Any] {
+                if let m = cfg["model"] as? String, !m.isEmpty { cfgModel = m }
+                cfgStarted = parseISOTime(cfg["started"] as? String)
+                if cfgProjectDir.isEmpty { cfgProjectDir = (cfg["project_dir"] as? String) ?? "" }
+            }
+
+            var lastRoundNum: Int?
+            var lastRoundStatus = ""
+            let jsonlPath = (projDir as NSString).appendingPathComponent("rounds.jsonl")
+            let (jsonlTail, _) = readFileTailLines(atPath: jsonlPath, maxLines: 2, maxBytes: 8192, maxChars: 1200)
+            if let lastLine = jsonlTail.split(separator: "\n").last,
+               let ldata = lastLine.data(using: .utf8),
+               let lobj = try? JSONSerialization.jsonObject(with: ldata) as? [String: Any] {
+                lastRoundNum = (lobj["round"] as? NSNumber)?.intValue
+                lastRoundStatus = (lobj["status"] as? String) ?? ""
+            }
+
+            let roundsLogPath = (projDir as NSString).appendingPathComponent("rounds.log")
+            let previewLines = (matchedTerm?.preview ?? "")
+                .split(separator: "\n", omittingEmptySubsequences: true)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            var lastWaitIdx: Int?
+            var lastActiveIdx: Int?
+            var lastActiveLine = ""
+            for (idx, line) in previewLines.enumerated() {
+                if line.contains("等待唤醒") {
+                    lastWaitIdx = idx
+                } else if line.contains("轮进行中") || line.contains("轮开始") {
+                    lastActiveIdx = idx
+                    lastActiveLine = line
+                }
+            }
+
+            let isTurnRunning = lastActiveIdx.map { $0 > (lastWaitIdx ?? -1) } ?? false
+            if shellAlive || isTurnRunning {
+                roundCount += 1
+                if let h = matchedTerm?.handle ?? termHandle, !h.isEmpty { matchedHandles.insert(h) }
+                if let pk = matchedTerm?.paneKey, !pk.isEmpty { matchedPaneKeys.insert(pk) }
+
+                let (roundsLogTail, roundsLogMtime) = readFileTailLines(atPath: roundsLogPath, maxLines: 6)
+                let previewTail = previewLines.isEmpty ? "" : previewLines.suffix(6).joined(separator: "\n")
+                let phaseText: String = {
+                    if isTurnRunning { return stripAgyPrefix(lastActiveLine) }
+                    if let r = lastRoundNum {
+                        return lastRoundStatus.isEmpty ? "等待唤醒 · 上轮 #\(r)" : "等待唤醒 · 上轮 #\(r) (\(lastRoundStatus))"
+                    }
+                    return "等待唤醒"
+                }()
+
+                active.append(MonitoredTask(
+                    id: "agy-round:\(proj)",
+                    host: .mac,
+                    hostLabel: "Mac",
+                    source: .agyRound,
+                    status: isTurnRunning ? .running : .waiting,
+                    project: proj,
+                    title: "轮次主控",
+                    agentOrModel: cfgModel,
+                    phaseText: phaseText,
+                    logTail: previewTail.isEmpty ? roundsLogTail : previewTail,
+                    startedAt: cfgStarted,
+                    lastActivityAt: matchedTerm?.lastOutputAt ?? roundsLogMtime,
+                    pid: shellPID,
+                    rssMB: nil,
+                    cwd: cfgProjectDir.isEmpty ? nil : cfgProjectDir,
+                    logPath: roundsLogPath,
+                    terminalHandle: matchedTerm?.handle ?? termHandle,
+                    worktreeId: matchedTerm?.worktreeId,
+                    paneKey: matchedTerm?.paneKey,
+                    environment: nil,
+                    commandPreview: "agy-rounds \(proj)"
+                ))
+            }
+
+            // 2) Background jobs under `run/<proj>/jobs/*.json`
+            let jobsDir = (projDir as NSString).appendingPathComponent("jobs")
+            guard let jobFiles = try? fm.contentsOfDirectory(atPath: jobsDir) else { continue }
+            var projHealthyByStem: [String: (tag: String, ts: TimeInterval)] = [:]
+            var projRecentJobs: [(task: MonitoredTask, tag: String, finishTs: TimeInterval, swarmWarn: String?)] = []
+
+            for fname in jobFiles where fname.hasSuffix(".json") {
+                let jobPath = (jobsDir as NSString).appendingPathComponent(fname)
+                guard let jdata = try? Data(contentsOf: URL(fileURLWithPath: jobPath)),
+                      let job = try? JSONSerialization.jsonObject(with: jdata) as? [String: Any] else { continue }
+                let tag = (job["tag"] as? String) ?? String(fname.dropLast(5))
+                if tag == "inbox-watch" {
+                    if ((job["status"] as? String) ?? "") == "running",
+                       let p = (job["pid"] as? NSNumber)?.intValue, isPIDAlive(p) {
+                        daemonCount += 1
+                    }
+                    continue
+                }
+
+                let rawStatus = ((job["status"] as? String) ?? "").lowercased()
+                let pid = (job["pid"] as? NSNumber)?.intValue
+                let childPid = (job["child_pid"] as? NSNumber)?.intValue
+                let tokens = commandTokens(from: job["cmd"])
+                let cmdPreview = compactText(tokens.joined(separator: " "), limit: 110)
+                let cwd = job["cwd"] as? String
+                let logPath = job["log"] as? String
+                let startedAt = parseISOTime(job["started"] as? String)
+                let endedAt = parseISOTime(job["ended"] as? String)
+                let rc = (job["rc"] as? NSNumber)?.intValue
+                let jsonMtime = (try? fm.attributesOfItem(atPath: jobPath)[.modificationDate] as? Date)?.timeIntervalSince1970
+
+                // Locate multipool_swarm `--dir` if applicable
+                var swarmDir: String?
+                if tokens.contains(where: { $0.contains("multipool_swarm") }) {
+                    for (idx, tok) in tokens.enumerated() {
+                        if tok == "--dir" && idx + 1 < tokens.count {
+                            swarmDir = tokens[idx + 1]
+                            break
+                        } else if tok.hasPrefix("--dir=") {
+                            swarmDir = String(tok.dropFirst("--dir=".count))
+                            break
+                        }
+                    }
+                }
+
+                if rawStatus == "running" || rawStatus == "starting" {
+                    let alive = (pid.map(isPIDAlive) ?? false) || (childPid.map(isPIDAlive) ?? false)
+                    if !alive {
+                        let lostTs = endedAt ?? jsonMtime ?? 0
+                        if lostTs > 0, now - lostTs <= 1800 {
+                            let task = MonitoredTask(
+                                id: "agy-job-lost:\(proj):\(tag)",
+                                host: .mac,
+                                hostLabel: "Mac",
+                                source: swarmDir != nil ? .swarm : .agyJob,
+                                status: .failed,
+                                project: proj,
+                                title: tag,
+                                agentOrModel: inferJobAgentAndModel(tokens: tokens, tag: tag),
+                                phaseText: "进程已丢失 (lost)",
+                                logTail: logPath.map { readFileTailLines(atPath: $0).tail } ?? "",
+                                startedAt: startedAt,
+                                lastActivityAt: lostTs,
+                                pid: pid,
+                                rssMB: nil,
+                                cwd: cwd,
+                                logPath: logPath,
+                                terminalHandle: matchedTerm?.handle ?? termHandle,
+                                worktreeId: matchedTerm?.worktreeId,
+                                paneKey: matchedTerm?.paneKey,
+                                environment: nil,
+                                commandPreview: cmdPreview
+                            )
+                            projRecentJobs.append((task: task, tag: tag, finishTs: lostTs, swarmWarn: nil))
+                        }
+                        continue
+                    }
+
+                    jobCount += 1
+                    let stem = jobStem(tag)
+                    let (_, jobLogMtime) = logPath.map { readFileTailLines(atPath: $0) } ?? ("", nil)
+                    let healthyTs = [startedAt, jobLogMtime, jsonMtime, now].compactMap { $0 }.max() ?? now
+                    if (projHealthyByStem[stem]?.ts ?? -1) < healthyTs {
+                        projHealthyByStem[stem] = (tag: tag, ts: healthyTs)
+                    }
+
+                    let jobLogTail = logPath.map { readFileTailLines(atPath: $0).tail } ?? ""
+                    if let sDir = swarmDir {
+                        let statePath = (sDir as NSString).appendingPathComponent("state.json")
+                        let specPath = (sDir as NSString).appendingPathComponent("spec.json")
+                        let boardPath = (sDir as NSString).appendingPathComponent("board.jsonl")
+                        var swarmStatus = "running"
+                        var turnsTotal = 0
+                        var memberLabels: [String] = []
+                        var swarmStarted = startedAt
+                        if let sdata = try? Data(contentsOf: URL(fileURLWithPath: statePath)),
+                           let sjson = try? JSONSerialization.jsonObject(with: sdata) as? [String: Any] {
+                            swarmStatus = (sjson["status"] as? String) ?? "running"
+                            turnsTotal = (sjson["turns_total"] as? NSNumber)?.intValue ?? 0
+                            swarmStarted = parseISOTime(sjson["started"] as? String) ?? startedAt
+                            if let members = sjson["members"] as? [String: [String: Any]] {
+                                for mName in members.keys.sorted() {
+                                    let mod = (members[mName]?["model"] as? String) ?? (members[mName]?["provider"] as? String) ?? ""
+                                    memberLabels.append(mod.isEmpty ? mName : "\(mName)(\(mod))")
+                                }
+                            }
+                        }
+                        var goalSnippet = ""
+                        if let spData = try? Data(contentsOf: URL(fileURLWithPath: specPath)),
+                           let spJson = try? JSONSerialization.jsonObject(with: spData) as? [String: Any] {
+                            goalSnippet = compactText(spJson["goal"] as? String, limit: 64)
+                        }
+                        let boardTail = formatSwarmBoardTail(path: boardPath)
+                        let boardMtime = (try? fm.attributesOfItem(atPath: boardPath)[.modificationDate] as? Date)?.timeIntervalSince1970
+                        let upper = swarmStatus.uppercased()
+                        let taskStatus: TaskStatus = (upper.contains("BLOCKED") || upper.contains("ESCALATE") || upper.contains("FAILED")) ? .blocked : .running
+                        if taskStatus == .blocked {
+                            warnings.append("Swarm \(proj)/\(tag): \(swarmStatus)")
+                        }
+                        let phase = ["\(turnsTotal)轮", goalSnippet].filter { !$0.isEmpty }.joined(separator: " · ")
+                        active.append(MonitoredTask(
+                            id: "swarm:\(proj):\(tag)",
+                            host: .mac,
+                            hostLabel: "Mac",
+                            source: .swarm,
+                            status: taskStatus,
+                            project: proj,
+                            title: tag,
+                            agentOrModel: memberLabels.isEmpty ? "Swarm" : memberLabels.prefix(2).joined(separator: ","),
+                            phaseText: phase.isEmpty ? swarmStatus : phase,
+                            logTail: boardTail.isEmpty ? jobLogTail : boardTail,
+                            startedAt: swarmStarted,
+                            lastActivityAt: [boardMtime, jobLogMtime, swarmStarted].compactMap { $0 }.max(),
+                            pid: childPid ?? pid,
+                            rssMB: nil,
+                            cwd: cwd,
+                            logPath: fm.fileExists(atPath: boardPath) ? boardPath : logPath,
+                            terminalHandle: matchedTerm?.handle ?? termHandle,
+                            worktreeId: matchedTerm?.worktreeId,
+                            paneKey: matchedTerm?.paneKey,
+                            environment: nil,
+                            commandPreview: cmdPreview
+                        ))
+                    } else {
+                        let lastLine = jobLogTail.split(separator: "\n").last.map { compactText(String($0), limit: 90) } ?? ""
+                        let note = compactText(job["note"] as? String, limit: 70)
+                        let phase = lastLine.isEmpty ? (note.isEmpty ? L("后台运行中", "Running in background") : note) : lastLine
+                        active.append(MonitoredTask(
+                            id: "agy-job:\(proj):\(tag)",
+                            host: .mac,
+                            hostLabel: "Mac",
+                            source: .agyJob,
+                            status: .running,
+                            project: proj,
+                            title: tag,
+                            agentOrModel: inferJobAgentAndModel(tokens: tokens, tag: tag),
+                            phaseText: phase,
+                            logTail: jobLogTail,
+                            startedAt: startedAt,
+                            lastActivityAt: jobLogMtime ?? startedAt,
+                            pid: childPid ?? pid,
+                            rssMB: nil,
+                            cwd: cwd,
+                            logPath: logPath,
+                            terminalHandle: matchedTerm?.handle ?? termHandle,
+                            worktreeId: matchedTerm?.worktreeId,
+                            paneKey: matchedTerm?.paneKey,
+                            environment: nil,
+                            commandPreview: cmdPreview
+                        ))
+                    }
+                } else if rawStatus == "done" || rawStatus == "failed" {
+                    let finishTs = endedAt ?? jsonMtime ?? 0
+                    guard finishTs > 0, now - finishTs <= 1800 else { continue }
+                    if rawStatus == "done" && (rc ?? 0) == 0 {
+                        let stem = jobStem(tag)
+                        if (projHealthyByStem[stem]?.ts ?? -1) < finishTs {
+                            projHealthyByStem[stem] = (tag: tag, ts: finishTs)
+                        }
+                    }
+                    var finalStatus: TaskStatus = (rawStatus == "failed") ? .failed : .done
+                    var phase = rc.map { "rc=\($0)" } ?? rawStatus
+                    let (jobLogTail, _) = logPath.map { readFileTailLines(atPath: $0, maxLines: 5) } ?? ("", nil)
+                    var extraLogTail = jobLogTail
+                    var swarmWarn: String? = nil
+
+                    if let sDir = swarmDir {
+                        let sumPath = (sDir as NSString).appendingPathComponent("swarm_summary.json")
+                        if let sdata = try? Data(contentsOf: URL(fileURLWithPath: sumPath)),
+                           let sjson = try? JSONSerialization.jsonObject(with: sdata) as? [String: Any],
+                           let sStatus = sjson["status"] as? String {
+                            let reason = compactText(sjson["reason"] as? String, limit: 70)
+                            phase = reason.isEmpty ? sStatus : "\(sStatus) · \(reason)"
+                            let upper = sStatus.uppercased()
+                            if (upper.contains("BLOCKED") || upper.contains("ESCALATE")) && (now - finishTs <= 900) {
+                                finalStatus = .blocked
+                                swarmWarn = "Swarm \(proj)/\(tag): \(sStatus)"
+                            }
+                            let bTail = formatSwarmBoardTail(path: (sDir as NSString).appendingPathComponent("board.jsonl"))
+                            if !bTail.isEmpty { extraLogTail = bTail }
+                        }
+                    }
+
+                    let task = MonitoredTask(
+                        id: "agy-job-rec:\(proj):\(tag)",
+                        host: .mac,
+                        hostLabel: "Mac",
+                        source: swarmDir != nil ? .swarm : .agyJob,
+                        status: finalStatus,
+                        project: proj,
+                        title: tag,
+                        agentOrModel: inferJobAgentAndModel(tokens: tokens, tag: tag),
+                        phaseText: phase,
+                        logTail: extraLogTail,
+                        startedAt: startedAt,
+                        lastActivityAt: finishTs,
+                        pid: childPid ?? pid,
+                        rssMB: nil,
+                        cwd: cwd,
+                        logPath: logPath,
+                        terminalHandle: matchedTerm?.handle ?? termHandle,
+                        worktreeId: matchedTerm?.worktreeId,
+                        paneKey: matchedTerm?.paneKey,
+                        environment: nil,
+                        commandPreview: cmdPreview
+                    )
+                    projRecentJobs.append((task: task, tag: tag, finishTs: finishTs, swarmWarn: swarmWarn))
+                }
+            }
+
+            // Drop failed/blocked recent jobs superseded by a newer healthy run or completed retry of the same stem
+            for entry in projRecentJobs {
+                if entry.task.status == .failed || entry.task.status == .blocked {
+                    let stem = jobStem(entry.tag)
+                    if let healthy = projHealthyByStem[stem], healthy.tag != entry.tag, healthy.ts >= entry.finishTs - 5 {
+                        continue
+                    }
+                }
+                if let warn = entry.swarmWarn {
+                    warnings.append(warn)
+                }
+                recent.append(entry.task)
+            }
+        }
+
+        let detail = dirExists
+            ? L("\(roundCount)轮 · \(jobCount)作业", "\(roundCount) loops · \(jobCount) jobs")
+            : L("未配置 agy-rounds", "No agy-rounds")
+        let health = CollectorHealth(
+            id: "agy-rounds",
+            label: "Agy/Swarm",
+            reachable: dirExists,
+            latencyMs: nil,
+            updatedAt: now,
+            activeCount: active.filter { $0.status == .running || $0.status == .blocked }.count,
+            detail: daemonCount > 0 ? "\(detail)" : detail,
+            warning: warnings.first
+        )
+        return AgyScanResult(
+            active: active,
+            recent: Array(recent.sorted { ($0.lastActivityAt ?? 0) > ($1.lastActivityAt ?? 0) }.prefix(8)),
+            health: health,
+            matchedTerminalHandles: matchedHandles,
+            matchedPaneKeys: matchedPaneKeys
+        )
+    }
+
+    static func mergeSnapshot(
+        localAgentsJSON: Data?,
+        localWorktreesJSON: Data?,
+        localInboxJSON: Data?,
+        localTerminals: [OrcaTerminalInfo],
+        localWorkersJSON: Data?,
+        macLatencyMs: Int?,
+        macUpdatedAt: TimeInterval,
+        agyScan: AgyScanResult?,
+        wslOrcaAgentsJSON: Data?,
+        wslOrcaWorktreesJSON: Data?,
+        wslOrcaInboxJSON: Data?,
+        wslOrcaWorkersJSON: Data?,
+        wslOrcaLatencyMs: Int?,
+        wslOrcaUpdatedAt: TimeInterval?,
+        wslOrcaError: String?,
+        hasWSLEnvironment: Bool,
+        remoteProbes: [String: RemoteCollector.RemoteTaskProbe],
+        remoteErrors: [String: String],
+        remoteUpdatedAt: [String: TimeInterval],
+        dismissed: [String: TimeInterval],
+        now: TimeInterval
+    ) -> OrcaSnapshot {
+        var snap = parseSnapshot(
+            agentListJSON: localAgentsJSON,
+            worktreePSJSON: localWorktreesJSON,
+            inboxJSON: localInboxJSON,
+            dismissed: dismissed,
+            now: now
+        )
+        let macOrcaReachable = snap.reachable
+        let macOrcaRunning = snap.running
+        let macOrcaPendingCount = snap.pending.count
+
+        let wslOrcaSnap = parseSnapshot(
+            agentListJSON: wslOrcaAgentsJSON,
+            worktreePSJSON: wslOrcaWorktreesJSON,
+            inboxJSON: wslOrcaInboxJSON,
+            dismissed: dismissed,
+            now: now
+        )
+        if wslOrcaSnap.reachable {
+            snap.reachable = true
+            for var r in wslOrcaSnap.running {
+                r.environment = "wsl"
+                snap.running.append(r)
+            }
+            for var p in wslOrcaSnap.pending {
+                p.environment = "wsl"
+                snap.pending.append(p)
+            }
+        }
+
+        // Convert active WSL sched open asks into actionable pending entries if not dismissed
+        if let wslProbe = remoteProbes["wsl"] {
+            for ask in wslProbe.sched.openAsks {
+                let pid = "sched-ask:\(ask.id)"
+                if dismissed[pid] != nil { continue }
+                snap.pending.append(OrcaPendingItem(
+                    id: pid,
+                    kind: .approval,
+                    title: [ask.project, ask.line].filter { !$0.isEmpty }.joined(separator: " · "),
+                    subtitle: "sched · \(ask.category.isEmpty ? "ask" : ask.category)",
+                    preview: compactText(ask.question),
+                    worktreeId: nil,
+                    paneKey: nil,
+                    orcaSessionId: nil,
+                    messageId: nil,
+                    updatedAt: wslProbe.sampledAt,
+                    environment: nil
+                ))
+            }
+        }
+
+        let termByPane = Dictionary(localTerminals.filter { !$0.paneKey.isEmpty }.map { ($0.paneKey, $0) }, uniquingKeysWith: { a, _ in a })
+        var tasks: [MonitoredTask] = agyScan?.active ?? []
+        var recent: [MonitoredTask] = agyScan?.recent ?? []
+        let matchedPanes = agyScan?.matchedPaneKeys ?? []
+
+        // Mac Orca agents (dedup against running/waiting agy-rounds sharing the same paneKey)
+        for agent in macOrcaRunning {
+            if !agent.paneKey.isEmpty && matchedPanes.contains(agent.paneKey) {
+                if let idx = tasks.firstIndex(where: { $0.paneKey == agent.paneKey }) {
+                    if tasks[idx].status == .waiting {
+                        tasks[idx].status = .running
+                        tasks[idx].phaseText = agent.title.isEmpty ? L("运行中", "Working") : agent.title
+                    }
+                    if tasks[idx].worktreeId == nil && !agent.worktreeId.isEmpty {
+                        tasks[idx].worktreeId = agent.worktreeId
+                    }
+                    tasks[idx].lastActivityAt = max(tasks[idx].lastActivityAt ?? 0, agent.updatedAt)
+                }
+                continue
+            }
+            let term = termByPane[agent.paneKey]
+            let tailLines = (term?.preview ?? "").split(separator: "\n", omittingEmptySubsequences: true).suffix(5).joined(separator: "\n")
+            tasks.append(MonitoredTask(
+                id: "orca-mac:\(agent.id)",
+                host: .mac,
+                hostLabel: "Mac",
+                source: .orcaAgent,
+                status: .running,
+                project: agent.workspace,
+                title: agent.title.isEmpty ? agent.repo : agent.title,
+                agentOrModel: agent.agentType,
+                phaseText: compactText(agent.lastAssistantMessage, limit: 80).isEmpty ? L("运行中", "Working") : compactText(agent.lastAssistantMessage, limit: 80),
+                logTail: tailLines,
+                startedAt: nil,
+                lastActivityAt: term?.lastOutputAt ?? agent.updatedAt,
+                pid: nil,
+                rssMB: nil,
+                cwd: term?.worktreePath.isEmpty == false ? term?.worktreePath : nil,
+                logPath: nil,
+                terminalHandle: term?.handle,
+                worktreeId: agent.worktreeId.isEmpty ? nil : agent.worktreeId,
+                paneKey: agent.paneKey.isEmpty ? nil : agent.paneKey,
+                environment: nil,
+                commandPreview: term?.title
+            ))
+        }
+
+        let termByHandle = Dictionary(localTerminals.map { ($0.handle, $0) }, uniquingKeysWith: { a, _ in a })
+        let knownHandles = Set(tasks.compactMap(\.terminalHandle))
+        let localWorkers = parseWorkers(localWorkersJSON, host: .mac, hostLabel: "Mac", environment: nil, terminalsByHandle: termByHandle, now: now)
+        for w in localWorkers.active where w.terminalHandle.map({ !knownHandles.contains($0) }) ?? true {
+            tasks.append(w)
+        }
+        recent.append(contentsOf: localWorkers.recent)
+
+        // WSL Orca agents + workers
+        if wslOrcaSnap.reachable {
+            for agent in wslOrcaSnap.running {
+                tasks.append(MonitoredTask(
+                    id: "orca-wsl:\(agent.id)",
+                    host: .wsl,
+                    hostLabel: "WSL",
+                    source: .wslAgent,
+                    status: .running,
+                    project: agent.workspace,
+                    title: agent.title.isEmpty ? agent.repo : agent.title,
+                    agentOrModel: agent.agentType,
+                    phaseText: compactText(agent.lastAssistantMessage, limit: 80).isEmpty ? L("WSL Orca 运行中", "WSL Orca active") : compactText(agent.lastAssistantMessage, limit: 80),
+                    logTail: "",
+                    startedAt: nil,
+                    lastActivityAt: agent.updatedAt,
+                    pid: nil,
+                    rssMB: nil,
+                    cwd: nil,
+                    logPath: nil,
+                    terminalHandle: nil,
+                    worktreeId: agent.worktreeId.isEmpty ? nil : agent.worktreeId,
+                    paneKey: agent.paneKey.isEmpty ? nil : agent.paneKey,
+                    environment: "wsl",
+                    commandPreview: nil
+                ))
+            }
+            let wslWorkers = parseWorkers(wslOrcaWorkersJSON, host: .wsl, hostLabel: "WSL", environment: "wsl", now: now)
+            tasks.append(contentsOf: wslWorkers.active)
+            recent.append(contentsOf: wslWorkers.recent)
+        }
+
+        // SSH remote probes (WSL processes + agydisp + sched)
+        for host in remoteProbes.keys.sorted() {
+            guard let probe = remoteProbes[host] else { continue }
+            let isWSL = (host.lowercased() == "wsl")
+            let tHost: TaskHost = isWSL ? .wsl : .remote
+            let hLabel = isWSL ? "WSL" : RemoteCollector.displayName(for: host)
+
+            for item in probe.tasks {
+                let modelStr = [item.agent, item.model, item.effort].filter { !$0.isEmpty }.joined(separator: " · ")
+                let phase: String = {
+                    if !item.childStep.isEmpty {
+                        return L("子进程: ", "child: ") + item.childStep
+                    }
+                    if let lastLine = item.logTail.split(separator: "\n").last {
+                        return compactText(String(lastLine), limit: 90)
+                    }
+                    return item.outBytes > 0
+                        ? L("输出 \(item.outBytes) B", "Output \(item.outBytes) B")
+                        : L("等待首段输出", "Awaiting output")
+                }()
+                tasks.append(MonitoredTask(
+                    id: "ssh:\(host):\(item.id)",
+                    host: tHost,
+                    hostLabel: hLabel,
+                    source: .wslAgent,
+                    status: .running,
+                    project: item.project.isEmpty ? hLabel : item.project,
+                    title: item.title,
+                    agentOrModel: modelStr.isEmpty ? item.kind : modelStr,
+                    phaseText: phase,
+                    logTail: item.logTail,
+                    startedAt: item.startedAt,
+                    lastActivityAt: item.lastOutputAt ?? item.startedAt,
+                    pid: item.pid,
+                    rssMB: item.rssMB,
+                    cwd: item.cwd.isEmpty ? nil : item.cwd,
+                    logPath: item.logPath,
+                    terminalHandle: nil,
+                    worktreeId: nil,
+                    paneKey: nil,
+                    environment: nil,
+                    commandPreview: item.command
+                ))
+            }
+
+            for r in probe.sched.activeRuns {
+                let modelStr = [r.agent, r.model, r.effort].filter { !$0.isEmpty }.joined(separator: " · ")
+                tasks.append(MonitoredTask(
+                    id: "sched:\(host):\(r.id)",
+                    host: tHost,
+                    hostLabel: hLabel,
+                    source: .wslSched,
+                    status: .running,
+                    project: r.project,
+                    title: r.title,
+                    agentOrModel: modelStr.isEmpty ? "sched" : modelStr,
+                    phaseText: r.childStep.isEmpty ? "sched running" : r.childStep,
+                    logTail: r.logTail,
+                    startedAt: r.startedAt,
+                    lastActivityAt: r.lastOutputAt,
+                    pid: r.pid,
+                    rssMB: nil,
+                    cwd: nil,
+                    logPath: nil,
+                    terminalHandle: nil,
+                    worktreeId: nil,
+                    paneKey: nil,
+                    environment: nil,
+                    commandPreview: r.command
+                ))
+            }
+
+            for item in probe.recentTasks + probe.sched.recentRuns {
+                let tStatus: TaskStatus = item.status == "failed" ? .failed : .done
+                recent.append(MonitoredTask(
+                    id: "ssh-rec:\(host):\(item.id)",
+                    host: tHost,
+                    hostLabel: hLabel,
+                    source: item.kind == "sched" ? .wslSched : .wslAgent,
+                    status: tStatus,
+                    project: item.project.isEmpty ? hLabel : item.project,
+                    title: item.title,
+                    agentOrModel: [item.agent, item.model].filter { !$0.isEmpty }.joined(separator: " · "),
+                    phaseText: item.childStep,
+                    logTail: item.logTail,
+                    startedAt: item.startedAt,
+                    lastActivityAt: item.lastOutputAt ?? item.startedAt,
+                    pid: item.pid,
+                    rssMB: item.rssMB,
+                    cwd: item.cwd.isEmpty ? nil : item.cwd,
+                    logPath: item.logPath,
+                    terminalHandle: nil,
+                    worktreeId: nil,
+                    paneKey: nil,
+                    environment: nil,
+                    commandPreview: item.command
+                ))
+            }
+        }
+
+        // Collectors health list
+        var collectors: [CollectorHealth] = []
+        collectors.append(CollectorHealth(
+            id: "mac-orca",
+            label: "Mac Orca",
+            reachable: macOrcaReachable,
+            latencyMs: macLatencyMs,
+            updatedAt: macUpdatedAt > 0 ? macUpdatedAt : nil,
+            activeCount: macOrcaRunning.count,
+            detail: macOrcaReachable
+                ? L("\(macOrcaRunning.count)运行 · \(macOrcaPendingCount)待确", "\(macOrcaRunning.count) run · \(macOrcaPendingCount) pend")
+                : L("离线", "Offline"),
+            warning: macOrcaReachable ? nil : L("Mac Orca CLI 无响应", "Mac Orca CLI unreachable")
+        ))
+        if let agyScan {
+            collectors.append(agyScan.health)
+        }
+        if hasWSLEnvironment {
+            collectors.append(CollectorHealth(
+                id: "wsl-orca",
+                label: "WSL Orca",
+                reachable: wslOrcaSnap.reachable,
+                latencyMs: wslOrcaLatencyMs,
+                updatedAt: wslOrcaUpdatedAt,
+                activeCount: wslOrcaSnap.runningCount,
+                detail: wslOrcaSnap.reachable
+                    ? L("\(wslOrcaSnap.runningCount)运行 · \(wslOrcaSnap.pendingCount)待确", "\(wslOrcaSnap.runningCount) run · \(wslOrcaSnap.pendingCount) pend")
+                    : L("离线", "Offline"),
+                warning: wslOrcaSnap.reachable ? nil : wslOrcaError
+            ))
+        }
+
+        if let wslProbe = remoteProbes["wsl"] {
+            let activeWSL = wslProbe.tasks.count + wslProbe.sched.activeRuns.count
+            let hubText = wslProbe.sched.present ? (wslProbe.sched.hubAlive ? "sched在线" : "sched停") : "无sched"
+            collectors.append(CollectorHealth(
+                id: "wsl-tasks",
+                label: L("WSL 运行态", "WSL Runtime"),
+                reachable: true,
+                latencyMs: wslProbe.latencyMs,
+                updatedAt: remoteUpdatedAt["wsl"] ?? wslProbe.sampledAt,
+                activeCount: activeWSL,
+                detail: L("进程 \(wslProbe.tasks.count) · \(hubText)", "\(wslProbe.tasks.count) proc · \(hubText)"),
+                warning: wslProbe.sched.warnings.first
+            ))
+            snap.wslSummary = WSLHostSummary(
+                host: "wsl",
+                reachable: true,
+                updatedAt: remoteUpdatedAt["wsl"] ?? wslProbe.sampledAt,
+                memFreeGB: wslProbe.vitals.memFreeGB,
+                memTotalGB: wslProbe.vitals.memTotalGB,
+                rootDiskFreeGB: wslProbe.vitals.rootDiskFreeGB,
+                scratchDiskFreeGB: wslProbe.vitals.scratchDiskFreeGB,
+                coresFree: wslProbe.vitals.coresFree,
+                load1m: wslProbe.vitals.load1m,
+                schedHubAlive: wslProbe.sched.hubAlive,
+                schedStateAgeSec: wslProbe.sched.stateAgeSec,
+                schedBudgetText: wslProbe.sched.budgetText,
+                warnings: wslProbe.sched.warnings,
+                error: nil
+            )
+        } else if let err = remoteErrors["wsl"] {
+            collectors.append(CollectorHealth(
+                id: "wsl-tasks",
+                label: L("WSL 运行态", "WSL Runtime"),
+                reachable: false,
+                latencyMs: nil,
+                updatedAt: remoteUpdatedAt["wsl"],
+                activeCount: 0,
+                detail: L("离线", "Offline"),
+                warning: L("WSL 探针失败: ", "WSL probe failed: ") + err
+            ))
+            snap.wslSummary = WSLHostSummary(
+                host: "wsl",
+                reachable: false,
+                updatedAt: remoteUpdatedAt["wsl"] ?? now,
+                memFreeGB: nil,
+                memTotalGB: nil,
+                rootDiskFreeGB: nil,
+                scratchDiskFreeGB: nil,
+                coresFree: nil,
+                load1m: nil,
+                schedHubAlive: false,
+                schedStateAgeSec: nil,
+                schedBudgetText: nil,
+                warnings: [],
+                error: err
+            )
+        }
+
+        // Additional non-WSL remote probes if explicitly configured
+        for host in Set(remoteProbes.keys).union(remoteErrors.keys).sorted() where host != "wsl" {
+            if let probe = remoteProbes[host] {
+                collectors.append(CollectorHealth(
+                    id: "remote-\(host)",
+                    label: RemoteCollector.displayName(for: host),
+                    reachable: true,
+                    latencyMs: probe.latencyMs,
+                    updatedAt: remoteUpdatedAt[host] ?? probe.sampledAt,
+                    activeCount: probe.tasks.count + probe.sched.activeRuns.count,
+                    detail: L("进程 \(probe.tasks.count)", "\(probe.tasks.count) proc"),
+                    warning: probe.sched.warnings.first
+                ))
+            } else if let err = remoteErrors[host] {
+                collectors.append(CollectorHealth(
+                    id: "remote-\(host)",
+                    label: RemoteCollector.displayName(for: host),
+                    reachable: false,
+                    latencyMs: nil,
+                    updatedAt: remoteUpdatedAt[host],
+                    activeCount: 0,
+                    detail: L("离线", "Offline"),
+                    warning: err
+                ))
+            }
+        }
+
+        let statusRank: (TaskStatus) -> Int = {
+            switch $0 {
+            case .blocked: return 0
+            case .running: return 1
+            case .waiting: return 2
+            case .failed: return 3
+            case .done: return 4
+            }
+        }
+        snap.tasks = tasks.sorted { a, b in
+            let ra = statusRank(a.status), rb = statusRank(b.status)
+            if ra != rb { return ra < rb }
+            let ta = a.startedAt ?? a.lastActivityAt ?? 0
+            let tb = b.startedAt ?? b.lastActivityAt ?? 0
+            if ta != tb { return ta > tb }
+            return a.id < b.id
+        }
+        snap.recentTasks = Array(recent.sorted { a, b in
+            let fa = (a.status == .blocked || a.status == .failed) ? 0 : 1
+            let fb = (b.status == .blocked || b.status == .failed) ? 0 : 1
+            if fa != fb { return fa < fb }
+            return (a.lastActivityAt ?? 0) > (b.lastActivityAt ?? 0)
+        }.prefix(12))
+        snap.collectors = collectors
+
+        let pendingRank: (OrcaPendingKind) -> Int = {
+            switch $0 {
+            case .approval: return 0
+            case .inbox: return 1
+            case .unread: return 2
+            }
+        }
+        snap.running.sort { $0.updatedAt > $1.updatedAt }
+        snap.pending = snap.pending.sorted { a, b in
+            let ra = pendingRank(a.kind), rb = pendingRank(b.kind)
+            if ra != rb { return ra < rb }
+            return a.updatedAt > b.updatedAt
+        }
+        return snap
+    }
+
+    static func collectLiveSnapshotSync() -> OrcaSnapshot {
+        let concurrent = DispatchQueue.global(qos: .utility)
+        let localGroup = DispatchGroup()
+        let tLocalStart = DispatchTime.now().uptimeNanoseconds
+        var localAgents: Data?
+        var localWorktrees: Data?
+        var localInbox: Data?
+        var localTermsData: Data?
+        var localWorkers: Data?
+
+        localGroup.enter(); concurrent.async { localAgents = runOrca(["agent", "list", "--json"], timeout: 4.5); localGroup.leave() }
+        localGroup.enter(); concurrent.async { localWorktrees = runOrca(["worktree", "ps", "--limit", "40", "--json"], timeout: 4.5); localGroup.leave() }
+        localGroup.enter(); concurrent.async { localInbox = runOrca(["orchestration", "inbox", "--json"], timeout: 4.5); localGroup.leave() }
+        localGroup.enter(); concurrent.async { localTermsData = runOrca(["terminal", "list", "--json"], timeout: 4.5); localGroup.leave() }
+        localGroup.enter(); concurrent.async { localWorkers = runOrca(["orchestration", "worker-list", "--json"], timeout: 4.5); localGroup.leave() }
+        localGroup.wait()
+
+        let localEnd = Date().timeIntervalSince1970
+        let macLatencyMs = Int((DispatchTime.now().uptimeNanoseconds - tLocalStart) / 1_000_000)
+        let terminals = parseTerminals(localTermsData)
+        let agyScan = scanAgyRounds(terminals: terminals, now: localEnd)
+        let omittedEnvs = parseOmittedEnvironments(localAgents)
+        let hasWSL = omittedEnvs.isEmpty ? true : omittedEnvs.contains("wsl")
+
+        let remoteGroup = DispatchGroup()
+        let tRemoteStart = DispatchTime.now().uptimeNanoseconds
+        var wslAgents: Data?
+        var wslWorktrees: Data?
+        var wslInbox: Data?
+        var wslWorkers: Data?
+
+        if hasWSL {
+            remoteGroup.enter(); concurrent.async { wslAgents = runOrca(["agent", "list", "--environment", "wsl", "--json"], timeout: 4.5); remoteGroup.leave() }
+            remoteGroup.enter(); concurrent.async { wslWorktrees = runOrca(["worktree", "ps", "--environment", "wsl", "--limit", "30", "--json"], timeout: 4.5); remoteGroup.leave() }
+            remoteGroup.enter(); concurrent.async { wslInbox = runOrca(["orchestration", "inbox", "--environment", "wsl", "--json"], timeout: 4.5); remoteGroup.leave() }
+            remoteGroup.enter(); concurrent.async { wslWorkers = runOrca(["orchestration", "worker-list", "--environment", "wsl", "--json"], timeout: 4.5); remoteGroup.leave() }
+        }
+
+        let probeLock = NSLock()
+        var probes: [String: RemoteCollector.RemoteTaskProbe] = [:]
+        var probeErrors: [String: String] = [:]
+        var probeUpdated: [String: TimeInterval] = [:]
+        for host in RemoteCollector.taskHosts() {
+            remoteGroup.enter()
+            concurrent.async {
+                let res = RemoteCollector.pullTasks(host: host, timeout: 8.0)
+                let ts = Date().timeIntervalSince1970
+                probeLock.lock()
+                probeUpdated[host] = ts
+                switch res {
+                case .success(let p): probes[host] = p
+                case .failure(let e): probeErrors[host] = e.message
+                }
+                probeLock.unlock()
+                remoteGroup.leave()
+            }
+        }
+        remoteGroup.wait()
+
+        let now = Date().timeIntervalSince1970
+        let remoteMs = Int((DispatchTime.now().uptimeNanoseconds - tRemoteStart) / 1_000_000)
+        return mergeSnapshot(
+            localAgentsJSON: localAgents,
+            localWorktreesJSON: localWorktrees,
+            localInboxJSON: localInbox,
+            localTerminals: terminals,
+            localWorkersJSON: localWorkers,
+            macLatencyMs: macLatencyMs,
+            macUpdatedAt: localEnd,
+            agyScan: agyScan,
+            wslOrcaAgentsJSON: wslAgents,
+            wslOrcaWorktreesJSON: wslWorktrees,
+            wslOrcaInboxJSON: wslInbox,
+            wslOrcaWorkersJSON: wslWorkers,
+            wslOrcaLatencyMs: hasWSL ? remoteMs : nil,
+            wslOrcaUpdatedAt: hasWSL ? now : nil,
+            wslOrcaError: (hasWSL && wslAgents == nil) ? L("WSL Orca 无响应", "WSL Orca offline") : nil,
+            hasWSLEnvironment: hasWSL,
+            remoteProbes: probes,
+            remoteErrors: probeErrors,
+            remoteUpdatedAt: probeUpdated,
+            dismissed: [:],
+            now: now
+        )
+    }
+}

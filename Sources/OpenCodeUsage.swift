@@ -251,21 +251,9 @@ enum GrokUsage {
         guard let data = FileManager.default.contents(atPath: path),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return [:] }
         let session = root["sessionId"] as? String ?? (path as NSString).deletingLastPathComponent
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let plain = ISO8601DateFormatter()
-        func date(_ text: String?) -> TimeInterval? {
-            guard var text else { return nil }
-            // Nanosecond fractions are longer than ISO8601DateFormatter accepts; keep milliseconds.
-            if let dot = text.firstIndex(of: "."), let end = text[dot...].firstIndex(where: { $0 == "+" || $0 == "-" || $0 == "Z" }) {
-                let fraction = text[text.index(after: dot)..<end]
-                text = String(text[..<dot]) + "." + String(fraction.prefix(3)) + String(text[end...])
-            }
-            return (iso.date(from: text) ?? plain.date(from: text))?.timeIntervalSince1970
-        }
         var out: [String: UsageHistory.Record] = [:]
         for turn in root["turns"] as? [[String: Any]] ?? [] {
-            guard let n = (turn["turnNumber"] as? NSNumber)?.intValue, let t = date(turn["endedAt"] as? String) else { continue }
+            guard let n = (turn["turnNumber"] as? NSNumber)?.intValue, let t = Fmt.parseISODate(turn["endedAt"] as? String) else { continue }
             func count(_ key: String) -> Int64 { max(0, (turn[key] as? NSNumber)?.int64Value ?? 0) }
             let input = count("inputTokens"), output = count("outputTokens")
             guard input + output > 0 else { continue }
@@ -294,6 +282,79 @@ enum GrokUsage {
                 let path = "\(root)/\(dir)/\(sub)/usage.json"
                 if fm.fileExists(atPath: path) { out.append(path) }
             }
+        }
+        return out
+    }
+}
+
+/// Antigravity (GUI + CLI) writes per-step telemetry to `<brain>/<convId>/.system_generated/logs/transcript.jsonl`.
+/// Each model step carries `created_at`, `model`, `input_tokens`, `cache_read_tokens`, and `output_tokens`.
+enum AgyUsage {
+    private static let inputMarker = Data("\"input_tokens\"".utf8)
+    private static let outputMarker = Data("\"output_tokens\"".utf8)
+
+    static func files(home: String) -> [String] {
+        let fm = FileManager.default
+        var out: [String] = []
+        for sub in [".gemini/antigravity/brain", ".gemini/antigravity-cli/brain"] {
+            let root = "\(home)/\(sub)"
+            guard let dirs = try? fm.contentsOfDirectory(atPath: root) else { continue }
+            for convId in dirs {
+                let path = "\(root)/\(convId)/.system_generated/logs/transcript.jsonl"
+                let url = URL(fileURLWithPath: path)
+                guard fm.fileExists(atPath: path),
+                      let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                      values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+                out.append(path)
+            }
+        }
+        return out.sorted()
+    }
+
+    static func records(path: String, source: String = "Antigravity") -> [String: UsageHistory.Record] {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe), !data.isEmpty else { return [:] }
+        let convId = URL(fileURLWithPath: path)
+            .deletingLastPathComponent() // logs
+            .deletingLastPathComponent() // .system_generated
+            .deletingLastPathComponent() // <convId>
+            .lastPathComponent
+        var out: [String: UsageHistory.Record] = [:]
+        for (lineIndex, rawLine) in data.split(separator: 0x0A, omittingEmptySubsequences: true).enumerated() {
+            let line = Data(rawLine)
+            guard line.range(of: inputMarker) != nil || line.range(of: outputMarker) != nil,
+                  let o = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
+                  let t = Fmt.parseISODate(o["created_at"] as? String) else { continue }
+            func count(_ key: String) -> Int64 {
+                guard let num = o[key] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else { return 0 }
+                return max(0, num.int64Value)
+            }
+            let input = count("input_tokens")
+            let cacheRead = count("cache_read_tokens")
+            let cacheWrite = count("cache_write_tokens")
+            let output = count("output_tokens")
+            let thinking = max(count("thinking_tokens"), count("reasoning_tokens"))
+            guard input + cacheRead + cacheWrite + output + thinking > 0 else { continue }
+            let stepIndex = (o["step_index"] as? NSNumber).flatMap {
+                CFGetTypeID($0) != CFBooleanGetTypeID() ? $0.intValue : nil
+            } ?? lineIndex
+            let id = "agy:\(convId):\(stepIndex)"
+            let rawModel = (o["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let model = rawModel.isEmpty ? "?" : rawModel
+            let totals = UsageHistory.ModelTotals(
+                ctx: input + cacheRead + cacheWrite,
+                cacheRead: cacheRead,
+                cacheWrite: cacheWrite,
+                out: output + thinking,
+                think: thinking
+            )
+            out[id] = UsageHistory.Record(
+                id: id,
+                source: source,
+                timestamp: t,
+                model: model,
+                usage: totals,
+                session: convId
+            )
         }
         return out
     }
