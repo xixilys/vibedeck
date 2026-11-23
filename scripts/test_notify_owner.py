@@ -290,3 +290,50 @@ def test_created_at_is_monotonic_per_key(env):
     a, _ = run(env, *base("--hud", "--cooldown", "0"))
     b, _ = run(env, *base("--hud", "--cooldown", "0"))
     assert b["created_at"] > a["created_at"]
+
+
+def vibedeck_hides(alert: dict, ack_root: dict) -> bool:
+    """Mirror of VibeDeck's OrcaMonitor.parseBotAlerts ack rule (version = alert_created_at, else acked_at)."""
+    for it in ack_root.get("items", []):
+        v = it.get("alert_created_at", it.get("acked_at", 0))
+        if (it.get("id") == alert["id"] or it.get("dedup_key") == alert["dedup_key"]) and v >= alert["created_at"]:
+            return True
+    return False
+
+
+def test_delayed_ack_write_binds_clicked_version_not_write_time(env):
+    """Click 「已读」 on A, resend B with --cooldown 0 before the ack reaches disk, then the ack lands late.
+
+    The ack carries A's created_at (what VibeDeck writes); B must stay visible and stay under the cooldown."""
+    a, _ = run(env, *base("--hud"))
+    a_created = a["created_at"]
+    # The owner clicked A; the ack write is delayed. Meanwhile the bot resends immediately (cooldown 0).
+    b, _ = run(env, *base("--hud", "--cooldown", "0"))
+    assert b["status"] == "sent" and b["id"] != a["id"] and b["created_at"] > a_created
+    # The delayed ack finally lands; its write time is after B was created, but it is bound to A's version.
+    write_time = b["created_at"] + 0.3
+    ack = {"version": 1, "items": [{"id": a["id"], "dedup_key": "k1", "alert_created_at": a_created,
+                                    "acked_at": write_time, "by": "vibedeck"}]}
+    (env["state"] / "hud-alerts-ack.json").write_text(json.dumps(ack))
+    item = next(it for it in alerts(env)["items"] if it["dedup_key"] == "k1")
+    assert item["id"] == b["id"]
+    assert not vibedeck_hides(item, ack), "late ack of A must not hide resend B"
+    assert vibedeck_hides({"id": a["id"], "dedup_key": "k1", "created_at": a_created}, ack), "A itself stays acked"
+    # B was never read: a normal resend inside the cooldown is still deduped against B.
+    res, _ = run(env, *base("--hud", "--cooldown", "600"))
+    assert res["status"] == "dedup_skipped" and res["last_sent_at"] == b["created_at"]
+    # Once B itself is acked (its own version), the next recurrence goes out again with a newer version.
+    ack["items"].append({"id": b["id"], "dedup_key": "k1", "alert_created_at": b["created_at"],
+                         "acked_at": write_time + 1, "by": "vibedeck"})
+    (env["state"] / "hud-alerts-ack.json").write_text(json.dumps(ack))
+    c, _ = run(env, *base("--hud", "--cooldown", "600"))
+    assert c["status"] == "sent" and c["created_at"] > b["created_at"]
+
+
+def test_legacy_ack_by_write_time_still_honoured(env):
+    """Old ack entries (no alert_created_at) keep the acked_at meaning, so existing files still lift dedup."""
+    a, _ = run(env, *base("--hud"))
+    (env["state"] / "hud-alerts-ack.json").write_text(json.dumps(
+        {"items": [{"id": a["id"], "dedup_key": "k1", "acked_at": a["created_at"] + 1}]}))
+    res, _ = run(env, *base("--hud", "--cooldown", "600"))
+    assert res["status"] == "sent"

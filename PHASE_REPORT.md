@@ -90,3 +90,30 @@ See the table below.
 
 Not touched: `/Applications/VibeDeck.app`, `~/.local/lib/orca-bot-shared/`, real QQ (the tests use a temporary outbox and a fake orca), no push.
 Still needs a person: I did not launch the GUI or look at the three light themes in the real UI. The contrast figure is estimated from the source colour values. The reviewer or the owner can check it by eye before switching `/Applications`.
+
+## Round 3 — last two concurrency items from the Codex review
+
+### P0 A delayed "已读" write could hide a resend made in the meantime
+- Before: the HUD hid the alert at once, but the ack was written on the Orca poll queue (which can sit in a 4 s poll) and stamped with the *write* time. A `--cooldown 0` resend B made in that gap got a `created_at` below the later write time, so VibeDeck hid B by `dedup_key` and the CLI treated B as read.
+- Now the ack is bound to the version the owner clicked:
+  - VibeDeck writes `alert_created_at` = the clicked alert's `created_at` (`OrcaMonitor.botAlertAckEntry`); `acked_at` stays only as an audit time. In-memory hiding was already by exact id.
+  - Both readers (`OrcaMonitor.parseBotAlertAcks`, `notify-owner ack_times`) compare against `alert_created_at`, and fall back to `acked_at` for old entries.
+  - The ack write moved to its own serial queue (`ackQueue`), so it reaches disk in milliseconds instead of waiting behind a poll. The republish still runs on the poll queue.
+- New pytest `test_delayed_ack_write_binds_clicked_version_not_write_time`: send A → resend B with `--cooldown 0` → the ack of A lands after B with a later write time → B stays visible, a normal resend is still `dedup_skipped` against B, and after B itself is acked the next one goes out. This test fails against the previous script. `test_legacy_ack_by_write_time_still_honoured` covers old ack files.
+- `--selftest` adds the same case on the Swift parser.
+
+### P1 A poll snapshot could still land after stop()
+- Each publish now takes a `PublishTicket` (seq + epoch) under `stateLock`, but only while the monitor is running and still in the poll's own run (`publishMergedSnapshot(now:epoch:)`). If it can't get a ticket, the poll does not publish and does not reschedule.
+- The main-thread apply (`applyPublished`) checks again under the lock that `started` is true and that the ticket's epoch is the current one, before comparing seq. A snapshot computed before `stop()`, or before a quick stop+start, is dropped at the last step whatever the queue timing.
+- `--selftest` adds `OrcaMonitor.runPublishGateSelfTest()`, a fixed-order test on a private instance (no polling, no orca CLI): ticket → `stop()` → apply is dropped; restart → the old ticket is still dropped and an old-run poll can't take a ticket; the new run applies while an older seq is dropped; when stopped, alert-only publishes don't publish either.
+
+### Verification (round 3)
+| Step | Command | Result |
+|---|---|---|
+| Universal build | `OUTPUT_DIR=build ./build.sh` (only writes `build/`) | `rc=0`, 0 `error:`, `lipo -archs` = `x86_64 arm64` |
+| Signature | `codesign --verify --deep --strict build/VibeDeck.app` | `rc=0`, `Signature=adhoc` |
+| CLI tests | `TMPDIR=<tmp> pytest -q -p no:cacheprovider --basetemp=<tmp>/bt scripts/test_notify_owner.py` | **26 passed** (24 old + 2 new). The delayed-ack case fails against the previous script. The legacy case passes on both by design. |
+| Binary self-test | `TMPDIR=<tmp>/tmp NOTIFY_OWNER_STATE_DIR=<tmp>/state NOTIFY_OWNER_NO_POST=1 VIBEGAUGE_HISTORY_CACHE=<tmp>/usage-daily.json build/VibeDeck.app/Contents/MacOS/VibeDeck --selftest` | `rc=0`, same final pass line, isolated state dir stays empty. This includes the late-ack parse case and `runPublishGateSelfTest`. |
+
+The publish-gate self-test was not run against the old binary (`applyPublished` / `PublishTicket` did not exist there).
+Not touched: `/Applications/VibeDeck.app`, `~/.local/lib/orca-bot-shared/`, real QQ. No push.

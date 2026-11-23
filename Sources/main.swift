@@ -675,7 +675,19 @@ if CommandLine.arguments.contains("--selftest") {
         precondition(merged.pending.first?.id == "bot:b" && merged.pending[1].id == "inbox:1", "urgent bot alerts above Orca items")
         precondition(merged.urgentBotAlerts.count == 1 && merged.orcaUrgentPending.count == 1)
         precondition(OrcaMonitor.parseBotAlerts(alertsData: Data("{bad".utf8), ackData: nil, now: now).isEmpty)
+        // 「已读」 on A, resend B (cooldown 0) lands before the delayed ack write: the ack is bound to A's created_at,
+        // so its later write time must not hide B (same dedup_key, newer version).
+        let delayed = try! JSONSerialization.data(withJSONObject: ["version": 1, "items": [
+            item("vB", "urgent", created: now - 1, dedup: "k-late")]])
+        let lateAck = try! JSONSerialization.data(withJSONObject: ["items": [
+            OrcaMonitor.botAlertAckEntry(rawID: "vA", dedupKey: "k-late", alertCreatedAt: now - 2, ackedAt: now)]])
+        precondition(OrcaMonitor.parseBotAlerts(alertsData: delayed, ackData: lateAck, now: now).contains { $0.id == "bot:vB" },
+                     "late ack write is bound to the clicked version and never hides a newer resend")
+        let onlyA = try! JSONSerialization.data(withJSONObject: ["version": 1, "items": [
+            item("vA", "urgent", created: now - 2, dedup: "k-late")]])
+        precondition(OrcaMonitor.parseBotAlerts(alertsData: onlyA, ackData: lateAck, now: now).isEmpty, "the clicked version stays acked")
     }
+    OrcaMonitor.runPublishGateSelfTest()
     FanServiceSelfTest.run()
     FanThermostatSelfTest.run()
     // 风扇：Apple Silicon 是 native float，老 Intel 是 fpe2；目标转速必须夹在硬件范围内。

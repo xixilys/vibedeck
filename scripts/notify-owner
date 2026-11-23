@@ -16,7 +16,7 @@ owner has acked it since (hud-alerts-ack.json written by VibeDeck's 「已读」
 channel succeeded counts as "sent" for dedup; a partial failure (rc 1) leaves the previous record in place, so the
 same command can be retried at once.
 Every new alert gets a fresh id and a `created_at` strictly greater than any ack / previous send of its dedup key,
-so a resend right after 「已读」 is always visible in VibeDeck (which hides by key only when acked_at >= created_at).
+so a resend right after 「已读」 is always visible in VibeDeck (which hides by key only when the ack version >= created_at).
 
 Paths (env overrides, used by the tests):
   NOTIFY_OWNER_STATE_DIR  shared dir (default ~/.local/lib/orca-bot-shared): hud-alerts.json, hud-alerts-ack.json,
@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -117,8 +118,15 @@ def ack_times(directory: Path) -> tuple[dict, dict]:
     for it in root.get("items", []) if isinstance(root.get("items"), list) else []:
         if not isinstance(it, dict):
             continue
-        at = it.get("acked_at")
-        at = float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) else 0.0
+        # VibeDeck binds an ack to the clicked alert's version (`alert_created_at`), not to when it reached disk:
+        # a resend stamped between the click and the delayed write is newer than that version, so it stays live
+        # (visible in the HUD and still under --cooldown). Legacy entries fall back to `acked_at`.
+        def num(v):
+            return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+        at = num(it.get("alert_created_at"))
+        if at is None:
+            at = num(it.get("acked_at"))
+        at = at if at is not None else 0.0
         if it.get("id"):
             ids[str(it["id"])] = max(ids.get(str(it["id"]), 0.0), at)
         if it.get("dedup_key"):

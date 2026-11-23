@@ -282,6 +282,8 @@ final class OrcaMonitor: ObservableObject {
 
     private let queue = DispatchQueue(label: "io.github.xixilys.vibedeck.orca-monitor", qos: .utility)
     private let remoteQueue = DispatchQueue(label: "io.github.xixilys.vibedeck.remote-task-monitor", qos: .utility)
+    /// 「已读」 ack writes only: never queued behind a 4 s Orca poll, so the ack is on disk within milliseconds.
+    private let ackQueue = DispatchQueue(label: "io.github.xixilys.vibedeck.bot-alert-ack", qos: .userInitiated)
     private let stateLock = NSLock()
     private var started = false
     private var polling = false
@@ -355,8 +357,8 @@ final class OrcaMonitor: ObservableObject {
         "waiting", "waiting_for_input", "needs_input", "permission", "approval", "blocked", "paused", "error"
     ]
 
-    private init() {
-        let saved = UserDefaults.standard.dictionary(forKey: Self.dismissedKey) ?? [:]
+    private init(loadDismissed: Bool = true) {
+        let saved = loadDismissed ? (UserDefaults.standard.dictionary(forKey: Self.dismissedKey) ?? [:]) : [:]
         var loaded: [String: TimeInterval] = [:]
         for (k, v) in saved {
             if let num = v as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID(), num.doubleValue.isFinite {
@@ -693,7 +695,8 @@ final class OrcaMonitor: ObservableObject {
         }
         stateLock.unlock()
 
-        let next = publishMergedSnapshot(now: now)
+        // Published only if still in the same run: a stop() (or stop+start) after the cache write drops it.
+        guard let next = publishMergedSnapshot(now: now, epoch: myEpoch) else { return }
         scheduleNextPoll(snapshot: next)
     }
 
@@ -824,7 +827,7 @@ final class OrcaMonitor: ObservableObject {
         let failureStreak = remoteCache.consecutiveFailures
         stateLock.unlock()
 
-        let next = publishMergedSnapshot(now: doneAt)
+        guard let next = publishMergedSnapshot(now: doneAt, epoch: myEpoch) else { return }
         let interval: TimeInterval = {
             if !anyRemoteOK && !taskHosts.isEmpty {
                 return failureStreak == 1 ? 30.0 : 60.0
@@ -834,11 +837,43 @@ final class OrcaMonitor: ObservableObject {
         scheduleNextRemotePoll(interval: interval)
     }
 
-    @discardableResult
-    private func publishMergedSnapshot(now: TimeInterval) -> OrcaSnapshot {
-        stateLock.lock()
+    /// Identifies one publish: `seq` orders it against other publishes / barriers, `epoch` ties it to one start..stop run.
+    struct PublishTicket: Equatable {
+        let seq: UInt64
+        let epoch: UInt64
+    }
+
+    /// Caller holds `stateLock`. nil when the monitor is stopped or `expectedEpoch` (the poll's run) is no longer current.
+    private func takePublishTicketLocked(expectedEpoch: UInt64?) -> PublishTicket? {
+        guard started, (expectedEpoch ?? epoch) == epoch else { return nil }
         publishSeq &+= 1
-        let seq = publishSeq
+        return PublishTicket(seq: publishSeq, epoch: epoch)
+    }
+
+    /// Main thread only. The last gate before UI state: re-checks the run under `stateLock` at apply time, so a
+    /// publish that was computed before stop() (or before a stop+start) never lands, whatever the queue timing.
+    @discardableResult
+    private func applyPublished(_ next: OrcaSnapshot, ticket: PublishTicket) -> Bool {
+        dispatchPrecondition(condition: .onQueue(.main))
+        stateLock.lock()
+        let live = started && ticket.epoch == epoch
+        stateLock.unlock()
+        // A publish from an older run, from older caches, or from before a dismiss / ack is dropped.
+        guard live, ticket.seq > appliedPublishSeq else { return false }
+        appliedPublishSeq = ticket.seq
+        if !snapshot.contentEquals(next) || (snapshot.updatedAt == 0 && next.updatedAt > 0) {
+            snapshot = next
+        }
+        return true
+    }
+
+    @discardableResult
+    private func publishMergedSnapshot(now: TimeInterval, epoch expectedEpoch: UInt64? = nil) -> OrcaSnapshot? {
+        stateLock.lock()
+        guard let ticket = takePublishTicketLocked(expectedEpoch: expectedEpoch) else {
+            stateLock.unlock()
+            return nil
+        }
         let lc = localCache
         let rc = remoteCache
         let dismissedCopy = dismissed
@@ -884,15 +919,41 @@ final class OrcaMonitor: ObservableObject {
         }
 
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            // A publish computed from older caches (or before a dismiss / ack) that lands late is dropped.
-            guard seq > self.appliedPublishSeq else { return }
-            self.appliedPublishSeq = seq
-            if !self.snapshot.contentEquals(next) || (self.snapshot.updatedAt == 0 && next.updatedAt > 0) {
-                self.snapshot = next
-            }
+            self?.applyPublished(next, ticket: ticket)
         }
         return next
+    }
+
+    /// `--selftest`: fixed-order regression for the publish gate on a private instance (no polling, no orca CLI).
+    /// Must run on the main thread.
+    static func runPublishGateSelfTest() {
+        let m = OrcaMonitor(loadDismissed: false)
+        var a = OrcaSnapshot(); a.updatedAt = 1
+        var b = OrcaSnapshot(); b.updatedAt = 2
+        var c = OrcaSnapshot(); c.updatedAt = 3
+        m.stateLock.lock(); m.started = true; let run1 = m.epoch; m.stateLock.unlock()
+        // 1) poll of run1 wrote its cache and took a ticket; stop() lands before the main-queue apply.
+        m.stateLock.lock(); let t1 = m.takePublishTicketLocked(expectedEpoch: run1); m.stateLock.unlock()
+        precondition(t1 != nil, "publish gate: live run gets a ticket")
+        m.stop()
+        precondition(!m.applyPublished(a, ticket: t1!) && m.snapshot.updatedAt == 0, "publish gate: no apply after stop()")
+        // 2) quick restart: the run1 ticket still must not land, and a run1 poll can no longer take a ticket.
+        m.stateLock.lock(); m.started = true; let run2 = m.epoch; m.stateLock.unlock()
+        precondition(run2 != run1)
+        precondition(!m.applyPublished(a, ticket: t1!) && m.snapshot.updatedAt == 0, "publish gate: old run dropped after restart")
+        m.stateLock.lock(); let stale = m.takePublishTicketLocked(expectedEpoch: run1); m.stateLock.unlock()
+        precondition(stale == nil, "publish gate: old-run poll cannot publish after restart")
+        // 3) new run publishes in order; an older ticket of the same run arriving late is dropped.
+        m.stateLock.lock()
+        let t2 = m.takePublishTicketLocked(expectedEpoch: run2)!
+        let t3 = m.takePublishTicketLocked(expectedEpoch: nil)!
+        m.stateLock.unlock()
+        precondition(m.applyPublished(c, ticket: t3) && m.snapshot.updatedAt == 3, "publish gate: current run applies")
+        precondition(!m.applyPublished(b, ticket: t2) && m.snapshot.updatedAt == 3, "publish gate: older seq dropped")
+        // 4) stopped monitor: alert-only publishes (no expected epoch) get no ticket either.
+        m.stop()
+        m.stateLock.lock(); let off = m.takePublishTicketLocked(expectedEpoch: nil); m.stateLock.unlock()
+        precondition(off == nil, "publish gate: nothing publishes while stopped")
     }
 
     /// Caller holds `stateLock`. Publishes that copied the caches before this point are stale.
@@ -2535,8 +2596,14 @@ extension OrcaMonitor {
               let items = root["items"] as? [[String: Any]] else { return ([:], [:]) }
         var ids: [String: TimeInterval] = [:]
         var keys: [String: TimeInterval] = [:]
+        func time(_ v: Any?) -> TimeInterval? {
+            guard let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite else { return nil }
+            return n.doubleValue
+        }
         for it in items {
-            let at = (it["acked_at"] as? NSNumber)?.doubleValue ?? 0
+            // `alert_created_at` = the version (created_at) of the alert the owner actually clicked; it, not the
+            // later write time, is what the ack covers. Legacy entries without it fall back to `acked_at`.
+            let at = time(it["alert_created_at"]) ?? time(it["acked_at"]) ?? 0
             if let id = it["id"] as? String, !id.isEmpty { ids[id] = max(ids[id] ?? 0, at) }
             if let k = it["dedup_key"] as? String, !k.isEmpty { keys[k] = max(keys[k] ?? 0, at) }
         }
@@ -2594,11 +2661,18 @@ extension OrcaMonitor {
         }
     }
 
+    /// One ack-file entry, bound to the clicked alert version (`alert_created_at`), never to the write time: a
+    /// resend with a fresh id / newer created_at that lands before this write is still shown and still deduped.
+    static func botAlertAckEntry(rawID: String, dedupKey: String, alertCreatedAt: TimeInterval, ackedAt: TimeInterval) -> [String: Any] {
+        ["id": rawID, "dedup_key": dedupKey, "alert_created_at": alertCreatedAt, "acked_at": ackedAt, "by": "vibedeck"]
+    }
+
     /// 「已读」: append to hud-alerts-ack.json (atomic replace) so both bots see the owner has read it.
     func ackBotAlert(_ item: OrcaPendingItem) {
         guard item.kind == .botAlert else { return }
         let rawID = item.id.hasPrefix("bot:") ? String(item.id.dropFirst(4)) : item.id
         let dedup = item.botAlert?.dedupKey ?? rawID
+        let version = item.botAlert?.createdAt ?? item.updatedAt
         stateLock.lock()
         let ackedAt = Date().timeIntervalSince1970
         locallyAckedBotIDs[item.id] = ackedAt
@@ -2614,14 +2688,16 @@ extension OrcaMonitor {
             updated.pending.removeAll { $0.id == item.id }
             self.snapshot = updated
         }
-        queue.async { [weak self] in
+        // Own serial queue (not `queue`, which can sit in a 4 s Orca poll): the ack reaches disk right away, and
+        // whenever it lands it only covers `version`, so a resend stamped in between is never swallowed.
+        ackQueue.async { [weak self] in
             guard let self else { return }
             let now = Date().timeIntervalSince1970
             let url = Self.botAlertsAckURL
             var root = (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
             var items = (root["items"] as? [[String: Any]]) ?? []
             items.removeAll { ($0["id"] as? String) == rawID }
-            items.append(["id": rawID, "dedup_key": dedup, "acked_at": now, "by": "vibedeck"])
+            items.append(Self.botAlertAckEntry(rawID: rawID, dedupKey: dedup, alertCreatedAt: version, ackedAt: now))
             if items.count > 200 { items = Array(items.suffix(200)) }
             root["version"] = 1
             root["updated_at"] = now
@@ -2633,8 +2709,11 @@ extension OrcaMonitor {
             } catch {
                 orcaLog.error("bot alert ack write failed: \(error.localizedDescription, privacy: .public)")
             }
-            _ = self.currentBotAlerts(now: now, force: true)
-            self.publishMergedSnapshotForAlerts()
+            self.queue.async { [weak self] in
+                guard let self else { return }
+                _ = self.currentBotAlerts(now: Date().timeIntervalSince1970, force: true)
+                self.publishMergedSnapshotForAlerts()
+            }
         }
     }
 
