@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""notify-owner — one owner-notification entry point shared by both bots (哈吉米 / 小雪).
+
+  notify-owner --from 哈吉米 --priority urgent --dedup-key dse-gate-42 --badge DSE需拍板 \
+               --title "DSE 第 42 轮需要拍板" --body "两个方案二选一，详见 item 12" --hud --qq --cc-xixi --item 12
+
+Channels
+  --hud      upsert into hud-alerts.json (VibeDeck menu bar pill + 「重要待看」) and post the distributed
+             notification `io.github.xixilys.vibedeck.alertsUpdated` so VibeDeck re-reads it at once.
+  --qq       drop a `【<from>】…` text file into the QQ bridge outbox (tmp file + rename; no credentials touched).
+  --cc-xixi  with --qq and --from ≠ xixi: also `orca orchestration send --to bot:xixi --type status`.
+  (neither --hud nor --qq given → --hud.)
+
+Dedup: the same --dedup-key inside --cooldown seconds is skipped (prints status `dedup_skipped`, rc 0) unless the
+owner has acked it since (hud-alerts-ack.json written by VibeDeck's 「已读」).
+
+Paths (env overrides, used by the tests):
+  NOTIFY_OWNER_STATE_DIR  shared dir (default ~/.local/lib/orca-bot-shared): hud-alerts.json, hud-alerts-ack.json,
+                          .notify_dedup.json, .notify.lock
+  NOTIFY_OWNER_QQ_OUTBOX  QQ outbox (default ~/.local/lib/orca-bot-qq-bridge/outbox; <state>/qq-outbox when only
+                          NOTIFY_OWNER_STATE_DIR is set, so tests never reach the live bridge)
+  NOTIFY_OWNER_ORCA_BIN   orca CLI for --cc-xixi (default: `orca` on PATH)
+  NOTIFY_OWNER_NO_POST=1  skip the distributed notification
+Output: one JSON object on stdout. rc 0 sent / dry_run / dedup_skipped, 2 bad arguments, 1 a channel failed.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+SCHEMA_VERSION = 1
+MAX_ITEMS = 20
+NOTIFICATION_NAME = "io.github.xixilys.vibedeck.alertsUpdated"
+SOURCES = {
+    "哈吉米": ("hajimi", "哈吉米"),
+    "hajimi": ("hajimi", "哈吉米"),
+    "小雪": ("xiaoxue", "小雪"),
+    "xiaoxue": ("xiaoxue", "小雪"),
+    "xixi": ("xixi", "xixi"),
+}
+
+
+def state_dir() -> Path:
+    raw = os.environ.get("NOTIFY_OWNER_STATE_DIR")
+    return Path(raw).expanduser() if raw else Path.home() / ".local/lib/orca-bot-shared"
+
+
+def qq_outbox_dir() -> Path:
+    raw = os.environ.get("NOTIFY_OWNER_QQ_OUTBOX")
+    if raw:
+        return Path(raw).expanduser()
+    if os.environ.get("NOTIFY_OWNER_STATE_DIR"):
+        return state_dir() / "qq-outbox"
+    return Path.home() / ".local/lib/orca-bot-qq-bridge/outbox"
+
+
+def read_json(path: Path, fallback):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, type(fallback)) else fallback
+    except (OSError, ValueError):
+        return fallback
+
+
+def atomic_write_text(path: Path, text: str, tmp_suffix: str = ".tmp") -> None:
+    """Write to a sibling temp file, fsync, then rename over the target (readers see old or new, never half)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", suffix=tmp_suffix, dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def atomic_write_json(path: Path, obj) -> None:
+    atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+
+
+@contextlib.contextmanager
+def writer_lock(directory: Path):
+    """Serialise writers (two bots may notify at once); readers such as VibeDeck never take it."""
+    directory.mkdir(parents=True, exist_ok=True)
+    import fcntl
+
+    with open(directory / ".notify.lock", "a+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def ack_times(directory: Path) -> tuple[dict, dict]:
+    root = read_json(directory / "hud-alerts-ack.json", {})
+    ids: dict[str, float] = {}
+    keys: dict[str, float] = {}
+    for it in root.get("items", []) if isinstance(root.get("items"), list) else []:
+        if not isinstance(it, dict):
+            continue
+        at = it.get("acked_at")
+        at = float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) else 0.0
+        if it.get("id"):
+            ids[str(it["id"])] = max(ids.get(str(it["id"]), 0.0), at)
+        if it.get("dedup_key"):
+            keys[str(it["dedup_key"])] = max(keys.get(str(it["dedup_key"]), 0.0), at)
+    return ids, keys
+
+
+def prune_alerts(items: list, now: float) -> list:
+    """Drop malformed / expired items, keep the newest MAX_ITEMS (urgent ones kept first when trimming)."""
+    live = []
+    for it in items:
+        if not isinstance(it, dict) or not it.get("id"):
+            continue
+        exp = it.get("expires_at")
+        if isinstance(exp, (int, float)) and not isinstance(exp, bool) and exp <= now:
+            continue
+        live.append(it)
+    live.sort(key=lambda it: float(it.get("created_at") or 0), reverse=True)
+    if len(live) > MAX_ITEMS:
+        urgent = [it for it in live if it.get("priority") == "urgent"]
+        normal = [it for it in live if it.get("priority") != "urgent"]
+        keep = (urgent + normal)[:MAX_ITEMS]
+        keep_ids = {id(it) for it in keep}
+        live = [it for it in live if id(it) in keep_ids]
+    return live
+
+
+def post_distributed_notification() -> bool:
+    if os.environ.get("NOTIFY_OWNER_NO_POST") == "1" or sys.platform != "darwin":
+        return False
+    try:
+        import ctypes
+
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cf.CFNotificationCenterGetDistributedCenter.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFNotificationCenterPostNotification.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool]
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        center = cf.CFNotificationCenterGetDistributedCenter()
+        name = cf.CFStringCreateWithCString(None, NOTIFICATION_NAME.encode(), 0x08000100)  # kCFStringEncodingUTF8
+        cf.CFNotificationCenterPostNotification(center, name, None, None, True)
+        cf.CFRelease(name)
+        return True
+    except Exception:  # VibeDeck still picks the file up on its next refresh via mtime
+        return False
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="notify-owner", description="Shared owner notification for 哈吉米 / 小雪.")
+    p.add_argument("--from", dest="sender", required=True, help="哈吉米 | 小雪 | xixi (hajimi / xiaoxue accepted)")
+    p.add_argument("--priority", choices=["urgent", "normal"], default="normal")
+    p.add_argument("--dedup-key", required=True)
+    p.add_argument("--cooldown", type=float, default=3600, help="seconds (default 3600)")
+    p.add_argument("--badge", default="", help="≤8 chars, e.g. DSE需拍板")
+    p.add_argument("--title", required=True)
+    p.add_argument("--body", default="")
+    p.add_argument("--hud", action="store_true")
+    p.add_argument("--qq", action="store_true")
+    p.add_argument("--cc-xixi", action="store_true")
+    p.add_argument("--bot-chat", default=None, help="bot chat id for the jump target")
+    p.add_argument("--item", default=None, help="Orca bot item number")
+    p.add_argument("--worktree", default=None, help="Orca worktree id")
+    p.add_argument("--pane-key", default=None)
+    p.add_argument("--terminal", default=None, help="Orca terminal handle")
+    p.add_argument("--environment", default=None, help="Orca environment (e.g. wsl)")
+    p.add_argument("--orca-url", default=None)
+    p.add_argument("--sticky-sec", type=float, default=45)
+    p.add_argument("--ttl", type=float, default=86400, help="seconds until the HUD item expires (default 1 day)")
+    p.add_argument("--dry-run", action="store_true", help="print the plan; write nothing, run nothing")
+    return p
+
+
+def emit(obj: dict, rc: int = 0) -> int:
+    print(json.dumps(obj, ensure_ascii=False, sort_keys=True))
+    return rc
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code or 0) if exc.code in (0, None) else 2
+    if args.sender not in SOURCES:
+        return emit({"status": "error", "error": f"unknown --from {args.sender!r}; use 哈吉米 / 小雪 / xixi"}, 2)
+    if not args.dedup_key.strip() or not args.title.strip():
+        return emit({"status": "error", "error": "--dedup-key and --title must be non-empty"}, 2)
+    if args.cooldown < 0 or args.ttl <= 0 or args.sticky_sec < 0:
+        return emit({"status": "error", "error": "--cooldown/--sticky-sec must be ≥ 0 and --ttl > 0"}, 2)
+    if not args.hud and not args.qq:
+        args.hud = True
+
+    slug, label = SOURCES[args.sender]
+    badge = args.badge.strip()[:8]
+    now = time.time()
+    sdir = state_dir()
+    dedup_path = sdir / ".notify_dedup.json"
+
+    # ---- dedup (read-only check first; re-checked under the writer lock below)
+    def dedup_hit() -> dict | None:
+        state = read_json(dedup_path, {})
+        entry = (state.get("keys") or {}).get(args.dedup_key) if isinstance(state.get("keys"), dict) else None
+        if not isinstance(entry, dict):
+            return None
+        last = float(entry.get("last_sent_at") or 0)
+        ack_ids, ack_keys = ack_times(sdir)
+        acked_at = max(ack_keys.get(args.dedup_key, 0.0), ack_ids.get(str(entry.get("alert_id") or ""), 0.0))
+        if acked_at >= last:
+            return None
+        if now - last < args.cooldown:
+            return {"last_sent_at": last, "retry_after_sec": round(args.cooldown - (now - last), 1)}
+        return None
+
+    hit = dedup_hit()
+    if hit:
+        return emit({"status": "dedup_skipped", "dedup_key": args.dedup_key, **hit})
+
+    alert_id = f"{slug}-{int(now * 1000)}-{uuid.uuid4().hex[:6]}"
+    target_kind = "orca_item" if args.item else ("worktree" if (args.worktree or args.terminal or args.pane_key) else
+                                                 ("bot_chat" if args.bot_chat else "none"))
+    target = {k: v for k, v in {
+        "kind": target_kind,
+        "bot": slug if slug != "xixi" else None,
+        "chat_id": args.bot_chat,
+        "item_id": args.item,
+        "worktree_id": args.worktree,
+        "pane_key": args.pane_key,
+        "terminal_handle": args.terminal,
+        "environment": args.environment,
+        "orca_url": args.orca_url,
+    }.items() if v not in (None, "")}
+    alert = {
+        "id": alert_id,
+        "dedup_key": args.dedup_key,
+        "source": slug,
+        "source_label": label,
+        "priority": args.priority,
+        "badge": badge,
+        "title": args.title,
+        "body": args.body,
+        "created_at": round(now, 3),
+        "expires_at": round(now + args.ttl, 3),
+        "sticky_pill_sec": args.sticky_sec,
+        "target": target,
+    }
+    qq_text = f"【{label}】" + (f"{badge} · " if badge else "") + args.title + (f"\n{args.body}" if args.body else "")
+    qq_name = f"{int(now * 1000)}-{slug}-{uuid.uuid4().hex[:6]}.txt"
+    cc_cmd = None
+    if args.cc_xixi and args.qq and slug != "xixi":
+        orca = os.environ.get("NOTIFY_OWNER_ORCA_BIN") or shutil.which("orca") or "/usr/local/bin/orca"
+        cc_cmd = [orca, "orchestration", "send", "--to", "bot:xixi", "--type", "status",
+                  "--subject", f"[{label}] " + (f"{badge} " if badge else "") + args.title,
+                  "--body", args.body or args.title]
+
+    channels = (["hud"] if args.hud else []) + (["qq"] if args.qq else []) + (["cc_xixi"] if cc_cmd else [])
+    if args.dry_run:
+        plan = {"status": "dry_run", "id": alert_id, "channels": channels, "alert": alert if args.hud else None}
+        if args.qq:
+            plan["qq"] = {"outbox": str(qq_outbox_dir()), "file": qq_name, "text": qq_text}
+        if cc_cmd:
+            plan["cc_xixi"] = {"cmd": cc_cmd}
+        return emit(plan)
+
+    result: dict = {"status": "sent", "id": alert_id, "dedup_key": args.dedup_key, "channels": channels}
+    failures: list[str] = []
+    with writer_lock(sdir):
+        hit = dedup_hit()  # another bot may have sent the same key while we waited for the lock
+        if hit:
+            return emit({"status": "dedup_skipped", "dedup_key": args.dedup_key, **hit})
+        if args.hud:
+            root = read_json(sdir / "hud-alerts.json", {})
+            items = root.get("items") if isinstance(root.get("items"), list) else []
+            items = [it for it in items if not (isinstance(it, dict) and it.get("dedup_key") == args.dedup_key)]
+            items = prune_alerts(items + [alert], now)
+            atomic_write_json(sdir / "hud-alerts.json",
+                              {"version": SCHEMA_VERSION, "updated_at": round(now, 3), "items": items})
+            result["hud_items"] = len(items)
+            result["posted"] = post_distributed_notification()
+        if args.qq:
+            try:
+                atomic_write_text(qq_outbox_dir() / qq_name, qq_text + "\n")
+                result["qq_file"] = str(qq_outbox_dir() / qq_name)
+            except OSError as exc:
+                failures.append(f"qq: {exc}")
+        if cc_cmd:
+            try:
+                proc = subprocess.run(cc_cmd, capture_output=True, text=True, timeout=20)
+                result["cc_xixi_rc"] = proc.returncode
+                if proc.returncode != 0:
+                    failures.append(f"cc_xixi rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[:200]}")
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                failures.append(f"cc_xixi: {exc}")
+        state = read_json(dedup_path, {})
+        keys = state.get("keys") if isinstance(state.get("keys"), dict) else {}
+        prev = keys.get(args.dedup_key) if isinstance(keys.get(args.dedup_key), dict) else {}
+        keys[args.dedup_key] = {"last_sent_at": round(now, 3), "alert_id": alert_id, "source": slug,
+                                "count": int(prev.get("count") or 0) + 1, "title": args.title[:120]}
+        # Forget keys idle for a week so the file stays small.
+        keys = {k: v for k, v in keys.items() if isinstance(v, dict) and now - float(v.get("last_sent_at") or 0) < 7 * 86400}
+        atomic_write_json(dedup_path, {"version": SCHEMA_VERSION, "updated_at": round(now, 3), "keys": keys})
+    if failures:
+        result["status"] = "partial"
+        result["errors"] = failures
+        return emit(result, 1)
+    return emit(result)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

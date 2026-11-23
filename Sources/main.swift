@@ -630,6 +630,44 @@ if let i = CommandLine.arguments.firstIndex(of: "--render-panel") {
 
 // `VibeDeck --selftest`：不起 UI，校验纯函数 + 打印一次完整扫描结果（档位/额度/Token 去重后数据）
 if CommandLine.arguments.contains("--selftest") {
+    // Bot alerts (hud-alerts.json v1): expiry, ack by id / dedup_key, urgent-first order, 20-item cap, sticky window.
+    do {
+        let now: TimeInterval = 1_800_000_000
+        func item(_ id: String, _ pri: String, created: TimeInterval, expires: TimeInterval? = nil, dedup: String? = nil) -> [String: Any] {
+            var d: [String: Any] = ["id": id, "dedup_key": dedup ?? id, "source": "hajimi", "source_label": "哈吉米", "priority": pri,
+                                    "badge": "DSE需拍板啊啊啊啊", "title": "T\(id)", "body": "B\(id)", "created_at": created,
+                                    "sticky_pill_sec": 45, "target": ["kind": "orca_item", "bot": "hajimi", "item_id": "7", "worktree_id": "wt-1"]]
+            if let expires { d["expires_at"] = expires }
+            return d
+        }
+        var items: [[String: Any]] = [
+            item("a", "normal", created: now - 10),
+            item("b", "urgent", created: now - 20),
+            item("gone", "urgent", created: now - 30, expires: now - 1),
+            item("acked", "urgent", created: now - 40),
+            item("ackdedup", "normal", created: now - 50, dedup: "k-dup"),
+        ]
+        for i in 0..<30 { items.append(item("n\(i)", "normal", created: now - 100 - Double(i))) }
+        let alerts = try! JSONSerialization.data(withJSONObject: ["version": 1, "updated_at": now, "items": items])
+        let ack = try! JSONSerialization.data(withJSONObject: ["version": 1, "items": [
+            ["id": "acked", "acked_at": now - 5], ["dedup_key": "k-dup", "acked_at": now - 5]]])
+        let parsed = OrcaMonitor.parseBotAlerts(alertsData: alerts, ackData: ack, now: now)
+        precondition(parsed.count == OrcaMonitor.maxBotAlerts, "bot alerts capped at 20")
+        precondition(parsed.first?.id == "bot:b" && parsed.first?.isUrgentBotAlert == true, "urgent bot alert sorts first")
+        precondition(!parsed.contains { $0.id == "bot:gone" || $0.id == "bot:acked" || $0.id == "bot:ackdedup" }, "expired / acked hidden")
+        precondition(parsed.first?.botAlert?.badge.count == 8, "badge trimmed to 8 chars")
+        precondition(parsed.first?.botAlert?.isSticky(at: now) == true && parsed.first?.botAlert?.isSticky(at: now + 60) == false)
+        precondition(parsed.first?.worktreeId == "wt-1" && parsed.first?.botAlert?.target.itemId == "7")
+        // An alert re-sent after an ack (newer created_at) shows again.
+        let ackOld = try! JSONSerialization.data(withJSONObject: ["items": [["id": "b", "acked_at": now - 500]]])
+        precondition(OrcaMonitor.parseBotAlerts(alertsData: alerts, ackData: ackOld, now: now).contains { $0.id == "bot:b" })
+        var snap = OrcaSnapshot()
+        snap.pending = [OrcaPendingItem(id: "inbox:1", kind: .inbox, title: "q", subtitle: "", preview: "", updatedAt: now)]
+        let merged = OrcaMonitor.withBotAlerts(snap, alerts: parsed, now: now)
+        precondition(merged.pending.first?.id == "bot:b" && merged.pending[1].id == "inbox:1", "urgent bot alerts above Orca items")
+        precondition(merged.urgentBotAlerts.count == 1 && merged.orcaUrgentPending.count == 1)
+        precondition(OrcaMonitor.parseBotAlerts(alertsData: Data("{bad".utf8), ackData: nil, now: now).isEmpty)
+    }
     FanServiceSelfTest.run()
     FanThermostatSelfTest.run()
     // 风扇：Apple Silicon 是 native float，老 Intel 是 fpe2；目标转速必须夹在硬件范围内。

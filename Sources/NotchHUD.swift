@@ -23,16 +23,79 @@ enum NotchStyle: String, CaseIterable, Identifiable {
 }
 
 enum NotchSurface: String, CaseIterable, Identifiable {
+    /// White paper card with dark ink: the default since the owner found the dark hub tiring to read.
+    case lightPaper
+    /// Warm off-white (eye comfort).
+    case warmPaper
+    /// Light grey mist.
+    case mistGray
+    /// Light or dark following the macOS appearance.
+    case followSystem
     case frostedGlass
     case tintedGlass
     case solidBlack
     var id: String { rawValue }
+    /// Always-light themes (followSystem depends on the current appearance; see `NotchPalette`).
+    var isLight: Bool { self == .lightPaper || self == .warmPaper || self == .mistGray }
     var label: String {
         switch self {
+        case .lightPaper: return L("白底", "Light")
+        case .warmPaper: return L("暖白护眼", "Warm")
+        case .mistGray: return L("雾白", "Mist")
+        case .followSystem: return L("跟随系统", "System")
         case .frostedGlass: return L("毛玻璃", "Frosted")
         case .tintedGlass: return L("轻透", "Translucent")
-        case .solidBlack: return L("纯黑", "Solid")
+        case .solidBlack: return L("深色", "Dark")
         }
+    }
+}
+
+/// Accent used for the hub's highlights (selected tab, links, pending blue). `.custom` reads `customAccentHex`.
+enum NotchAccent: String, CaseIterable, Identifiable {
+    case blue, teal, green, purple, orange, pink, custom
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .blue: return L("蓝", "Blue")
+        case .teal: return L("青", "Teal")
+        case .green: return L("绿", "Green")
+        case .purple: return L("紫", "Purple")
+        case .orange: return L("橙", "Orange")
+        case .pink: return L("粉", "Pink")
+        case .custom: return L("自定义", "Custom")
+        }
+    }
+    /// (light-theme ink, dark-theme ink)
+    var presetRGB: (light: (Double, Double, Double), dark: (Double, Double, Double))? {
+        switch self {
+        case .blue: return ((0.08, 0.42, 0.88), (0.38, 0.74, 1.0))
+        case .teal: return ((0.0, 0.52, 0.56), (0.30, 0.85, 0.85))
+        case .green: return ((0.06, 0.56, 0.30), (0.34, 0.86, 0.56))
+        case .purple: return ((0.46, 0.28, 0.86), (0.72, 0.58, 1.0))
+        case .orange: return ((0.86, 0.42, 0.02), (1.0, 0.64, 0.28))
+        case .pink: return ((0.84, 0.20, 0.50), (1.0, 0.52, 0.74))
+        case .custom: return nil
+        }
+    }
+}
+
+extension Color {
+    /// `#RRGGBB` / `RRGGBB` → sRGB colour; nil for anything else.
+    init?(notchHex raw: String) {
+        let hex = raw.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "#", with: "")
+        guard hex.count == 6, let v = UInt32(hex, radix: 16) else { return nil }
+        self = Color(.sRGB, red: Double((v >> 16) & 0xFF) / 255, green: Double((v >> 8) & 0xFF) / 255, blue: Double(v & 0xFF) / 255, opacity: 1)
+    }
+
+    var notchHex: String {
+        guard let ns = NSColor(self).usingColorSpace(.sRGB) else { return "" }
+        let r = Int(round(ns.redComponent * 255)), g = Int(round(ns.greenComponent * 255)), b = Int(round(ns.blueComponent * 255))
+        return String(format: "#%02X%02X%02X", max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b)))
+    }
+
+    var notchLuminance: Double {
+        guard let ns = NSColor(self).usingColorSpace(.sRGB) else { return 0 }
+        return Double(0.2126 * ns.redComponent + 0.7152 * ns.greenComponent + 0.0722 * ns.blueComponent)
     }
 }
 
@@ -257,7 +320,8 @@ final class NotchConfig: ObservableObject {
     private enum Keys {
         static let enabled = "vg.notch.enabled"
         static let style = "vg.notch.style"
-        static let surface = "vg.notch.surface"
+        // v2: the default moved to `.lightPaper`; the old key (often `tintedGlass`) is deliberately not read any more.
+        static let surface = "vg.notch.surface.v2"
         static let idleOpacity = "vg.notch.idleOpacity"
         static let displayMode = "vg.notch.displayMode"
         static let hoverExpand = "vg.notch.hoverExpand"
@@ -277,6 +341,11 @@ final class NotchConfig: ObservableObject {
         static let drawerKeyCode = "vg.notch.drawerKeyCode"
         static let drawerModifiers = "vg.notch.drawerModifiers"
         static let mergeMenuBarIcon = "vg.notch.mergeMenuBarIcon"
+        static let accent = "vg.notch.accent"
+        static let customAccentHex = "vg.notch.customAccentHex"
+        static let customBackgroundHex = "vg.notch.customBackgroundHex"
+        static let panelOpacity = "vg.notch.panelOpacity"
+        static let textContrast = "vg.notch.textContrast"
     }
 
     private let defaults: UserDefaults
@@ -311,6 +380,14 @@ final class NotchConfig: ObservableObject {
         }
     }
     @Published var mergeMenuBarIcon: Bool { didSet { defaults.set(mergeMenuBarIcon, forKey: Keys.mergeMenuBarIcon) } }
+    @Published var accent: NotchAccent { didSet { defaults.set(accent.rawValue, forKey: Keys.accent) } }
+    @Published var customAccentHex: String { didSet { defaults.set(customAccentHex, forKey: Keys.customAccentHex) } }
+    /// Empty = use the theme's own background.
+    @Published var customBackgroundHex: String { didSet { defaults.set(customBackgroundHex, forKey: Keys.customBackgroundHex) } }
+    /// Expanded hub opacity (1 = fully opaque so terminal text never bleeds through).
+    @Published var panelOpacity: Double { didSet { defaults.set(panelOpacity, forKey: Keys.panelOpacity) } }
+    /// Text contrast multiplier for secondary ink (1 = default).
+    @Published var textContrast: Double { didSet { defaults.set(textContrast, forKey: Keys.textContrast) } }
 
     var shouldHideStandaloneDogIcon: Bool {
         NotchGeometry.shouldHideStandaloneDogIcon(enabled: enabled, style: style, mergeMenuBarIcon: mergeMenuBarIcon)
@@ -336,7 +413,7 @@ final class NotchConfig: ObservableObject {
         }
         self.enabled = boolDefault(Keys.enabled, true)
         self.style = NotchStyle(rawValue: defaults.string(forKey: Keys.style) ?? "") ?? .menuBar
-        self.surface = NotchSurface(rawValue: defaults.string(forKey: Keys.surface) ?? "") ?? .frostedGlass
+        self.surface = NotchSurface(rawValue: defaults.string(forKey: Keys.surface) ?? "") ?? .lightPaper
         self.idleOpacity = doubleDefault(Keys.idleOpacity, 0.78, 0.35...1.0)
         self.displayMode = NotchDisplayMode(rawValue: defaults.string(forKey: Keys.displayMode) ?? "") ?? .always
         self.hoverExpand = NotchHoverExpand(rawValue: defaults.string(forKey: Keys.hoverExpand) ?? "") ?? .fast
@@ -354,6 +431,92 @@ final class NotchConfig: ObservableObject {
         self.switchHotkey = hotkeyDefault(Keys.switchKeyCode, Keys.switchModifiers, .defaultSwitch)
         self.drawerHotkey = hotkeyDefault(Keys.drawerKeyCode, Keys.drawerModifiers, .defaultDrawer)
         self.mergeMenuBarIcon = boolDefault(Keys.mergeMenuBarIcon, true)
+        self.accent = NotchAccent(rawValue: defaults.string(forKey: Keys.accent) ?? "") ?? .blue
+        self.customAccentHex = defaults.string(forKey: Keys.customAccentHex) ?? "#1A6BE0"
+        self.customBackgroundHex = defaults.string(forKey: Keys.customBackgroundHex) ?? ""
+        self.panelOpacity = doubleDefault(Keys.panelOpacity, 1.0, 0.80...1.0)
+        self.textContrast = doubleDefault(Keys.textContrast, 1.0, 0.8...1.3)
+    }
+}
+
+// MARK: - Hub Palette (light paper default, dark surfaces optional)
+
+/// Ink / fill tokens for the hub and pill so every surface keeps readable contrast.
+struct NotchPalette {
+    let isLight: Bool
+    let surface: NotchSurface
+    private let customBackground: Color?
+    private let accentColor: Color
+    private let opacity: Double
+    private let contrast: Double
+
+    init(config: NotchConfig, scheme: ColorScheme) {
+        surface = config.surface
+        customBackground = config.customBackgroundHex.isEmpty ? nil : Color(notchHex: config.customBackgroundHex)
+        if let bg = customBackground {
+            isLight = bg.notchLuminance > 0.5
+        } else {
+            isLight = config.surface.isLight || (config.surface == .followSystem && scheme == .light)
+        }
+        opacity = config.panelOpacity
+        contrast = config.textContrast
+        let light = isLight
+        if let rgb = config.accent.presetRGB {
+            let c = light ? rgb.light : rgb.dark
+            accentColor = Color(red: c.0, green: c.1, blue: c.2)
+        } else {
+            accentColor = Color(notchHex: config.customAccentHex) ?? Color(red: 0.08, green: 0.42, blue: 0.88)
+        }
+    }
+
+    /// Theme background before opacity (also the light pill's fill).
+    var baseColor: Color {
+        if let customBackground { return customBackground }
+        switch surface {
+        case .warmPaper: return Color(red: 0.988, green: 0.968, blue: 0.930)
+        case .mistGray: return Color(red: 0.925, green: 0.935, blue: 0.948)
+        case .lightPaper: return Color(red: 0.975, green: 0.978, blue: 0.985)
+        default: return isLight ? Color(red: 0.975, green: 0.978, blue: 0.985) : Color(red: 0.045, green: 0.048, blue: 0.06)
+        }
+    }
+    /// Panel base (opaque by default so terminal text never bleeds through the numbers).
+    var panelBase: Color { baseColor.opacity(opacity) }
+    var card: Color {
+        guard isLight else { return Color.white.opacity(0.05) }
+        switch surface {
+        case .warmPaper where customBackground == nil: return Color(red: 1.0, green: 0.992, blue: 0.975)
+        case .mistGray where customBackground == nil: return Color.white.opacity(0.86)
+        default: return Color.white.opacity(customBackground == nil ? 1 : 0.7)
+        }
+    }
+    var cardStroke: Color { isLight ? Color.black.opacity(0.07) : Color.white.opacity(0.06) }
+    var panelStroke: Color { isLight ? Color.black.opacity(0.12) : Color.white.opacity(0.12) }
+    /// `ink(0.95)` = primary text, `ink(0.55)` = secondary, `ink(0.08)` = subtle fill; scaled by text contrast.
+    func ink(_ o: Double) -> Color {
+        let v = min(1, o * contrast)
+        return isLight ? Color(red: 0.08, green: 0.09, blue: 0.11).opacity(min(1, v * 1.02)) : Color.white.opacity(v)
+    }
+    var accent: Color { accentColor }
+    var green: Color { isLight ? Color(red: 0.06, green: 0.58, blue: 0.30) : Color(red: 0.30, green: 0.86, blue: 0.56) }
+    var orange: Color { isLight ? Color(red: 0.86, green: 0.42, blue: 0.02) : .orange }
+    var red: Color { isLight ? Color(red: 0.82, green: 0.16, blue: 0.16) : Color(red: 1.0, green: 0.40, blue: 0.38) }
+    var blue: Color { accentColor }
+    var cyan: Color { isLight ? Color(red: 0.02, green: 0.50, blue: 0.72) : Color(red: 0.44, green: 0.88, blue: 0.99) }
+    /// Amber/red used for urgent bot alerts (pill badge, 「重要待看」 strip).
+    var alert: Color { isLight ? Color(red: 0.90, green: 0.30, blue: 0.06) : Color(red: 1.0, green: 0.52, blue: 0.20) }
+
+    /// Bright accents tuned for the dark hub get darkened on white so they keep text-level contrast.
+    func tone(_ c: Color) -> Color {
+        guard isLight, let ns = NSColor(c).usingColorSpace(.sRGB) else { return c }
+        let k: CGFloat = 0.66
+        return Color(.sRGB, red: Double(ns.redComponent * k), green: Double(ns.greenComponent * k), blue: Double(ns.blueComponent * k), opacity: Double(ns.alphaComponent))
+    }
+
+    func quota(_ pct: Int?) -> Color {
+        guard let pct else { return ink(0.45) }
+        if pct >= 40 { return green }
+        if pct >= 15 { return orange }
+        return red
     }
 }
 
@@ -1037,10 +1200,25 @@ private final class MenuBarHoverProxy: NSResponder {
 
 // MARK: - HUD State & Controller
 
+/// High-frequency CPU / memory / disk readings live apart from `NotchHUDState`, so a 1 Hz CPU tick only re-renders
+/// the small vitals footer and never the menu bar pill or the whole hub tree.
+final class NotchVitalsStore: ObservableObject {
+    @Published var vitals = NotchSystemVitals()
+}
+
+/// What the menu bar pill shows for the newest unread urgent bot alert.
+struct NotchPillAlert: Equatable {
+    var id: String
+    var badge: String
+    var sourceLabel: String
+    /// Badge text is shown inside the pill until `sticky_pill_sec` runs out, then it shrinks back to the bell count.
+    var showsBadge: Bool
+}
+
 final class NotchHUDState: ObservableObject {
     @Published var orca = OrcaSnapshot()
     @Published var quota = NotchQuotaSummary()
-    @Published var vitals = NotchSystemVitals()
+    @Published var pillAlert: NotchPillAlert? = nil
     @Published var placements: [UInt32: NotchGeometry.Placement] = [:]
     @Published var panelExpandedScreenID: UInt32? = nil
     @Published var visualExpandedScreenID: UInt32? = nil
@@ -1061,6 +1239,10 @@ final class NotchHUDController: NSObject {
     private static let statusAutosaveName = "VibeDeckNotchHUD"
 
     private let state = NotchHUDState()
+    private let vitalsStore = NotchVitalsStore()
+    private var deferredRefreshWork: DispatchWorkItem?
+    private var pillAlertWork: DispatchWorkItem?
+    private var prewarmWork: DispatchWorkItem?
     private var panels: [UInt32: (panel: NotchPanel, host: NSHostingView<NotchPillContainerView>)] = [:]
     private var menuBarStatusItem: NSStatusItem?
     private var menuBarHost: PassThroughHostingView<MenuBarPillView>?
@@ -1110,12 +1292,19 @@ final class NotchHUDController: NSObject {
             MainlineWindowController.shared.show()
         }
 
+        // `notify-owner --hud` rewrites hud-alerts.json and posts this: re-read at once (no polling needed).
+        DistributedNotificationCenter.default().addObserver(forName: OrcaMonitor.botAlertsUpdatedNotification,
+                                                            object: nil, queue: .main) { _ in
+            OrcaMonitor.shared.reloadBotAlertsNow()
+        }
+
         let cfg = NotchConfig.shared
 
         OrcaMonitor.shared.$snapshot
             .receive(on: DispatchQueue.main)
             .sink { [weak self] snap in
                 self?.state.orca = snap
+                self?.syncPillAlert()
                 self?.reconcileAllPanels()
             }
             .store(in: &cancellables)
@@ -1139,8 +1328,8 @@ final class NotchHUDController: NSObject {
             .sink { [weak self] cpu in
                 guard let self else { return }
                 let pct = max(0, min(100, Int(round(cpu * 100))))
-                if self.state.vitals.cpuPct != pct {
-                    self.state.vitals.cpuPct = pct
+                if self.vitalsStore.vitals.cpuPct != pct {
+                    self.vitalsStore.vitals.cpuPct = pct
                 }
             }
             .store(in: &cancellables)
@@ -1176,6 +1365,86 @@ final class NotchHUDController: NSObject {
         registerHotkeys()
         rebuildQuotaSummary()
         reconcileAllPanels()
+        OrcaMonitor.shared.reloadBotAlertsNow()
+
+        // Build the hub's view tree once, invisibly, so the first hover doesn't pay a ~300-500 ms cold build.
+        let warm = DispatchWorkItem { [weak self] in self?.prewarmPanel() }
+        prewarmWork = warm
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: warm)
+    }
+
+    /// Silent pre-build of the main screen's panel: alpha 0, mouse-transparent, one layout pass, then ordered out.
+    private func prewarmPanel() {
+        prewarmWork = nil
+        let cfg = NotchConfig.shared
+        guard cfg.enabled, state.panelExpandedScreenID == nil else { return }
+        let screen = menuBarStatusItem?.button?.window?.screen ?? NSScreen.main ?? NotchGeometry.sortedScreens().first
+        guard let screen else { return }
+        let sid = NotchGeometry.screenID(for: screen)
+        guard panels[sid] == nil else { return }
+        let placement: NotchGeometry.Placement
+        if cfg.style == .menuBar {
+            placement = NotchGeometry.computeMenuBarDropdown(
+                screenFrame: screen.frame,
+                visibleMaxY: screen.visibleFrame.maxY,
+                anchorRect: anchorRect(for: screen),
+                verticalGap: CGFloat(cfg.verticalGap),
+                expandedSize: NSSize(width: 680, height: 400)
+            )
+            state.placements[sid] = placement
+        } else {
+            guard let existing = state.placements[sid] else { return }
+            placement = existing
+        }
+        let pair = ensureFloatingPanel(for: sid, placement: placement, config: cfg)
+        guard cfg.style == .menuBar else { return }
+        pair.panel.alphaValue = 0
+        pair.panel.ignoresMouseEvents = true
+        pair.panel.orderFrontRegardless()
+        pair.host.layoutSubtreeIfNeeded()
+        pair.panel.displayIfNeeded()
+        DispatchQueue.main.async { [weak self] in
+            pair.panel.alphaValue = 1
+            pair.panel.ignoresMouseEvents = false
+            guard let self, self.state.panelExpandedScreenID != sid else { return }
+            pair.panel.orderOut(nil)
+        }
+    }
+
+    /// Pill badge for the newest unread urgent bot alert; schedules its own shrink-back when `sticky_pill_sec` ends.
+    private func syncPillAlert() {
+        pillAlertWork?.cancel()
+        pillAlertWork = nil
+        let now = Date().timeIntervalSince1970
+        let next: NotchPillAlert? = state.orca.urgentBotAlerts.first.flatMap { item in
+            guard let info = item.botAlert else { return nil }
+            return NotchPillAlert(id: item.id, badge: info.badge, sourceLabel: info.sourceLabel, showsBadge: info.isSticky(at: now))
+        }
+        if state.pillAlert != next {
+            withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
+                state.pillAlert = next
+            }
+            reconcileAllPanels()
+        }
+        // Wake exactly when the earliest still-sticky badge (or the earliest expiry) is due.
+        var wakeAt: TimeInterval?
+        for item in state.orca.pending where item.kind == .botAlert {
+            guard let info = item.botAlert else { continue }
+            let candidates = [info.isSticky(at: now) ? info.createdAt + info.stickyPillSec : nil, info.expiresAt].compactMap { $0 }
+            for c in candidates where c > now { wakeAt = min(wakeAt ?? c, c) }
+        }
+        if let wakeAt {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.pillAlertWork = nil
+                if self.state.orca.pending.contains(where: { ($0.botAlert?.expiresAt ?? .infinity) <= Date().timeIntervalSince1970 }) {
+                    OrcaMonitor.shared.reloadBotAlertsNow()
+                }
+                self.syncPillAlert()
+            }
+            pillAlertWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.2, wakeAt - now + 0.05), execute: work)
+        }
     }
 
     func stop() {
@@ -1190,6 +1459,9 @@ final class NotchHUDController: NSObject {
         hoverCollapseWork?.cancel()
         panelShrinkWork?.cancel()
         toastClearWork?.cancel()
+        deferredRefreshWork?.cancel()
+        pillAlertWork?.cancel()
+        prewarmWork?.cancel()
         if let obs = screenObserver { NotificationCenter.default.removeObserver(obs); screenObserver = nil }
         if let obs = activeSpaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(obs); activeSpaceObserver = nil }
         for (_, pair) in panels { pair.panel.close() }
@@ -1201,12 +1473,12 @@ final class NotchHUDController: NSObject {
     func update(report: ScanReport) {
         latestReport = report
         let nextVitals = NotchSystemVitals(
-            cpuPct: state.vitals.cpuPct ?? SystemMonitor.shared.latest.cpu.map { max(0, min(100, Int(round($0 * 100)))) },
+            cpuPct: vitalsStore.vitals.cpuPct ?? SystemMonitor.shared.latest.cpu.map { max(0, min(100, Int(round($0 * 100)))) },
             freeMemPct: report.freePercentage,
             diskFreeGB: report.diskFreeGB
         )
-        if state.vitals != nextVitals {
-            state.vitals = nextVitals
+        if vitalsStore.vitals != nextVitals {
+            vitalsStore.vitals = nextVitals
         }
         rebuildQuotaSummary()
     }
@@ -1358,6 +1630,11 @@ final class NotchHUDController: NSObject {
             }
         }
         if cfg.showPending { w += 32 }
+        if let alert = state.pillAlert, alert.showsBadge {
+            let font = NSFont.systemFont(ofSize: 10.5, weight: .bold)
+            let textW = (alert.badge as NSString).size(withAttributes: [.font: font]).width
+            w += ceil(textW) + 30
+        }
         let hasLeft = cfg.showRunning || cfg.showPending
         let hasRight = cfg.showQuota || (cfg.showPoolDots && !state.quota.pools.isEmpty) || cfg.showTokens
         if hasLeft && hasRight { w += 9 }
@@ -1372,7 +1649,7 @@ final class NotchHUDController: NSObject {
         if hasToast {
             w = max(w, 164)
         }
-        return ceil(w)
+        return ceil(min(w, 320))
     }
 
     private func ensureMenuBarStatusItem(hasToast: Bool) {
@@ -1530,9 +1807,17 @@ final class NotchHUDController: NSObject {
             for screen in NSScreen.screens {
                 guard screen.frame.contains(mouse),
                       mouse.y >= screen.frame.maxY - 40 else { continue }
-                if let rect = self.anchorRect(for: screen), rect.insetBy(dx: -4, dy: -4).contains(mouse) {
-                    hitScreen = screen
-                    break
+                if let rect = self.anchorRect(for: screen) {
+                    var hit = rect.insetBy(dx: -4, dy: -4)
+                    // Bridge the gap down to an open dropdown so crossing it never reads as "left the pill".
+                    let sid = NotchGeometry.screenID(for: screen)
+                    if self.state.visualExpandedScreenID == sid, let panelFrame = self.panels[sid]?.panel.frame {
+                        hit = hit.union(NSRect(x: rect.minX - 4, y: panelFrame.maxY - 2, width: rect.width + 8, height: max(0, rect.minY - panelFrame.maxY) + 4))
+                    }
+                    if hit.contains(mouse) {
+                        hitScreen = screen
+                        break
+                    }
                 }
             }
             let hitSID = hitScreen.map { NotchGeometry.screenID(for: $0) }
@@ -1634,9 +1919,14 @@ final class NotchHUDController: NSObject {
                 self?.collapseDrawer()
                 self?.openDashboardAction?()
             },
-            onFocusDone: { [weak self] in self?.collapseDrawer() }
+            onFocusDone: { [weak self] in self?.collapseDrawer() },
+            onActionToast: { [weak self] text in self?.showToast(text, on: screenID) },
+            vitals: vitalsStore
         )
         let host = NSHostingView(rootView: root)
+        // The panel frame is driven by `reconcileAllPanels`; don't let SwiftUI re-measure the 680x400 tree for
+        // intrinsic size / min-max constraints on every state change (that showed up as dropped frames on hover).
+        host.sizingOptions = []
         host.frame = NSRect(origin: .zero, size: placement.frame.size)
         panel.contentView = host
         let created = (panel, host)
@@ -1825,18 +2115,43 @@ final class NotchHUDController: NSObject {
             activeMenuBarAnchorRect = anchorRect(for: targetScreen)
         }
         state.panelExpandedScreenID = screenID
-        OrcaMonitor.shared.refreshNow(includeRemote: false)
-        OrcaMonitor.shared.refreshRemoteIfStale(minInterval: 10.0)
         installDismissMonitors()
         reconcileAllPanels()
 
+        // Commit the collapsed first frame before animating, so the spring starts from a drawn state instead of
+        // "stall half a beat, then pop". This is the only expand animation (the views no longer add their own).
+        if let pair = panels[screenID] {
+            pair.host.layoutSubtreeIfNeeded()
+            pair.panel.displayIfNeeded()
+        }
+        CATransaction.flush()
         DispatchQueue.main.async { [weak self] in
             guard let self, self.state.panelExpandedScreenID == screenID else { return }
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+            withAnimation(Self.expandAnimation) {
                 self.state.visualExpandedScreenID = screenID
             }
         }
+
+        // Orca CLI refresh spawns subprocesses and republishes the snapshot; run it after the animation lands
+        // (cancelled if the drawer closes first) so the spring is never interrupted mid-flight.
+        deferredRefreshWork?.cancel()
+        let refresh = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.deferredRefreshWork = nil
+            guard self.state.panelExpandedScreenID == screenID else { return }
+            OrcaMonitor.shared.refreshNow(includeRemote: false)
+            OrcaMonitor.shared.refreshRemoteIfStale(minInterval: 10.0)
+            if NotchConfig.shared.style == .menuBar, let pair = self.panels[screenID] {
+                pair.panel.hasShadow = true
+                pair.panel.invalidateShadow()
+            }
+        }
+        deferredRefreshWork = refresh
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.38, execute: refresh)
     }
+
+    static let expandAnimation = Animation.spring(response: 0.32, dampingFraction: 0.86)
+    static let collapseAnimation = Animation.spring(response: 0.24, dampingFraction: 0.90)
 
     func collapseDrawer() {
         HotkeyRecorderSession.shared.cancel()
@@ -1847,8 +2162,12 @@ final class NotchHUDController: NSObject {
         state.pinnedScreenID = nil
         state.activeReplyOpen = false
         removeDismissMonitors()
+        deferredRefreshWork?.cancel()
+        deferredRefreshWork = nil
+        // The native window shadow is computed from a still frame; drop it while the content fades out.
+        for (_, pair) in panels where pair.panel.hasShadow { pair.panel.hasShadow = false }
 
-        withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+        withAnimation(Self.collapseAnimation) {
             state.visualExpandedScreenID = nil
         }
 
@@ -1863,6 +2182,9 @@ final class NotchHUDController: NSObject {
     }
 
     private func collapseDrawerImmediate() {
+        deferredRefreshWork?.cancel()
+        deferredRefreshWork = nil
+        for (_, pair) in panels where pair.panel.hasShadow { pair.panel.hasShadow = false }
         hoverExpandWork?.cancel()
         hoverExpandWork = nil
         hoverCollapseWork?.cancel()
@@ -2027,7 +2349,8 @@ final class NotchHUDController: NSObject {
                     self.collapseDrawer()
                 }
                 hoverCollapseWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.36, execute: work)
+                // Grace period so a slightly-off diagonal move from the pill into the dropdown doesn't close it.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.42, execute: work)
             }
         }
     }
@@ -2076,9 +2399,21 @@ private struct MenuBarPillView: View {
         state.hoveredScreenID != nil || state.visualExpandedScreenID != nil
     }
 
+    private var palette: NotchPalette { NotchPalette(config: config, scheme: colorScheme) }
+
     private var isDarkChrome: Bool {
-        config.surface != .frostedGlass || colorScheme == .dark
+        switch config.surface {
+        case .frostedGlass: return colorScheme == .dark
+        case .tintedGlass, .solidBlack: return true
+        case .lightPaper, .warmPaper, .mistGray, .followSystem: return !palette.isLight
+        }
     }
+
+    private var alertInk: Color {
+        isDarkChrome ? Color(red: 1.0, green: 0.52, blue: 0.20) : Color(red: 0.90, green: 0.30, blue: 0.06)
+    }
+
+    private var hasUrgentBotAlert: Bool { !state.orca.urgentBotAlerts.isEmpty }
 
     private var activeToast: String? {
         state.toastByScreen.values.first
@@ -2089,6 +2424,7 @@ private struct MenuBarPillView: View {
     }
 
     private var accentColor: Color {
+        if hasUrgentBotAlert { return alertInk }
         if state.orca.urgentCount > 0 { return isDarkChrome ? .orange : Color(red: 0.88, green: 0.45, blue: 0.05) }
         if state.orca.blockedTaskCount > 0 { return isDarkChrome ? Color(red: 1.0, green: 0.42, blue: 0.35) : Color(red: 0.84, green: 0.18, blue: 0.18) }
         if state.orca.pendingCount > 0 { return isDarkChrome ? Color(red: 0.36, green: 0.72, blue: 1.0) : Color(red: 0.08, green: 0.44, blue: 0.90) }
@@ -2142,6 +2478,9 @@ private struct MenuBarPillView: View {
     @ViewBuilder
     private var pillFill: some View {
         switch config.surface {
+        case .lightPaper, .warmPaper, .mistGray, .followSystem:
+            Capsule()
+                .fill(palette.baseColor.opacity(isHoveredOrExpanded ? 0.99 : max(0.88, config.idleOpacity)))
         case .frostedGlass:
             if colorScheme == .dark {
                 Capsule()
@@ -2167,10 +2506,10 @@ private struct MenuBarPillView: View {
     }
 
     var body: some View {
+        // Hover / expand changes already arrive inside the controller's `withAnimation`; no second spring here.
         pillCapsule
             .padding(.horizontal, 3)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .animation(.spring(response: 0.26, dampingFraction: 0.72), value: isHoveredOrExpanded)
     }
 
     private var pillCapsule: some View {
@@ -2184,6 +2523,18 @@ private struct MenuBarPillView: View {
                     .foregroundStyle(primaryInk)
                     .lineLimit(1)
             } else {
+                if let alert = state.pillAlert, alert.showsBadge {
+                    // 一抬头直显: unread urgent bot alert shows its short badge right in the menu bar.
+                    HStack(spacing: 4) {
+                        NotchBreathingDot(color: alertInk)
+                        Text("⚡ " + alert.badge)
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundStyle(alertInk)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                    .transition(.opacity.combined(with: .scale(scale: 0.85, anchor: .leading)))
+                }
                 if config.showRunning {
                     HStack(spacing: 3.5) {
                         Circle()
@@ -2207,7 +2558,7 @@ private struct MenuBarPillView: View {
 
                 if config.showPending {
                     let count = state.orca.pendingCount
-                    let tint: Color = count == 0 ? mutedInk : (state.orca.urgentCount > 0 ? (isDarkChrome ? .orange : Color(red: 0.88, green: 0.45, blue: 0.05)) : pendingBlue)
+                    let tint: Color = count == 0 ? mutedInk : (hasUrgentBotAlert ? alertInk : (state.orca.urgentCount > 0 ? (isDarkChrome ? .orange : Color(red: 0.88, green: 0.45, blue: 0.05)) : pendingBlue))
                     HStack(spacing: 2.5) {
                         Image(systemName: count > 0 ? "bell.badge.fill" : "checkmark.circle")
                             .font(.system(size: 9.5, weight: .semibold))
@@ -2285,6 +2636,40 @@ private struct MenuBarPillView: View {
     }
 }
 
+/// Soft pulsing dot for an unread urgent bot alert (only mounted while the badge is sticky, ≤ sticky_pill_sec).
+private struct NotchBreathingDot: View {
+    let color: Color
+    @State private var pulse = false
+
+    var body: some View {
+        ZStack {
+            Circle().fill(color.opacity(0.35)).frame(width: 10, height: 10).scaleEffect(pulse ? 1.0 : 0.55).opacity(pulse ? 0 : 0.9)
+            Circle().fill(color).frame(width: 6, height: 6)
+        }
+        .frame(width: 10, height: 10)
+        .onAppear {
+            withAnimation(.easeOut(duration: 1.1).repeatForever(autoreverses: false)) { pulse = true }
+        }
+    }
+}
+
+/// CPU / memory / disk line in the hub; the only view that observes `NotchVitalsStore`.
+private struct NotchVitalsFooter: View {
+    @ObservedObject var store: NotchVitalsStore
+    let palette: NotchPalette
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Text("Mac").foregroundStyle(palette.ink(0.45))
+            Text("CPU " + (store.vitals.cpuPct.map { "\($0)%" } ?? "—"))
+            Text("·").foregroundStyle(palette.ink(0.3))
+            Text(L("余\(store.vitals.freeMemPct)%", "Mem\(store.vitals.freeMemPct)%"))
+            Text("·").foregroundStyle(palette.ink(0.3))
+            Text(String(format: "%.0fG", store.vitals.diskFreeGB))
+        }
+    }
+}
+
 private struct NotchPillContainerView: View {
     let screenID: UInt32
     @ObservedObject var state: NotchHUDState
@@ -2296,6 +2681,9 @@ private struct NotchPillContainerView: View {
     let onSwitchScreen: (Int) -> Void
     let onOpenDashboard: () -> Void
     let onFocusDone: () -> Void
+    let onActionToast: (String) -> Void
+    /// Not observed here: only `NotchVitalsFooter` subscribes, so CPU ticks don't diff the whole hub.
+    let vitals: NotchVitalsStore
 
     @State private var replyingMessageId: String? = nil
     @State private var replyText: String = ""
@@ -2323,6 +2711,8 @@ private struct NotchPillContainerView: View {
         )
     }
 
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: NotchPalette { NotchPalette(config: config, scheme: colorScheme) }
     private var isVisuallyExpanded: Bool { state.visualExpandedScreenID == screenID }
     private var isHovered: Bool { state.hoveredScreenID == screenID }
     private var isPinned: Bool { state.pinnedScreenID == screenID }
@@ -2361,30 +2751,28 @@ private struct NotchPillContainerView: View {
 
     var body: some View {
         if config.style == .menuBar {
+            // One opaque static base + the hub. No SwiftUI `.shadow` over the live 680x400 tree (it was re-rasterised
+            // off-screen every animation frame); the panel's native window shadow is switched on once expanded.
+            // The only animation is the controller's `withAnimation` around `visualExpandedScreenID`.
             ZStack(alignment: .top) {
                 ZStack(alignment: .top) {
-                    surfaceBackground
+                    palette.panelBase
                     expandedHub
                 }
                 .frame(width: placement.expandedWidth, height: placement.expandedHeight)
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .strokeBorder(
-                            LinearGradient(
-                                colors: [
-                                    accentColor.opacity(0.42),
-                                    Color.white.opacity(0.12)
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
+                            palette.isLight
+                                ? AnyShapeStyle(palette.panelStroke)
+                                : AnyShapeStyle(LinearGradient(colors: [accentColor.opacity(0.42), Color.white.opacity(0.12)],
+                                                               startPoint: .top, endPoint: .bottom)),
                             lineWidth: 0.75
                         )
                 )
-                .shadow(color: .black.opacity(0.40), radius: 18, y: 8)
                 .scaleEffect(
-                    isVisuallyExpanded ? 1.0 : 0.92,
+                    isVisuallyExpanded ? 1.0 : 0.94,
                     anchor: UnitPoint(x: state.menuBarAnchorFractionX, y: 0)
                 )
                 .opacity(isVisuallyExpanded ? 1.0 : 0.0)
@@ -2392,7 +2780,6 @@ private struct NotchPillContainerView: View {
                 .onHover(perform: onHoverChanged)
             }
             .frame(width: placement.frame.width, height: placement.frame.height, alignment: .top)
-            .animation(.spring(response: 0.30, dampingFraction: 0.80), value: isVisuallyExpanded)
         } else {
             ZStack(alignment: .top) {
                 ZStack(alignment: .top) {
@@ -2430,19 +2817,16 @@ private struct NotchPillContainerView: View {
                 .onHover(perform: onHoverChanged)
             }
             .frame(width: placement.frame.width, height: placement.frame.height, alignment: .top)
-            .animation(.spring(response: 0.32, dampingFraction: 0.78), value: isVisuallyExpanded)
-            .animation(.spring(response: 0.26, dampingFraction: 0.72), value: isHovered)
         }
     }
 
-    @ViewBuilder
+    /// Overlay modes only. Fixed structure (no `if isVisuallyExpanded` insert/remove): the opaque expanded base
+    /// fades in over the collapsed material instead of being mounted mid-animation.
     private var surfaceBackground: some View {
         ZStack {
             surfaceMaterial
             // Expanded hub is fully opaque so terminal text behind the panel never bleeds through the numbers.
-            if isVisuallyExpanded {
-                Color(red: 0.045, green: 0.048, blue: 0.06)
-            }
+            palette.panelBase.opacity(isVisuallyExpanded ? 1 : 0)
         }
     }
 
@@ -2458,7 +2842,8 @@ private struct NotchPillContainerView: View {
         case .tintedGlass:
             Color(red: 0.06, green: 0.065, blue: 0.085)
                 .opacity(isVisuallyExpanded || isHovered ? max(config.idleOpacity, 0.90) : config.idleOpacity * 0.85)
-        case .solidBlack:
+        case .solidBlack, .lightPaper, .warmPaper, .mistGray, .followSystem:
+            // The collapsed island hugs the black hardware notch, so it stays dark even with the light hub.
             Color(red: 0.035, green: 0.035, blue: 0.045)
                 .opacity(isVisuallyExpanded || isHovered ? 0.98 : max(0.88, config.idleOpacity))
         }
@@ -2666,7 +3051,7 @@ private struct NotchPillContainerView: View {
         .padding(.horizontal, 14)
         .padding(.top, placement.hasHardwareNotch ? 4 : 10)
         .padding(.bottom, 10)
-        .foregroundStyle(.white)
+        .foregroundStyle(palette.ink(0.92))
     }
 
     private var hubTopBar: some View {
@@ -2685,15 +3070,15 @@ private struct NotchPillContainerView: View {
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
                             .background(
-                                Capsule().fill(selected ? Color.white.opacity(0.18) : Color.clear)
+                                Capsule().fill(selected ? palette.ink(0.18) : Color.clear)
                             )
-                            .foregroundStyle(selected ? .white : .white.opacity(0.62))
+                            .foregroundStyle(selected ? .white : palette.ink(0.62))
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(2)
-            .background(Capsule().fill(Color.white.opacity(0.06)))
+            .background(Capsule().fill(palette.ink(0.06)))
 
             Spacer(minLength: 4)
 
@@ -2707,9 +3092,9 @@ private struct NotchPillContainerView: View {
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 3)
                                 .background(
-                                    Capsule().fill(isCur ? Color.white.opacity(0.20) : Color.white.opacity(0.06))
+                                    Capsule().fill(isCur ? palette.ink(0.20) : palette.ink(0.06))
                                 )
-                                .foregroundStyle(isCur ? .white : .white.opacity(0.62))
+                                .foregroundStyle(isCur ? .white : palette.ink(0.62))
                         }
                         .buttonStyle(.plain)
                         .help(scr.name)
@@ -2717,12 +3102,44 @@ private struct NotchPillContainerView: View {
                 }
             }
 
+            // Quick theme switch (persisted via NotchConfig, applies immediately).
+            Menu {
+                Section(L("主题", "Theme")) {
+                    ForEach(NotchSurface.allCases) { sf in
+                        Button { config.surface = sf } label: {
+                            Text((config.surface == sf ? "✓ " : "   ") + sf.label)
+                        }
+                    }
+                }
+                Section(L("强调色", "Accent")) {
+                    ForEach(NotchAccent.allCases.filter { $0 != .custom }) { ac in
+                        Button { config.accent = ac } label: {
+                            Text((config.accent == ac ? "✓ " : "   ") + ac.label)
+                        }
+                    }
+                }
+                Divider()
+                Button(L("更多外观设置…", "More appearance…")) {
+                    withAnimation(.easeInOut(duration: 0.16)) { state.activeTab = .settings }
+                }
+            } label: {
+                Image(systemName: "paintpalette")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(palette.ink(0.70))
+                    .frame(width: 24, height: 24)
+                    .background(Circle().fill(palette.ink(0.07)))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(L("切换主题 / 强调色", "Theme & accent"))
+
             Button(action: onTogglePin) {
                 Image(systemName: isPinned ? "pin.fill" : "pin")
                     .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(isPinned ? Color(red: 0.42, green: 0.78, blue: 1.0) : .white.opacity(0.70))
+                    .foregroundStyle(isPinned ? palette.tone(Color(red: 0.42, green: 0.78, blue: 1.0)) : palette.ink(0.70))
                     .frame(width: 24, height: 24)
-                    .background(Circle().fill(isPinned ? Color.white.opacity(0.16) : Color.white.opacity(0.07)))
+                    .background(Circle().fill(isPinned ? palette.ink(0.16) : palette.ink(0.07)))
             }
             .buttonStyle(.plain)
             .help(isPinned ? L("已固定展开（点击取消）", "Pinned (click to unpin)") : L("固定展开（移开不收起）", "Pin open"))
@@ -2734,230 +3151,416 @@ private struct NotchPillContainerView: View {
                     Text(L("主面板", "App"))
                         .font(.system(size: 10.5, weight: .semibold))
                 }
-                .foregroundStyle(.white.opacity(0.88))
+                .foregroundStyle(palette.ink(0.88))
                 .padding(.horizontal, 8)
                 .frame(height: 24)
-                .background(Capsule().fill(Color.white.opacity(0.11)))
+                .background(Capsule().fill(palette.ink(0.11)))
             }
             .buttonStyle(.plain)
             .help(L("打开 VibeDeck 完整面板（右键胶囊也可打开）", "Open full VibeDeck panel (or right-click capsule)"))
         }
     }
 
-    // MARK: Tab 1 — Overview (2-Column Bento)
+    // MARK: Tab 1 — Overview (重要待看 strip + 4 project cards + 7d quota bars)
+
+    /// Pauses the 5 s relative-time ticker while the dropdown is hidden (orderOut / collapsed).
+    private var liveTicker: PeriodicTimelineSchedule {
+        .periodic(from: .now, by: isVisuallyExpanded ? 5 : 86_400)
+    }
 
     private var overviewTab: some View {
-        HStack(alignment: .top, spacing: 10) {
-            // Left Column (~64%): Pending + All Active Mac & WSL Tasks
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 5) {
-                    Text(L("待确认 \(state.orca.pendingCount)", "Pending \(state.orca.pendingCount)"))
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(state.orca.pendingCount > 0 ? (state.orca.urgentCount > 0 ? .orange : Color(red: 0.42, green: 0.76, blue: 1.0)) : .white.opacity(0.72))
-                    Text("·").foregroundStyle(.white.opacity(0.35))
-                    Text(L("运行中 \(state.orca.activeTaskCount)", "Running \(state.orca.activeTaskCount)"))
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(state.orca.activeTaskCount > 0 ? Color(red: 0.35, green: 0.88, blue: 0.58) : .white.opacity(0.65))
+        VStack(alignment: .leading, spacing: 8) {
+            if !state.orca.urgentBotAlerts.isEmpty {
+                importantStrip
+            }
+            HStack(alignment: .top, spacing: 10) {
+                projectsColumn
+                quotaColumn
+            }
+        }
+    }
 
-                    Text("Mac \(state.orca.macActiveCount)")
-                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                        .padding(.horizontal, 5).padding(.vertical, 1.5)
-                        .background(Capsule().fill(Color(red: 0.25, green: 0.78, blue: 0.48).opacity(0.18)))
-                        .foregroundStyle(Color(red: 0.46, green: 0.92, blue: 0.66))
-
-                    Text("WSL \(state.orca.wslActiveCount)")
-                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                        .padding(.horizontal, 5).padding(.vertical, 1.5)
-                        .background(Capsule().fill(Color(red: 0.22, green: 0.72, blue: 0.92).opacity(0.18)))
-                        .foregroundStyle(Color(red: 0.44, green: 0.88, blue: 0.99))
-
-                    if state.orca.blockedTaskCount > 0 {
-                        Text(L("阻塞 \(state.orca.blockedTaskCount)", "Blocked \(state.orca.blockedTaskCount)"))
-                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                            .padding(.horizontal, 5).padding(.vertical, 1.5)
-                            .background(Capsule().fill(Color.orange.opacity(0.24)))
-                            .foregroundStyle(.orange)
-                    }
-
-                    Spacer()
-
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.16)) { state.activeTab = .tasks }
-                    } label: {
-                        Text(L("观测台 →", "Console →"))
-                            .font(.system(size: 9.5, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.72))
-                    }
-                    .buttonStyle(.plain)
-
-                    Button { OrcaMonitor.shared.refreshNow(includeRemote: true) } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.58))
-                    }
-                    .buttonStyle(.plain)
-                    .help(L("立即刷新 Mac + WSL 任务状态", "Refresh Mac + WSL tasks"))
+    // 重要待看: unread `priority == urgent` bot alerts, at most 3, collapses away when there are none.
+    private var importantStrip: some View {
+        let all = state.orca.urgentBotAlerts
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 5) {
+                Image(systemName: "bolt.fill")
+                    .font(.system(size: 10, weight: .bold))
+                Text(L("重要待看 \(all.count)", "Needs you \(all.count)"))
+                    .font(.system(size: 11, weight: .semibold))
+                Spacer()
+                if all.count > 3 {
+                    Text(L("另有 \(all.count - 3) 条", "+\(all.count - 3) more"))
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(palette.ink(0.5))
                 }
+            }
+            .foregroundStyle(palette.alert)
+            ForEach(all.prefix(3)) { item in
+                botAlertRow(item)
+            }
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.alert.opacity(palette.isLight ? 0.07 : 0.13)))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(palette.alert.opacity(0.28), lineWidth: 0.75))
+    }
 
-                TimelineView(.periodic(from: .now, by: 5)) { ctx in
-                    let now = ctx.date.timeIntervalSince1970
-                    ScrollView(.vertical, showsIndicators: false) {
-                        VStack(alignment: .leading, spacing: 5) {
-                            if !state.orca.anyReachable {
-                                Text(L("Orca 与远端探针均离线", "Orca and remote probes offline"))
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(.orange)
-                                    .padding(.vertical, 6)
-                            } else if state.orca.pending.isEmpty && state.orca.tasks.isEmpty && state.orca.recentTasks.isEmpty {
-                                Text(L("全部任务已处理，暂无运行中或待确认项", "All clear — nothing pending or running"))
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(.white.opacity(0.5))
-                                    .padding(.vertical, 6)
-                            }
+    private func botSourceTint(_ info: BotAlertInfo?) -> Color {
+        let key = ((info?.source ?? "") + (info?.sourceLabel ?? "")).lowercased()
+        if key.contains("哈吉米") || key.contains("hajimi") { return palette.blue }
+        if key.contains("小雪") || key.contains("xiaoxue") { return palette.tone(Color(red: 0.72, green: 0.56, blue: 1.0)) }
+        return palette.ink(0.6)
+    }
 
-                            ForEach(state.orca.urgentPending) { item in
+    private func openBotAlert(_ item: OrcaPendingItem) {
+        if let hint = OrcaMonitor.shared.focusBotAlert(item) {
+            onActionToast(hint)
+        }
+        onFocusDone()
+    }
+
+    private func botAlertRow(_ item: OrcaPendingItem) -> some View {
+        let info = item.botAlert
+        let tint = botSourceTint(info)
+        return HStack(alignment: .center, spacing: 7) {
+            Text(info?.sourceLabel ?? "bot")
+                .font(.system(size: 9.5, weight: .bold))
+                .lineLimit(1)
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background(Capsule().fill(tint.opacity(0.16)))
+                .foregroundStyle(tint)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 5) {
+                    if let badge = info?.badge, !badge.isEmpty {
+                        Text(badge)
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(item.isUrgentBotAlert ? palette.alert : palette.ink(0.6))
+                    }
+                    Text(item.title)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.ink(0.94))
+                        .lineLimit(1)
+                }
+                if !item.preview.isEmpty {
+                    Text(item.preview)
+                        .font(.system(size: 10))
+                        .foregroundStyle(palette.ink(0.6))
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 4)
+            Button { openBotAlert(item) } label: {
+                Text(L("跳转", "Open"))
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(Capsule().fill(palette.alert.opacity(0.16)))
+                    .foregroundStyle(palette.alert)
+            }
+            .buttonStyle(.plain)
+            Button { OrcaMonitor.shared.ackBotAlert(item) } label: {
+                Text(L("已读", "Read"))
+                    .font(.system(size: 9.5, weight: .medium))
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(Capsule().fill(palette.ink(0.07)))
+                    .foregroundStyle(palette.ink(0.7))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 7).padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.card))
+        .contentShape(Rectangle())
+        .onTapGesture { openBotAlert(item) }
+        .help((info.map { "\($0.sourceLabel) · " } ?? "") + item.title + (item.preview.isEmpty ? "" : "\n" + item.preview))
+    }
+
+    // Core projects: one card per project (mainline status / current action / blocker), at most 4.
+    private struct ProjectCard: Identifiable {
+        var id: String
+        var name: String
+        var status: TaskStatus
+        var action: String
+        var blocker: String?
+        var mac: Int
+        var wsl: Int
+        var lastAt: TimeInterval?
+        var focus: MonitoredTask?
+    }
+
+    private func projectCards() -> [ProjectCard] {
+        let live = state.orca.tasks
+        let recent = state.orca.recentTasks
+        var order: [String] = []
+        var groups: [String: [MonitoredTask]] = [:]
+        for t in live + recent {
+            let name = t.project.trimmingCharacters(in: .whitespaces).isEmpty ? L("其他", "Other") : t.project
+            if groups[name] == nil { order.append(name) }
+            groups[name, default: []].append(t)
+        }
+        let liveIDs = Set(live.map(\.id))
+        var cards: [ProjectCard] = order.compactMap { name in
+            guard let ts = groups[name], !ts.isEmpty else { return nil }
+            let current = ts.filter { liveIDs.contains($0.id) }
+            let blocked = ts.first { $0.status == .blocked || ($0.status == .failed && liveIDs.contains($0.id)) }
+            let running = current.filter { $0.status == .running }
+            let status: TaskStatus = blocked != nil ? .blocked : (!running.isEmpty ? .running : (current.first?.status ?? ts[0].status))
+            let lead = running.max { ($0.lastActivityAt ?? 0) < ($1.lastActivityAt ?? 0) } ?? current.first ?? ts[0]
+            let actionRaw = lead.phaseText.isEmpty ? lead.title : lead.phaseText
+            return ProjectCard(
+                id: name,
+                name: name,
+                status: status,
+                action: actionRaw.replacingOccurrences(of: "\n", with: " "),
+                blocker: blocked.map { ($0.phaseText.isEmpty ? $0.title : $0.phaseText).replacingOccurrences(of: "\n", with: " ") },
+                mac: running.filter { $0.host == .mac }.count,
+                wsl: running.filter { $0.host != .mac }.count,
+                lastAt: ts.compactMap(\.lastActivityAt).max(),
+                focus: blocked ?? lead
+            )
+        }
+        func rank(_ c: ProjectCard) -> Int {
+            switch c.status {
+            case .blocked, .failed: return 0
+            case .running: return 1
+            case .waiting: return 2
+            case .done: return 3
+            }
+        }
+        cards.sort {
+            let ra = rank($0), rb = rank($1)
+            if ra != rb { return ra < rb }
+            if $0.mac + $0.wsl != $1.mac + $1.wsl { return $0.mac + $0.wsl > $1.mac + $1.wsl }
+            return ($0.lastAt ?? 0) > ($1.lastAt ?? 0)
+        }
+        return Array(cards.prefix(4))
+    }
+
+    private func projectStatusText(_ s: TaskStatus) -> (String, Color) {
+        switch s {
+        case .running: return (L("推进中", "Running"), palette.green)
+        case .blocked: return (L("卡住", "Blocked"), palette.red)
+        case .failed: return (L("失败", "Failed"), palette.red)
+        case .waiting: return (L("等待", "Waiting"), palette.blue)
+        case .done: return (L("已完成", "Done"), palette.ink(0.5))
+        }
+    }
+
+    private func projectCardRow(_ c: ProjectCard, now: TimeInterval) -> some View {
+        let (label, tint) = projectStatusText(c.status)
+        return HStack(alignment: .top, spacing: 8) {
+            Circle().fill(tint).frame(width: 7, height: 7).padding(.top, 4.5)
+            VStack(alignment: .leading, spacing: 2.5) {
+                HStack(spacing: 5) {
+                    Text(c.name)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(palette.ink(0.94))
+                        .lineLimit(1)
+                    if c.mac > 0 {
+                        Text("Mac \(c.mac)")
+                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                            .padding(.horizontal, 4.5).padding(.vertical, 1)
+                            .background(Capsule().fill(palette.green.opacity(0.13)))
+                            .foregroundStyle(palette.green)
+                    }
+                    if c.wsl > 0 {
+                        Text("WSL \(c.wsl)")
+                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                            .padding(.horizontal, 4.5).padding(.vertical, 1)
+                            .background(Capsule().fill(palette.cyan.opacity(0.13)))
+                            .foregroundStyle(palette.cyan)
+                    }
+                    Spacer(minLength: 4)
+                    Text(label)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(tint)
+                    Text(formatFreshness(c.lastAt, now: now))
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(palette.ink(0.42))
+                }
+                Text(c.action.isEmpty ? L("暂无动作描述", "No current action") : c.action)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(palette.ink(0.64))
+                    .lineLimit(1)
+                if let b = c.blocker, !b.isEmpty {
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 8.5, weight: .bold))
+                        Text(b).lineLimit(1)
+                    }
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(palette.red)
+                }
+            }
+        }
+        .padding(.horizontal, 9).padding(.vertical, 7)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.card))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(palette.cardStroke, lineWidth: 0.75))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if let t = c.focus {
+                OrcaMonitor.shared.focusTask(t)
+                onFocusDone()
+            }
+        }
+    }
+
+    private var projectsColumn: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(L("核心项目", "Projects"))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(palette.ink(0.9))
+                Text(L("运行 \(state.orca.activeTaskCount)", "\(state.orca.activeTaskCount) running"))
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(state.orca.activeTaskCount > 0 ? palette.green : palette.ink(0.5))
+                if state.orca.blockedTaskCount > 0 {
+                    Text(L("卡点 \(state.orca.blockedTaskCount)", "\(state.orca.blockedTaskCount) blocked"))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(palette.red)
+                }
+                if !state.orca.orcaUrgentPending.isEmpty {
+                    Text(L("待确认 \(state.orca.orcaUrgentPending.count)", "\(state.orca.orcaUrgentPending.count) to confirm"))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(palette.orange)
+                }
+                Spacer()
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) { state.activeTab = .tasks }
+                } label: {
+                    Text(L("观测台 →", "Console →"))
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(palette.ink(0.6))
+                }
+                .buttonStyle(.plain)
+                Button { OrcaMonitor.shared.refreshNow(includeRemote: true) } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(palette.ink(0.5))
+                }
+                .buttonStyle(.plain)
+                .help(L("立即刷新 Mac + WSL 任务状态", "Refresh Mac + WSL tasks"))
+            }
+
+            TimelineView(liveTicker) { ctx in
+                let now = ctx.date.timeIntervalSince1970
+                let cards = projectCards()
+                ScrollView(.vertical, showsIndicators: false) {
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        if !state.orca.anyReachable {
+                            Text(L("Orca 与远端探针均离线", "Orca and remote probes offline"))
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(palette.orange)
+                                .padding(.vertical, 6)
+                        } else if cards.isEmpty && state.orca.pending.isEmpty {
+                            Text(L("全部任务已处理，暂无运行中或待确认项", "All clear — nothing pending or running"))
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(palette.ink(0.5))
+                                .padding(.vertical, 6)
+                        }
+                        // Orca approvals / inbox questions need a decision: keep them right above the cards.
+                        ForEach(state.orca.orcaUrgentPending.prefix(3)) { item in
+                            pendingRow(item)
+                        }
+                        ForEach(cards) { card in
+                            projectCardRow(card, now: now)
+                        }
+                        let others = state.orca.unreadPending
+                        if !others.isEmpty {
+                            Text(L("未读 \(others.count)", "Unread \(others.count)"))
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(palette.ink(0.5))
+                                .padding(.top, 2)
+                            ForEach(others.prefix(4)) { item in
                                 pendingRow(item)
                             }
-
-                            if !state.orca.tasks.isEmpty {
-                                Text(L("实时任务 (\(state.orca.tasks.count))", "Active & Live Tasks (\(state.orca.tasks.count))"))
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(.white.opacity(0.55))
-                                    .padding(.top, state.orca.urgentPending.isEmpty ? 0 : 4)
-                                ForEach(state.orca.tasks) { task in
-                                    monitoredTaskRow(task, compact: true, now: now)
-                                }
-                            }
-
-                            if !state.orca.unreadPending.isEmpty {
-                                Text(L("未读完成 (\(state.orca.unreadPending.count))", "Unread Updates (\(state.orca.unreadPending.count))"))
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(.white.opacity(0.52))
-                                    .padding(.top, 4)
-                                ForEach(state.orca.unreadPending.prefix(6)) { item in
-                                    pendingRow(item)
-                                }
-                            }
-
-                            if !state.orca.recentTasks.isEmpty {
-                                Text(L("近期动态", "Recent"))
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(.white.opacity(0.50))
-                                    .padding(.top, 4)
-                                ForEach(state.orca.recentTasks.prefix(3)) { task in
-                                    monitoredTaskRow(task, compact: true, now: now)
-                                }
-                            }
                         }
                     }
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(8)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.05)))
-
-            // Right Column (226pt): Ring Quota Hero + Pool Bars + Mac/WSL Vitals
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 10) {
-                    let ringPct = state.quota.overallRemainingPct
-                    ZStack {
-                        Circle()
-                            .stroke(Color.white.opacity(0.12), lineWidth: 4.5)
-                        Circle()
-                            .trim(from: 0, to: CGFloat(ringPct ?? 0) / 100.0)
-                            .stroke(quotaColor(ringPct), style: StrokeStyle(lineWidth: 4.5, lineCap: .round))
-                            .rotationEffect(.degrees(-90))
-                        Text(ringPct.map { "\($0)%" } ?? "—")
-                            .font(.system(size: 12, weight: .bold, design: .monospaced))
-                            .foregroundStyle(quotaColor(ringPct))
-                    }
-                    .frame(width: 44, height: 44)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L("总剩余额度", "Quota Left"))
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.58))
-                        HStack(spacing: 4) {
-                            Text(state.quota.todayTokensText)
-                                .font(.system(size: 12, weight: .bold, design: .monospaced))
-                            if !state.quota.todayCostText.isEmpty {
-                                Text(state.quota.todayCostText)
-                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(.white.opacity(0.68))
-                            }
-                        }
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.82)
-                        if let tight = state.quota.tightestPool, let tp = tight.primaryRemaining {
-                            Text(L("最紧 \(tight.shortName) \(tp)%", "Low \(tight.shortName) \(tp)%"))
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(quotaColor(tp))
-                                .lineLimit(1)
-                        }
-                    }
-                }
-
-                Divider().overlay(Color.white.opacity(0.08))
-
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 5) {
-                        ForEach(state.quota.pools) { pool in
-                            compactPoolBar(pool)
-                        }
-                        if state.quota.pools.isEmpty {
-                            Text(L("暂无订阅额度读数", "No monitored quota readings"))
-                                .font(.system(size: 10))
-                                .foregroundStyle(.white.opacity(0.45))
-                        }
-                    }
-                }
-
-                Spacer(minLength: 0)
-
-                VStack(alignment: .leading, spacing: 2.5) {
-                    HStack(spacing: 5) {
-                        Text("Mac").foregroundStyle(.white.opacity(0.45))
-                        Text("CPU " + (state.vitals.cpuPct.map { "\($0)%" } ?? "—"))
-                        Text("·").foregroundStyle(.white.opacity(0.3))
-                        Text(L("余\(state.vitals.freeMemPct)%", "Mem\(state.vitals.freeMemPct)%"))
-                        Text("·").foregroundStyle(.white.opacity(0.3))
-                        Text(String(format: "%.0fG", state.vitals.diskFreeGB))
-                    }
-                    if let wsl = state.orca.wslSummary {
-                        if wsl.reachable {
-                            HStack(spacing: 5) {
-                                Text("WSL").foregroundStyle(Color(red: 0.44, green: 0.88, blue: 0.99))
-                                if let mf = wsl.memFreeGB {
-                                    Text(L("余\(String(format: "%.1fG", mf))", "\(String(format: "%.1fG", mf))"))
-                                }
-                                if let df = wsl.scratchDiskFreeGB ?? wsl.rootDiskFreeGB {
-                                    Text("·").foregroundStyle(.white.opacity(0.3))
-                                    Text(L("盘\(String(format: "%.0fG", df))", "\(String(format: "%.0fG", df))"))
-                                }
-                                if let ld = wsl.load1m {
-                                    Text("·").foregroundStyle(.white.opacity(0.3))
-                                    Text(String(format: "L%.1f", ld))
-                                }
-                            }
-                            .help(wslSummaryTooltip(wsl))
-                        } else {
-                            HStack(spacing: 4) {
-                                Text("WSL").foregroundStyle(.orange)
-                                Text(wsl.error ?? L("离线", "Offline")).foregroundStyle(.orange.opacity(0.85))
-                            }
-                            .help(wsl.error ?? L("WSL 连接失败", "WSL unreachable"))
-                        }
-                    }
-                }
-                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.58))
-                .lineLimit(1)
-            }
-            .frame(width: 226, alignment: .topLeading)
-            .frame(maxHeight: .infinity)
-            .padding(9)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.05)))
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    // Slim quota column: 7d first, red/green at a glance, Mac/WSL vitals at the bottom.
+    private var quotaColumn: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(L("额度", "Quota"))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(palette.ink(0.9))
+                Text(L("7d 剩余", "7d left"))
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(palette.ink(0.45))
+                Spacer()
+                let pct = state.quota.overallRemainingPct
+                Text(pct.map { "\($0)%" } ?? "—")
+                    .font(.system(size: 15, weight: .bold, design: .rounded))
+                    .foregroundStyle(palette.quota(pct))
+            }
+            HStack(spacing: 5) {
+                Text(state.quota.todayTokensText)
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(palette.ink(0.75))
+                if !state.quota.todayCostText.isEmpty {
+                    Text(state.quota.todayCostText)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(palette.ink(0.5))
+                }
+                Spacer(minLength: 0)
+            }
+            .lineLimit(1)
+
+            ScrollView(.vertical, showsIndicators: false) {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(state.quota.pools) { pool in
+                        compactPoolBar(pool)
+                    }
+                    if state.quota.pools.isEmpty {
+                        Text(L("暂无订阅额度读数", "No monitored quota readings"))
+                            .font(.system(size: 10))
+                            .foregroundStyle(palette.ink(0.45))
+                    }
+                }
+            }
+
+            Spacer(minLength: 0)
+
+            VStack(alignment: .leading, spacing: 2.5) {
+                NotchVitalsFooter(store: vitals, palette: palette)
+                if let wsl = state.orca.wslSummary {
+                    if wsl.reachable {
+                        HStack(spacing: 5) {
+                            Text("WSL").foregroundStyle(palette.cyan)
+                            if let mf = wsl.memFreeGB {
+                                Text(L("余\(String(format: "%.1fG", mf))", "\(String(format: "%.1fG", mf))"))
+                            }
+                            if let df = wsl.scratchDiskFreeGB ?? wsl.rootDiskFreeGB {
+                                Text("·").foregroundStyle(palette.ink(0.3))
+                                Text(L("盘\(String(format: "%.0fG", df))", "\(String(format: "%.0fG", df))"))
+                            }
+                            if let ld = wsl.load1m {
+                                Text("·").foregroundStyle(palette.ink(0.3))
+                                Text(String(format: "L%.1f", ld))
+                            }
+                        }
+                        .help(wslSummaryTooltip(wsl))
+                    } else {
+                        HStack(spacing: 4) {
+                            Text("WSL").foregroundStyle(palette.orange)
+                            Text(wsl.error ?? L("离线", "Offline")).foregroundStyle(palette.orange.opacity(0.85))
+                        }
+                        .help(wsl.error ?? L("WSL 连接失败", "WSL unreachable"))
+                    }
+                }
+            }
+            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+            .foregroundStyle(palette.ink(0.58))
+            .lineLimit(1)
+        }
+        .frame(width: 214, alignment: .topLeading)
+        .frame(maxHeight: .infinity)
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.card))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(palette.cardStroke, lineWidth: 0.75))
     }
 
     // MARK: Tab 2 — Tasks Observability Console
@@ -2977,7 +3580,7 @@ private struct NotchPillContainerView: View {
                         Spacer()
                     }
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.78))
+                    .foregroundStyle(palette.ink(0.78))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -2990,7 +3593,7 @@ private struct NotchPillContainerView: View {
             }
             .padding(8)
         }
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(red: 0.07, green: 0.075, blue: 0.09)))
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.tone(Color(red: 0.07, green: 0.075, blue: 0.09))))
     }
 
     private var taskDetailList: some View {
@@ -3000,7 +3603,7 @@ private struct NotchPillContainerView: View {
             if items.isEmpty {
                 Text(L("这个筛选条件下没有任务", "No tasks match current filter"))
                     .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.7))
+                    .foregroundStyle(palette.ink(0.7))
                     .padding(.vertical, 8)
             } else {
                 ForEach(items) { task in
@@ -3024,7 +3627,7 @@ private struct NotchPillContainerView: View {
                     }
                     .font(.system(size: 9.5, weight: .semibold))
                     .padding(.horizontal, 7).padding(.vertical, 4)
-                    .background(Capsule().fill(Color.white.opacity(0.11)))
+                    .background(Capsule().fill(palette.ink(0.11)))
                 }
                 .buttonStyle(.plain)
             }
@@ -3033,23 +3636,23 @@ private struct NotchPillContainerView: View {
 
     private func collectorHealthPill(_ col: CollectorHealth) -> some View {
         let dotColor: Color = col.reachable
-            ? (col.warning == nil ? Color(red: 0.30, green: 0.88, blue: 0.56) : .orange)
-            : Color(red: 1.0, green: 0.42, blue: 0.35)
-        let borderColor: Color = col.reachable ? Color.white.opacity(0.08) : Color.orange.opacity(0.55)
+            ? (col.warning == nil ? palette.tone(Color(red: 0.30, green: 0.88, blue: 0.56)) : palette.orange)
+            : palette.tone(Color(red: 1.0, green: 0.42, blue: 0.35))
+        let borderColor: Color = col.reachable ? palette.ink(0.08) : palette.orange.opacity(0.55)
         return HStack(spacing: 4) {
             Circle().fill(dotColor).frame(width: 5.5, height: 5.5)
             Text(col.label).font(.system(size: 10, weight: .semibold))
             if let ms = col.latencyMs {
                 Text("\(ms)ms")
                     .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.48))
+                    .foregroundStyle(palette.ink(0.48))
             }
             Text(col.detail)
                 .font(.system(size: 9.5))
-                .foregroundStyle(.white.opacity(0.65))
+                .foregroundStyle(palette.ink(0.65))
         }
         .padding(.horizontal, 7).padding(.vertical, 4)
-        .background(Capsule().fill(Color.white.opacity(col.reachable ? 0.08 : 0.14)))
+        .background(Capsule().fill(palette.ink(col.reachable ? 0.08 : 0.14)))
         .overlay(Capsule().strokeBorder(borderColor, lineWidth: 0.6))
         .help(col.warning ?? col.detail)
     }
@@ -3061,15 +3664,15 @@ private struct NotchPillContainerView: View {
             HStack(spacing: 6) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 10))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(palette.orange)
                 Text(alertMessages.joined(separator: " · "))
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(Color(red: 1.0, green: 0.82, blue: 0.52))
+                    .foregroundStyle(palette.tone(Color(red: 1.0, green: 0.82, blue: 0.52)))
                     .lineLimit(1)
                 Spacer()
             }
             .padding(.horizontal, 8).padding(.vertical, 4)
-            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.orange.opacity(0.14)))
+            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(palette.orange.opacity(0.14)))
         }
     }
 
@@ -3083,8 +3686,8 @@ private struct NotchPillContainerView: View {
                     Text(f.label)
                         .font(.system(size: 10, weight: sel ? .semibold : .medium))
                         .padding(.horizontal, 7).padding(.vertical, 3)
-                        .background(Capsule().fill(sel ? Color.white.opacity(0.22) : Color.white.opacity(0.06)))
-                        .foregroundStyle(sel ? .white : .white.opacity(0.64))
+                        .background(Capsule().fill(sel ? palette.ink(0.22) : palette.ink(0.06)))
+                        .foregroundStyle(sel ? .white : palette.ink(0.64))
                 }
                 .buttonStyle(.plain)
             }
@@ -3098,7 +3701,7 @@ private struct NotchPillContainerView: View {
         if let toast = actionToast {
             Text(toast)
                 .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(Color(red: 0.48, green: 0.95, blue: 0.65))
+                .foregroundStyle(palette.tone(Color(red: 0.48, green: 0.95, blue: 0.65)))
         } else if let wsl = state.orca.wslSummary, wsl.reachable {
             let budget = wsl.schedBudgetText.map { raw -> String in
                 let t = raw.replacingOccurrences(of: "offpeak", with: L("谷时", "off-peak"))
@@ -3112,12 +3715,12 @@ private struct NotchPillContainerView: View {
                 .joined(separator: " · ")
             Text(schedText)
                 .font(.system(size: 9.5, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.45))
+                .foregroundStyle(palette.ink(0.45))
         }
     }
 
     private var taskConsoleList: some View {
-        TimelineView(.periodic(from: .now, by: 5)) { ctx in
+        TimelineView(liveTicker) { ctx in
             let now = ctx.date.timeIntervalSince1970
             let items = filteredTasks()
             ScrollView(.vertical, showsIndicators: false) {
@@ -3125,7 +3728,7 @@ private struct NotchPillContainerView: View {
                     if items.isEmpty {
                         Text(L("该筛选条件下暂无任务记录", "No tasks match current filter"))
                             .font(.system(size: 10.5))
-                            .foregroundStyle(.white.opacity(0.48))
+                            .foregroundStyle(palette.ink(0.48))
                             .padding(.vertical, 12)
                     } else {
                         ForEach(items) { task in
@@ -3191,21 +3794,20 @@ private struct NotchPillContainerView: View {
                 if let r7 = pool.remaining7d, let r5 = pool.remaining5h, r5 < r7 {
                     Text("5h \(r5)%")
                         .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(quotaColor(r5))
+                        .foregroundStyle(palette.quota(r5))
                 }
                 Spacer(minLength: 2)
                 Text(pool.primaryRemaining.map { "\($0)%" } ?? "—")
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(quotaColor(pool.primaryRemaining))
+                    .foregroundStyle(palette.quota(pool.primaryRemaining))
             }
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.white.opacity(0.10))
-                    Capsule().fill(quotaColor(pool.primaryRemaining))
-                        .frame(width: max(2, geo.size.width * CGFloat(pct) / 100.0))
+            // Plain proportional bar: a full-width capsule scaled from the leading edge (no GeometryReader per row).
+            Capsule().fill(palette.ink(0.09))
+                .frame(height: 4)
+                .overlay(alignment: .leading) {
+                    Capsule().fill(palette.quota(pool.primaryRemaining))
+                        .scaleEffect(x: max(0.02, min(1, CGFloat(pct) / 100.0)), y: 1, anchor: .leading)
                 }
-            }
-            .frame(height: 3)
         }
         .help(pool.fullName + (pool.resetText.isEmpty ? "" : " · " + L("重置 ", "Resets ") + pool.resetText))
     }
@@ -3213,9 +3815,10 @@ private struct NotchPillContainerView: View {
     private func pendingRow(_ item: OrcaPendingItem) -> some View {
         let dotColor: Color = {
             switch item.kind {
-            case .approval: return Color(red: 1.0, green: 0.42, blue: 0.35)
-            case .inbox: return .orange
-            case .unread: return Color(red: 0.38, green: 0.72, blue: 1.0)
+            case .approval: return palette.tone(Color(red: 1.0, green: 0.42, blue: 0.35))
+            case .inbox: return palette.orange
+            case .unread: return palette.tone(Color(red: 0.38, green: 0.72, blue: 1.0))
+            case .botAlert: return item.isUrgentBotAlert ? palette.alert : palette.blue
             }
         }()
         return VStack(alignment: .leading, spacing: 4) {
@@ -3224,18 +3827,18 @@ private struct NotchPillContainerView: View {
                 VStack(alignment: .leading, spacing: 1.5) {
                     Text(item.title)
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.95))
+                        .foregroundStyle(palette.ink(0.95))
                         .lineLimit(1)
                     if !item.subtitle.isEmpty {
                         Text(item.subtitle)
                             .font(.system(size: 9.5))
-                            .foregroundStyle(.white.opacity(0.48))
+                            .foregroundStyle(palette.ink(0.48))
                             .lineLimit(1)
                     }
                     if !item.preview.isEmpty {
                         Text(item.preview)
                             .font(.system(size: 10))
-                            .foregroundStyle(.white.opacity(0.68))
+                            .foregroundStyle(palette.ink(0.68))
                             .lineLimit(2)
                     }
                 }
@@ -3254,8 +3857,8 @@ private struct NotchPillContainerView: View {
                                 Text(sendingMessageId == msgId ? "…" : L("确认", "Confirm"))
                                     .font(.system(size: 9.5, weight: .semibold))
                                     .padding(.horizontal, 6).padding(.vertical, 2.5)
-                                    .background(Capsule().fill(Color.green.opacity(0.26)))
-                                    .foregroundStyle(Color(red: 0.48, green: 0.95, blue: 0.65))
+                                    .background(Capsule().fill(palette.green.opacity(0.26)))
+                                    .foregroundStyle(palette.tone(Color(red: 0.48, green: 0.95, blue: 0.65)))
                             }
                             .buttonStyle(.plain)
                             .disabled(sendingMessageId == msgId)
@@ -3274,14 +3877,14 @@ private struct NotchPillContainerView: View {
                                 Text(L("回复", "Reply"))
                                     .font(.system(size: 9.5, weight: .medium))
                                     .padding(.horizontal, 6).padding(.vertical, 2.5)
-                                    .background(Capsule().fill(Color.white.opacity(0.10)))
+                                    .background(Capsule().fill(palette.ink(0.10)))
                             }
                             .buttonStyle(.plain)
                         }
                         if replyErrorMessageId == msgId {
                             Text(L("发送失败", "Send failed"))
                                 .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(Color(red: 1.0, green: 0.42, blue: 0.42))
+                                .foregroundStyle(palette.tone(Color(red: 1.0, green: 0.42, blue: 0.42)))
                         } else if item.worktreeId != nil || item.paneKey != nil {
                             Button {
                                 OrcaMonitor.shared.focusItem(item)
@@ -3289,13 +3892,22 @@ private struct NotchPillContainerView: View {
                             } label: {
                                 Text(L("跳 Orca", "Focus"))
                                     .font(.system(size: 9))
-                                    .foregroundStyle(.white.opacity(0.52))
+                                    .foregroundStyle(palette.ink(0.52))
                             }
                             .buttonStyle(.plain)
                         }
                     } else {
                         HStack(spacing: 4) {
-                            if item.worktreeId != nil || item.paneKey != nil {
+                            if item.kind == .botAlert {
+                                Button { openBotAlert(item) } label: {
+                                    Text(L("跳转", "Open"))
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .padding(.horizontal, 6).padding(.vertical, 2.5)
+                                        .background(Capsule().fill(dotColor.opacity(0.18)))
+                                        .foregroundStyle(palette.ink(0.85))
+                                }
+                                .buttonStyle(.plain)
+                            } else if item.worktreeId != nil || item.paneKey != nil {
                                 Button {
                                     OrcaMonitor.shared.focusItem(item)
                                     onFocusDone()
@@ -3304,7 +3916,7 @@ private struct NotchPillContainerView: View {
                                         .font(.system(size: 9.5, weight: .semibold))
                                         .padding(.horizontal, 6).padding(.vertical, 2.5)
                                         .background(Capsule().fill(dotColor.opacity(0.24)))
-                                        .foregroundStyle(.white)
+                                        .foregroundStyle(palette.ink(0.92))
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -3315,8 +3927,8 @@ private struct NotchPillContainerView: View {
                                 Text(L("已读", "Ack"))
                                     .font(.system(size: 9.5, weight: .medium))
                                     .padding(.horizontal, 6).padding(.vertical, 2.5)
-                                    .background(Capsule().fill(Color.white.opacity(0.09)))
-                                    .foregroundStyle(.white.opacity(0.72))
+                                    .background(Capsule().fill(palette.ink(0.09)))
+                                    .foregroundStyle(palette.ink(0.72))
                             }
                             .buttonStyle(.plain)
                         }
@@ -3336,7 +3948,7 @@ private struct NotchPillContainerView: View {
             }
         }
         .padding(7)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.055)))
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.ink(0.055)))
     }
 
     private func submitReply(msgId: String, environment: String?) {
@@ -3357,22 +3969,22 @@ private struct NotchPillContainerView: View {
     }
 
     private func sourceBadgeColor(_ source: TaskSource, host: TaskHost) -> Color {
-        if host != .mac { return Color(red: 0.34, green: 0.84, blue: 0.98) }
+        if host != .mac { return palette.tone(Color(red: 0.34, green: 0.84, blue: 0.98)) }
         switch source {
-        case .swarm: return Color(red: 0.72, green: 0.56, blue: 1.0)
-        case .agyRound: return Color(red: 0.44, green: 0.64, blue: 1.0)
-        case .agyJob: return Color(red: 0.28, green: 0.84, blue: 0.78)
-        case .orcaAgent, .orcaWorker: return Color(red: 0.32, green: 0.88, blue: 0.56)
-        case .wslAgent, .wslSched: return Color(red: 0.34, green: 0.84, blue: 0.98)
+        case .swarm: return palette.tone(Color(red: 0.72, green: 0.56, blue: 1.0))
+        case .agyRound: return palette.tone(Color(red: 0.44, green: 0.64, blue: 1.0))
+        case .agyJob: return palette.tone(Color(red: 0.28, green: 0.84, blue: 0.78))
+        case .orcaAgent, .orcaWorker: return palette.tone(Color(red: 0.32, green: 0.88, blue: 0.56))
+        case .wslAgent, .wslSched: return palette.tone(Color(red: 0.34, green: 0.84, blue: 0.98))
         }
     }
 
     private func taskDotColor(_ task: MonitoredTask) -> Color {
         switch task.status {
-        case .blocked, .failed: return Color(red: 1.0, green: 0.42, blue: 0.35)
-        case .running: return Color(red: 0.30, green: 0.88, blue: 0.56)
-        case .waiting: return Color(red: 0.48, green: 0.68, blue: 0.95).opacity(0.75)
-        case .done: return .white.opacity(0.45)
+        case .blocked, .failed: return palette.tone(Color(red: 1.0, green: 0.42, blue: 0.35))
+        case .running: return palette.tone(Color(red: 0.30, green: 0.88, blue: 0.56))
+        case .waiting: return palette.tone(Color(red: 0.48, green: 0.68, blue: 0.95)).opacity(0.75)
+        case .done: return palette.ink(0.45)
         }
     }
 
@@ -3420,13 +4032,13 @@ private struct NotchPillContainerView: View {
 
                 Text(task.project)
                     .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.95))
+                    .foregroundStyle(palette.ink(0.95))
                     .lineLimit(1)
 
                 if !task.title.isEmpty && task.title != task.project {
                     Text(task.title)
                         .font(.system(size: 10))
-                        .foregroundStyle(.white.opacity(0.68))
+                        .foregroundStyle(palette.ink(0.68))
                         .lineLimit(1)
                 }
 
@@ -3436,15 +4048,15 @@ private struct NotchPillContainerView: View {
                     Text(task.agentOrModel)
                         .font(.system(size: 8.5, weight: .medium, design: .monospaced))
                         .padding(.horizontal, 4.5).padding(.vertical, 1)
-                        .background(Capsule().fill(Color.white.opacity(0.08)))
-                        .foregroundStyle(.white.opacity(0.75))
+                        .background(Capsule().fill(palette.ink(0.08)))
+                        .foregroundStyle(palette.ink(0.75))
                         .lineLimit(1)
                 }
 
                 if !elapsedText.isEmpty && task.status == .running {
                     Text(elapsedText)
                         .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.55))
+                        .foregroundStyle(palette.ink(0.55))
                 }
 
                 if canFocusOrca && !isExpanded {
@@ -3455,20 +4067,20 @@ private struct NotchPillContainerView: View {
                         Text(L("查看", "View"))
                             .font(.system(size: 9, weight: .medium))
                             .padding(.horizontal, 5.5).padding(.vertical, 1.5)
-                            .background(Capsule().fill(Color.white.opacity(0.10)))
+                            .background(Capsule().fill(palette.ink(0.10)))
                     }
                     .buttonStyle(.plain)
                 }
 
                 Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                     .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.45))
+                    .foregroundStyle(palette.ink(0.45))
             }
 
             HStack(spacing: 6) {
                 Text(task.phaseText.isEmpty ? task.status.rawValue : task.phaseText)
                     .font(.system(size: compact ? 9.5 : 10))
-                    .foregroundStyle(task.status == .blocked || task.status == .failed ? Color(red: 1.0, green: 0.56, blue: 0.50) : .white.opacity(0.64))
+                    .foregroundStyle(task.status == .blocked || task.status == .failed ? palette.tone(Color(red: 1.0, green: 0.56, blue: 0.50)) : palette.ink(0.64))
                     .lineLimit(compact ? 1 : 2)
 
                 Spacer(minLength: 4)
@@ -3476,7 +4088,7 @@ private struct NotchPillContainerView: View {
                 if let rss = task.rssMB, !compact {
                     Text(String(format: "%.0fM", rss))
                         .font(.system(size: 8.5, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.45))
+                        .foregroundStyle(palette.ink(0.45))
                 }
 
                 if stale, let act = task.lastActivityAt {
@@ -3484,12 +4096,12 @@ private struct NotchPillContainerView: View {
                     Text(L("静默 \(mins)m", "Silent \(mins)m"))
                         .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                         .padding(.horizontal, 4.5).padding(.vertical, 1)
-                        .background(Capsule().fill(Color.orange.opacity(0.24)))
-                        .foregroundStyle(.orange)
+                        .background(Capsule().fill(palette.orange.opacity(0.24)))
+                        .foregroundStyle(palette.orange)
                 } else if !freshText.isEmpty {
                     Text(freshText)
                         .font(.system(size: 8.5, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.45))
+                        .foregroundStyle(palette.ink(0.45))
                 }
             }
 
@@ -3498,7 +4110,7 @@ private struct NotchPillContainerView: View {
                     if !task.logTail.isEmpty {
                         Text(task.logTail)
                             .font(.system(size: 9, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.82))
+                            .foregroundStyle(palette.ink(0.82))
                             .lineLimit(compact ? 4 : 6)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(5)
@@ -3509,17 +4121,17 @@ private struct NotchPillContainerView: View {
                         if let pid = task.pid {
                             Text("PID \(pid)")
                                 .font(.system(size: 8.5, design: .monospaced))
-                                .foregroundStyle(.white.opacity(0.48))
+                                .foregroundStyle(palette.ink(0.48))
                         }
                         if let rss = task.rssMB {
                             Text(String(format: "%.0f MB", rss))
                                 .font(.system(size: 8.5, design: .monospaced))
-                                .foregroundStyle(.white.opacity(0.48))
+                                .foregroundStyle(palette.ink(0.48))
                         }
                         if let cwd = task.cwd, !cwd.isEmpty {
                             Text(cwd)
                                 .font(.system(size: 8.5, design: .monospaced))
-                                .foregroundStyle(.white.opacity(0.45))
+                                .foregroundStyle(palette.ink(0.45))
                                 .lineLimit(1)
                                 .truncationMode(.head)
                         }
@@ -3532,7 +4144,7 @@ private struct NotchPillContainerView: View {
                                 Text(L("跳 Orca", "Focus Orca"))
                                     .font(.system(size: 9, weight: .semibold))
                                     .padding(.horizontal, 6).padding(.vertical, 2)
-                                    .background(Capsule().fill(Color.white.opacity(0.14)))
+                                    .background(Capsule().fill(palette.ink(0.14)))
                             }
                             .buttonStyle(.plain)
                         }
@@ -3558,11 +4170,11 @@ private struct NotchPillContainerView: View {
         .padding(.horizontal, 7).padding(.vertical, 5)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.white.opacity((task.status == .blocked || task.status == .failed) ? 0.085 : 0.045))
+                .fill(palette.ink((task.status == .blocked || task.status == .failed) ? 0.085 : 0.045))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder((task.status == .blocked || task.status == .failed) ? Color.orange.opacity(0.42) : Color.clear, lineWidth: 0.6)
+                .strokeBorder((task.status == .blocked || task.status == .failed) ? palette.orange.opacity(0.42) : Color.clear, lineWidth: 0.6)
         )
         .contentShape(Rectangle())
         .onTapGesture {
@@ -3594,7 +4206,7 @@ private struct NotchPillContainerView: View {
                                     if !pool.resetText.isEmpty {
                                         Text(pool.resetText)
                                             .font(.system(size: 9, design: .monospaced))
-                                            .foregroundStyle(.white.opacity(0.45))
+                                            .foregroundStyle(palette.ink(0.45))
                                     }
                                 }
                                 if let r7 = pool.remaining7d {
@@ -3605,7 +4217,7 @@ private struct NotchPillContainerView: View {
                                 }
                             }
                             .padding(8)
-                            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.white.opacity(0.055)))
+                            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(palette.ink(0.055)))
                         }
                     }
                 }
@@ -3614,17 +4226,17 @@ private struct NotchPillContainerView: View {
                     HStack {
                         Text(L("今日设备 & CLI 明细", "Today by Device & CLI"))
                             .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.72))
+                            .foregroundStyle(palette.ink(0.72))
                         Spacer()
                         Text(L("合计 \(state.quota.todayTokensText) token", "Total \(state.quota.todayTokensText)")
                              + (state.quota.todayCostText.isEmpty ? "" : " · \(state.quota.todayCostText)"))
                             .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.55))
+                            .foregroundStyle(palette.ink(0.55))
                     }
                     if state.quota.deviceRows.isEmpty {
                         Text(L("今日暂无 token 记录", "No token records today"))
                             .font(.system(size: 10))
-                            .foregroundStyle(.white.opacity(0.45))
+                            .foregroundStyle(palette.ink(0.45))
                             .padding(.vertical, 4)
                     } else {
                         ForEach(state.quota.deviceRows.prefix(8)) { row in
@@ -3636,17 +4248,17 @@ private struct NotchPillContainerView: View {
                                 Spacer()
                                 Text("\(row.turns) " + L("次", "req"))
                                     .font(.system(size: 9.5, design: .monospaced))
-                                    .foregroundStyle(.white.opacity(0.48))
+                                    .foregroundStyle(palette.ink(0.48))
                                 Text(row.tokensText)
                                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                                     .frame(width: 56, alignment: .trailing)
                                 Text(row.costText.isEmpty ? "—" : row.costText)
                                     .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(.white.opacity(0.68))
+                                    .foregroundStyle(palette.ink(0.68))
                                     .frame(width: 48, alignment: .trailing)
                             }
                             .padding(.horizontal, 8).padding(.vertical, 3.5)
-                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.white.opacity(0.04)))
+                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(palette.ink(0.04)))
                         }
                     }
                 }
@@ -3658,57 +4270,127 @@ private struct NotchPillContainerView: View {
         HStack(spacing: 6) {
             Text(label)
                 .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.52))
+                .foregroundStyle(palette.ink(0.52))
                 .frame(width: 18, alignment: .leading)
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
-                    Capsule().fill(Color.white.opacity(0.10))
-                    Capsule().fill(quotaColor(pct))
+                    Capsule().fill(palette.ink(0.10))
+                    Capsule().fill(palette.quota(pct))
                         .frame(width: max(2, geo.size.width * CGFloat(pct) / 100.0))
                 }
             }
             .frame(height: 3.5)
             Text("\(pct)%")
                 .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                .foregroundStyle(quotaColor(pct))
+                .foregroundStyle(palette.quota(pct))
                 .frame(width: 30, alignment: .trailing)
         }
     }
 
     // MARK: Tab 3 — Live Notch Settings
 
+    private var customAccentBinding: Binding<Color> {
+        Binding(
+            get: { Color(notchHex: config.customAccentHex) ?? palette.accent },
+            set: { config.customAccentHex = $0.notchHex; config.accent = .custom }
+        )
+    }
+
+    private var customBackgroundBinding: Binding<Color> {
+        Binding(
+            get: { Color(notchHex: config.customBackgroundHex) ?? palette.baseColor },
+            set: { config.customBackgroundHex = $0.notchHex }
+        )
+    }
+
+    /// Theme / accent / background / opacity / contrast — every change is live and persisted in UserDefaults.
+    private var appearanceSettings: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Text(L("主题", "Theme")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58)).frame(width: 48, alignment: .leading)
+                ForEach(NotchSurface.allCases) { sf in
+                    chipButton(sf.label, selected: config.surface == sf) { config.surface = sf }
+                }
+                Spacer(minLength: 0)
+            }
+            HStack(spacing: 7) {
+                Text(L("强调色", "Accent")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58)).frame(width: 48, alignment: .leading)
+                ForEach(NotchAccent.allCases.filter { $0 != .custom }) { ac in
+                    let rgb = (palette.isLight ? ac.presetRGB?.light : ac.presetRGB?.dark) ?? (0.5, 0.5, 0.5)
+                    Button { config.accent = ac } label: {
+                        Circle()
+                            .fill(Color(red: rgb.0, green: rgb.1, blue: rgb.2))
+                            .frame(width: 14, height: 14)
+                            .overlay(Circle().strokeBorder(palette.ink(config.accent == ac ? 0.85 : 0.12), lineWidth: config.accent == ac ? 2 : 0.75))
+                    }
+                    .buttonStyle(.plain)
+                    .help(ac.label)
+                }
+                ColorPicker(L("自定义", "Custom"), selection: customAccentBinding, supportsOpacity: false)
+                    .font(.system(size: 10))
+                    .controlSize(.mini)
+                    .fixedSize()
+                Spacer()
+                Text(L("背景", "Background")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58))
+                ColorPicker("", selection: customBackgroundBinding, supportsOpacity: false)
+                    .labelsHidden()
+                    .controlSize(.mini)
+                if !config.customBackgroundHex.isEmpty {
+                    chipButton(L("恢复主题底色", "Reset"), selected: false) { config.customBackgroundHex = "" }
+                }
+            }
+            HStack(spacing: 8) {
+                Text(L("面板", "Panel")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58)).frame(width: 48, alignment: .leading)
+                Slider(value: $config.panelOpacity, in: 0.80...1.0)
+                    .controlSize(.mini)
+                    .frame(width: 110)
+                Text("\(Int(round(config.panelOpacity * 100)))%")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(palette.ink(0.7))
+                    .frame(width: 34, alignment: .leading)
+                Spacer()
+                Text(L("文字对比", "Contrast")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58))
+                Slider(value: $config.textContrast, in: 0.8...1.3)
+                    .controlSize(.mini)
+                    .frame(width: 110)
+                Text(String(format: "%.2f×", config.textContrast))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(palette.ink(0.7))
+                    .frame(width: 40, alignment: .leading)
+            }
+        }
+    }
+
     private var settingsTab: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 8) {
-                    Text(L("形态", "Style")).font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.58)).frame(width: 48, alignment: .leading)
+                    Text(L("形态", "Style")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58)).frame(width: 48, alignment: .leading)
                     ForEach(NotchStyle.allCases) { st in
                         chipButton(st.label, selected: config.style == st) { config.style = st }
                     }
                     Spacer()
-                    Text(L("材质", "Glass")).font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.58))
-                    ForEach(NotchSurface.allCases) { sf in
-                        chipButton(sf.label, selected: config.surface == sf) { config.surface = sf }
-                    }
                 }
 
+                appearanceSettings
+
                 HStack(spacing: 8) {
-                    Text(L("透光度", "Opacity")).font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.58)).frame(width: 48, alignment: .leading)
+                    Text(L("透光度", "Opacity")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58)).frame(width: 48, alignment: .leading)
                     Slider(value: $config.idleOpacity, in: 0.35...1.0)
                         .controlSize(.mini)
                         .frame(width: 140)
                     Text("\(Int(round(config.idleOpacity * 100)))%")
                         .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.7))
+                        .foregroundStyle(palette.ink(0.7))
                         .frame(width: 34, alignment: .leading)
                     Spacer()
                     if config.style == .menuBar {
-                        Text(L("悬停", "Hover")).font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.58))
+                        Text(L("悬停", "Hover")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58))
                         ForEach(NotchHoverExpand.allCases) { he in
                             chipButton(he.label, selected: config.hoverExpand == he) { config.hoverExpand = he }
                         }
                     } else {
-                        Text(L("常态", "Idle")).font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.58))
+                        Text(L("常态", "Idle")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58))
                         ForEach(NotchDisplayMode.allCases) { mode in
                             chipButton(mode.label, selected: config.displayMode == mode) { config.displayMode = mode }
                         }
@@ -3717,28 +4399,28 @@ private struct NotchPillContainerView: View {
 
                 if config.style == .menuBar {
                     HStack(spacing: 7) {
-                        Text(L("菜单栏", "Bar")).font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.58)).frame(width: 48, alignment: .leading)
+                        Text(L("菜单栏", "Bar")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58)).frame(width: 48, alignment: .leading)
                         chipButton(L("合并小狗", "Merge pup"), selected: config.mergeMenuBarIcon) {
                             config.mergeMenuBarIcon.toggle()
                         }
                         Spacer()
-                        Text(L("顶距", "Gap")).font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.58))
+                        Text(L("顶距", "Gap")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58))
                         Slider(value: $config.verticalGap, in: 0...20, step: 1)
                             .controlSize(.mini)
                             .frame(width: 96)
                         Text("\(Int(config.verticalGap))px")
                             .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.68))
+                            .foregroundStyle(palette.ink(0.68))
                             .frame(width: 28, alignment: .trailing)
                     }
                     Text(L("按住 ⌘ 拖动胶囊可自由摆放 · 左键/悬停看状态 · 右键或点「主面板」开 VibeDeck", "Hold ⌘ + drag pill to position · Left-click/hover for status · Right-click or App for VibeDeck"))
                         .font(.system(size: 9.5))
-                        .foregroundStyle(.white.opacity(0.46))
+                        .foregroundStyle(palette.ink(0.46))
                         .lineLimit(1)
                         .padding(.leading, 54)
                 } else {
                     HStack(spacing: 8) {
-                        Text(L("位置", "Offset")).font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.58)).frame(width: 48, alignment: .leading)
+                        Text(L("位置", "Offset")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58)).frame(width: 48, alignment: .leading)
                         Slider(value: $config.horizontalOffset, in: -400...400, step: 8)
                             .controlSize(.mini)
                             .frame(width: 150)
@@ -3747,24 +4429,24 @@ private struct NotchPillContainerView: View {
                         }
                         Spacer()
                         if config.style == .floatingIsland {
-                            Text(L("顶距", "Gap")).font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.58))
+                            Text(L("顶距", "Gap")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58))
                             Slider(value: $config.verticalGap, in: 0...20, step: 1)
                                 .controlSize(.mini)
                                 .frame(width: 86)
                             Text("\(Int(config.verticalGap))px")
                                 .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(.white.opacity(0.68))
+                                .foregroundStyle(palette.ink(0.68))
                                 .frame(width: 30, alignment: .trailing)
                         }
                     }
 
                     HStack(spacing: 8) {
-                        Text(L("悬停", "Hover")).font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.58)).frame(width: 48, alignment: .leading)
+                        Text(L("悬停", "Hover")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58)).frame(width: 48, alignment: .leading)
                         ForEach(NotchHoverExpand.allCases) { he in
                             chipButton(he.label, selected: config.hoverExpand == he) { config.hoverExpand = he }
                         }
                         Spacer()
-                        Text(L("屏幕", "Screen")).font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.58))
+                        Text(L("屏幕", "Screen")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58))
                         ForEach(NotchScreenScope.allCases) { sc in
                             chipButton(sc.label, selected: config.screenScope == sc) { config.screenScope = sc }
                         }
@@ -3772,7 +4454,7 @@ private struct NotchPillContainerView: View {
 
                     if config.screenScope == .single && state.screenNames.count > 1 {
                         HStack(spacing: 6) {
-                            Text(L("指定", "Target")).font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.58)).frame(width: 48, alignment: .leading)
+                            Text(L("指定", "Target")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58)).frame(width: 48, alignment: .leading)
                             ForEach(state.screenNames, id: \.id) { scr in
                                 chipButton(L("屏\(scr.index + 1) · \(scr.name)", "D\(scr.index + 1) · \(scr.name)"), selected: config.pinnedScreenIndex == scr.index) {
                                     config.pinnedScreenIndex = scr.index
@@ -3783,7 +4465,7 @@ private struct NotchPillContainerView: View {
                 }
 
                 HStack(spacing: 6) {
-                    Text(L("指标", "Chips")).font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.58)).frame(width: 48, alignment: .leading)
+                    Text(L("指标", "Chips")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58)).frame(width: 48, alignment: .leading)
                     chipButton(L("运行", "Run"), selected: config.showRunning) { config.showRunning.toggle() }
                     chipButton(L("待确认", "Pend"), selected: config.showPending) { config.showPending.toggle() }
                     chipButton(L("额度", "Quota"), selected: config.showQuota) { config.showQuota.toggle() }
@@ -3796,7 +4478,7 @@ private struct NotchPillContainerView: View {
                 }
 
                 HStack(spacing: 6) {
-                    Text(L("热键", "Keys")).font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.58)).frame(width: 48, alignment: .leading)
+                    Text(L("热键", "Keys")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58)).frame(width: 48, alignment: .leading)
                     chipButton(config.hotkeyEnabled ? L("已开启", "On") : L("已关闭", "Off"), selected: config.hotkeyEnabled) {
                         config.hotkeyEnabled.toggle()
                     }
@@ -3804,13 +4486,13 @@ private struct NotchPillContainerView: View {
                         Spacer()
                         Text(L("点按「录制」后直接按下键盘组合（Esc 取消）", "Click Record then press shortcut (Esc cancels)"))
                             .font(.system(size: 9.5))
-                            .foregroundStyle(.white.opacity(0.45))
+                            .foregroundStyle(palette.ink(0.45))
                     }
                 }
 
                 if config.hotkeyEnabled {
                     HStack(spacing: 5) {
-                        Text(L("切屏", "Switch")).font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.58)).frame(width: 48, alignment: .leading)
+                        Text(L("切屏", "Switch")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58)).frame(width: 48, alignment: .leading)
                         recorderChipButton(
                             current: config.switchHotkey.label,
                             isRecording: recorder.activeTarget == .switchScreen
@@ -3828,7 +4510,7 @@ private struct NotchPillContainerView: View {
                     }
 
                     HStack(spacing: 5) {
-                        Text(L("展开", "Hub")).font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.58)).frame(width: 48, alignment: .leading)
+                        Text(L("展开", "Hub")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58)).frame(width: 48, alignment: .leading)
                         recorderChipButton(
                             current: config.drawerHotkey.label,
                             isRecording: recorder.activeTarget == .toggleDrawer
@@ -3847,7 +4529,7 @@ private struct NotchPillContainerView: View {
                 }
             }
             .padding(8)
-            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Color.white.opacity(0.05)))
+            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(palette.ink(0.05)))
         }
     }
 
@@ -3855,7 +4537,7 @@ private struct NotchPillContainerView: View {
         Button(action: action) {
             HStack(spacing: 4) {
                 Circle()
-                    .fill(isRecording ? Color(red: 0.36, green: 0.74, blue: 1.0) : Color.white.opacity(0.35))
+                    .fill(isRecording ? palette.tone(Color(red: 0.36, green: 0.74, blue: 1.0)) : palette.ink(0.35))
                     .frame(width: 5, height: 5)
                 Text(isRecording ? L("请按组合键…", "Press keys…") : "\(current) · \(L("录制", "Rec"))")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -3863,12 +4545,12 @@ private struct NotchPillContainerView: View {
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
             .background(
-                Capsule().fill(isRecording ? Color(red: 0.24, green: 0.58, blue: 0.96).opacity(0.35) : Color.white.opacity(0.14))
+                Capsule().fill(isRecording ? palette.tone(Color(red: 0.24, green: 0.58, blue: 0.96)).opacity(0.35) : palette.ink(0.14))
             )
             .overlay(
-                Capsule().strokeBorder(isRecording ? Color(red: 0.44, green: 0.78, blue: 1.0) : Color.white.opacity(0.22), lineWidth: 0.75)
+                Capsule().strokeBorder(isRecording ? palette.tone(Color(red: 0.44, green: 0.78, blue: 1.0)) : palette.ink(0.22), lineWidth: 0.75)
             )
-            .foregroundStyle(.white)
+            .foregroundStyle(palette.ink(0.92))
             .lineLimit(1)
         }
         .buttonStyle(.plain)
@@ -3880,8 +4562,8 @@ private struct NotchPillContainerView: View {
                 .font(.system(size: 10, weight: selected ? .semibold : .medium))
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3)
-                .background(Capsule().fill(selected ? Color.white.opacity(0.22) : Color.white.opacity(0.07)))
-                .foregroundStyle(selected ? .white : .white.opacity(0.64))
+                .background(Capsule().fill(selected ? palette.ink(0.22) : palette.ink(0.07)))
+                .foregroundStyle(selected ? .white : palette.ink(0.64))
                 .lineLimit(1)
         }
         .buttonStyle(.plain)
@@ -3906,17 +4588,17 @@ private struct NotchPillContainerView: View {
 
         return HStack(spacing: 6) {
             Circle()
-                .fill(state.orca.anyReachable ? (hasAlerts ? .orange : Color(red: 0.30, green: 0.88, blue: 0.56)) : Color(red: 1.0, green: 0.42, blue: 0.35))
+                .fill(state.orca.anyReachable ? (hasAlerts ? palette.orange : palette.tone(Color(red: 0.30, green: 0.88, blue: 0.56))) : palette.tone(Color(red: 1.0, green: 0.42, blue: 0.35)))
                 .frame(width: 5.5, height: 5.5)
             Text(summaryText)
                 .font(.system(size: 9.5, design: .monospaced))
-                .foregroundStyle(hasAlerts ? Color(red: 1.0, green: 0.80, blue: 0.48) : .white.opacity(0.54))
+                .foregroundStyle(hasAlerts ? palette.tone(Color(red: 1.0, green: 0.80, blue: 0.48)) : palette.ink(0.54))
                 .lineLimit(1)
             Spacer()
             if config.hotkeyEnabled {
                 Text("\(config.switchHotkey.label) \(L("切屏", "Switch")) · \(config.drawerHotkey.label) \(L("固定/收起", "Pin/Hide"))")
                     .font(.system(size: 9.5, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.45))
+                    .foregroundStyle(palette.ink(0.45))
             }
         }
     }
