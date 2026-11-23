@@ -1820,7 +1820,115 @@ def _collect_wsl_proc_tasks(now, proc_root="/proc", scratch_root="/mnt/wsl/wsl-s
             })
 
     tasks.sort(key=lambda t: t.get("started_at") or 0, reverse=True)
-    return tasks, recent_tasks, hub_info
+    lanes = _group_wsl_lanes(procs, children, tasks, now)
+    return tasks, recent_tasks, hub_info, lanes
+
+_LANE_RES = (
+    re.compile(r"(/mnt/wsl/[^/]+/work/[^/]+)"),
+    re.compile(r"(/(?:home/[^/]+|root)/orca/workspaces/[^/]+/[^/]+)"),
+    re.compile(r"(/home/[^/]+/\.sched/(?:work|runs|worktrees)/[^/]+)"),
+)
+_LANE_CPU_CACHE = "/tmp/vibedeck-lane-cpu.json"
+
+def _lane_of(text):
+    for rx in _LANE_RES:
+        m = rx.search(text or "")
+        if m:
+            return m.group(1)
+    return None
+
+def _group_wsl_lanes(procs, children, tasks, now, cpu_cache_path=None):
+    """Group every working process by its lane (work directory), from the same /proc pass.
+
+    A process belongs to the lane in its cwd, else in its own arguments, else its nearest ancestor's lane.
+    Shells, trivial helpers and daemons are not counted. CPU% is the delta since the previous sample
+    (cached in /tmp), falling back to the lifetime average for processes seen for the first time."""
+    cpu_cache_path = cpu_cache_path or _LANE_CPU_CACHE
+    lane_of = {}
+
+    def resolve(pid, depth=0):
+        if pid in lane_of:
+            return lane_of[pid]
+        p = procs.get(pid)
+        if p is None or depth > 24:
+            return None
+        lane = _lane_of(p["cwd"]) or _lane_of(p["cmd"])
+        if lane is None and p["ppid"] > 1:
+            lane = resolve(p["ppid"], depth + 1)
+        lane_of[pid] = lane
+        return lane
+
+    try:
+        with open(cpu_cache_path, "r", encoding="utf-8") as fh:
+            prev = json.load(fh)
+        prev_t = float(prev.get("t") or 0)
+        prev_cpu = prev.get("cpu") or {}
+    except (OSError, ValueError, TypeError, AttributeError):
+        prev_t, prev_cpu = 0.0, {}
+    dt = now - prev_t if prev_t else 0.0
+
+    lanes = {}
+    cur_cpu = {}
+    for pid, p in procs.items():
+        base0 = os.path.basename(p["argv"][0]).lower() if p["argv"] else ""
+        if base0 in _SHELL_BASES or base0 in _TRIVIAL_CHILD_BASES or base0 in ("timeout", "env", "nohup", "setsid", "ps"):
+            continue
+        if _is_wsl_daemon_cmd(p["cmd"].lower(), p["argv"]):
+            continue
+        lane = resolve(pid)
+        if lane is None:
+            continue
+        cur_cpu[str(pid)] = [p["cpu_s"], p["started_at"]]
+        old = prev_cpu.get(str(pid))
+        if old and dt > 0.5 and old[1] == p["started_at"]:
+            pct = max(0.0, (p["cpu_s"] - old[0]) / dt * 100.0)
+        elif p["started_at"]:
+            pct = p["cpu_s"] / max(1.0, now - p["started_at"]) * 100.0
+        else:
+            pct = 0.0
+        g = lanes.setdefault(lane, {"procs": []})
+        g["procs"].append({
+            "pid": pid,
+            "name": base0,
+            "cmd": _shorten_cmd(p["argv"], 110),
+            "cpu_pct": round(pct, 1),
+            "rss_mb": p["rss_mb"] or 0.0,
+            "started_at": round(p["started_at"], 1) if p["started_at"] else None,
+        })
+    try:
+        tmp = cpu_cache_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"t": now, "cpu": cur_cpu}, fh)
+        os.replace(tmp, cpu_cache_path)
+    except OSError:
+        pass
+
+    out = []
+    for path, g in lanes.items():
+        rows = g["procs"]
+        rows.sort(key=lambda r: (-r["cpu_pct"], -(r["rss_mb"] or 0)))
+        starts = [r["started_at"] for r in rows if r["started_at"]]
+        kinds = collections.Counter(r["name"] for r in rows)
+        agents = []
+        for t in tasks:
+            if _lane_of(t.get("cwd") or "") == path or _lane_of(t.get("command") or "") == path:
+                agents.append({"agent": t.get("agent") or "", "model": t.get("model") or "", "effort": t.get("effort") or "",
+                               "pid": t.get("pid"), "task_id": t.get("id")})
+        out.append({
+            "id": "lane:" + path,
+            "path": path,
+            "name": os.path.basename(path),
+            "root": path.split("/work/")[0] if "/work/" in path else os.path.dirname(path),
+            "proc_count": len(rows),
+            "cpu_pct": round(sum(r["cpu_pct"] for r in rows), 1),
+            "rss_mb": round(sum(r["rss_mb"] or 0 for r in rows), 1),
+            "started_at": min(starts) if starts else None,
+            "kinds": [[k, n] for k, n in kinds.most_common(6)],
+            "agents": agents,
+            "procs": rows[:40],
+        })
+    out.sort(key=lambda l: (-l["proc_count"], l["name"]))
+    return out
 
 def _collect_sched_summary(home, now, cache_path="/tmp/vibedeck-sched-summary-cache.json", hub_info=None):
     state_path = os.path.join(home, ".sched", "state.json")
@@ -1978,13 +2086,14 @@ def _collect_sched_summary(home, now, cache_path="/tmp/vibedeck-sched-summary-ca
 def collect_tasks(home, now=None, proc_root="/proc", scratch_root="/mnt/wsl/wsl-scratch", cache_path="/tmp/vibedeck-sched-summary-cache.json"):
     ts_now = time.time() if now is None else float(now)
     vitals = _collect_host_vitals(home, proc_root=proc_root, scratch_root=scratch_root)
-    tasks, recent_tasks, hub_info = _collect_wsl_proc_tasks(ts_now, proc_root=proc_root, scratch_root=scratch_root)
+    tasks, recent_tasks, hub_info, lanes = _collect_wsl_proc_tasks(ts_now, proc_root=proc_root, scratch_root=scratch_root)
     sched = _collect_sched_summary(home, ts_now, cache_path=cache_path, hub_info=hub_info)
     return {
         "sampled_at": round(ts_now, 1),
         "host_vitals": vitals,
         "tasks": tasks,
         "recent_tasks": recent_tasks,
+        "lanes": lanes,
         "sched": sched,
     }
 
@@ -3258,6 +3367,12 @@ def _tasks_selftest(tmp):
     mkproc(103, 102, "python3", ["python3", "-m", "pytest", "tests/test_eval.py"], rss_kb=307200, start_s=510)
     mkproc(104, 101, "sleep", ["sleep", "5"], rss_kb=1024, start_s=511)
     mkproc(105, 1, "node", ["node", "/home/xixilys/.npm-global/bin/dsh", "--patch", os.path.join(scratch_root, "p.patch")], rss_kb=122880, start_s=515, cwd_target=ws_dir)
+    lane_a = "/mnt/wsl/dse-dev/work/be-w85-lane-a-1123"
+    mkproc(200, 1, "bash", ["bash", "-c", "run.sh"], rss_kb=4096, start_s=600, cwd_target=lane_a)
+    mkproc(201, 200, "python3", ["python3", "run_unittest.py", "--jobs", "4"], rss_kb=512000, start_s=601, cwd_target=lane_a)
+    mkproc(202, 201, "gem5.opt", ["/opt/gem5/gem5.opt", "--outdir=/mnt/wsl/wsl-scratch/dse-tmp/x"], rss_kb=1024000, start_s=602, cwd_target="/mnt/wsl/wsl-scratch/dse-tmp/x")
+    mkproc(203, 201, "pytest", ["pytest", "tests"], rss_kb=256000, start_s=603, cwd_target=lane_a + "/tests")
+    mkproc(204, 1, "claude", ["claude", "-p", "--model", "claude-opus-5-5"], rss_kb=300000, start_s=604, cwd_target="/home/xixilys/orca/workspaces/vibedeck/squid/Sources")
 
     state_doc = {
         "schema": "sched-state/v2",
@@ -3288,7 +3403,24 @@ def _tasks_selftest(tmp):
     os.utime(rc_done, (now_ts - 120, now_ts - 120))
     os.utime(out_active, (now_ts - 15, now_ts - 15))
 
-    res1 = collect_tasks(home_dir, now=now_ts, proc_root=proc_root, scratch_root=scratch_root, cache_path=cache_path)
+    global _LANE_CPU_CACHE
+    saved_lane_cache, _LANE_CPU_CACHE = _LANE_CPU_CACHE, os.path.join(troot, "lane-cpu.json")
+    try:
+        res1 = collect_tasks(home_dir, now=now_ts, proc_root=proc_root, scratch_root=scratch_root, cache_path=cache_path)
+        lanes = {l["name"]: l for l in res1["lanes"]}
+        la = lanes["be-w85-lane-a-1123"]
+        assert la["proc_count"] == 3 and la["root"] == "/mnt/wsl/dse-dev", la  # bash excluded; gem5 inherits from parent
+        assert sorted(p["pid"] for p in la["procs"]) == [201, 202, 203] and abs(la["rss_mb"] - 1750.0) < 0.1, la
+        assert la["started_at"] is not None and la["cpu_pct"] >= 0
+        lb = lanes["squid"]
+        assert lb["path"].endswith("/orca/workspaces/vibedeck/squid") and lb["proc_count"] == 1
+        assert lb["agents"] and lb["agents"][0]["agent"] == "claude", lb
+        res1b = collect_tasks(home_dir, now=now_ts + 10, proc_root=proc_root, scratch_root=scratch_root, cache_path=cache_path)
+        la2 = {l["name"]: l for l in res1b["lanes"]}["be-w85-lane-a-1123"]
+        assert la2["cpu_pct"] == 0.0, la2  # cpu_s unchanged between samples -> delta 0%
+    finally:
+        _LANE_CPU_CACHE = saved_lane_cache
+    res1["tasks"] = [t for t in res1["tasks"] if t["pid"] not in (201, 203, 204)]
     assert len(res1["tasks"]) == 2, res1["tasks"]
     by_id = {t["id"]: t for t in res1["tasks"]}
     t0 = by_id["agydisp:1795_active"]
