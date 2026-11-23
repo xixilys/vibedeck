@@ -1096,6 +1096,15 @@ final class NotchHUDController: NSObject {
         started = true
         self.openDashboardAction = openDashboard
 
+        // `io.github.xixilys.vibedeck.openTasks` (distributed notification): open the hub on the 任务观测 tab of the
+        // screen under the pointer. Lets scripts and the owner's bots jump straight to the board without a hotkey.
+        DistributedNotificationCenter.default().addObserver(forName: Notification.Name("io.github.xixilys.vibedeck.openTasks"),
+                                                            object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.state.activeTab = .tasks
+            if self.state.visualExpandedScreenID == nil { self.toggleDrawerOnActiveScreen() }
+        }
+
         let cfg = NotchConfig.shared
 
         OrcaMonitor.shared.$snapshot
@@ -2090,7 +2099,7 @@ private struct MenuBarPillView: View {
         var parts = [
             "Mac \(state.orca.macActiveCount)",
             "WSL \(state.orca.wslActiveCount)",
-            L("待确认 \(state.orca.pendingCount)", "Pend \(state.orca.pendingCount)")
+            L("待确认 \(state.orca.urgentCount) · 未读 \(state.orca.pendingCount - state.orca.urgentCount)", "To confirm \(state.orca.urgentCount) · unread \(state.orca.pendingCount - state.orca.urgentCount)")
         ]
         if state.orca.blockedTaskCount > 0 {
             parts.append(L("异常 \(state.orca.blockedTaskCount)", "Alert \(state.orca.blockedTaskCount)"))
@@ -2289,6 +2298,7 @@ private struct NotchPillContainerView: View {
     @State private var replyErrorMessageId: String? = nil
     @State private var expandedTaskIDs: Set<String> = []
     @State private var taskFilter: NotchTaskFilter = .all
+    @State private var showTaskDetails = false
     @State private var actionToast: String? = nil
 
     private var placement: NotchGeometry.Placement {
@@ -2422,6 +2432,17 @@ private struct NotchPillContainerView: View {
 
     @ViewBuilder
     private var surfaceBackground: some View {
+        ZStack {
+            surfaceMaterial
+            // Expanded hub is fully opaque so terminal text behind the panel never bleeds through the numbers.
+            if isVisuallyExpanded {
+                Color(red: 0.045, green: 0.048, blue: 0.06)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var surfaceMaterial: some View {
         switch config.surface {
         case .frostedGlass:
             ZStack {
@@ -2936,15 +2957,52 @@ private struct NotchPillContainerView: View {
 
     // MARK: Tab 2 — Tasks Observability Console
 
+    /// Mainline board first (project -> lanes -> lane detail); collector health, process counts and the raw task list
+    /// are kept in a collapsed "details" section.
     private var tasksTab: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            collectorHealthStrip
-            collectorAlertBanner
-            taskFilterBar
-            taskConsoleList
+        ScrollView(.vertical, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 8) {
+                MainlineBoardView()
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) { showTaskDetails.toggle() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: showTaskDetails ? "chevron.down" : "chevron.right")
+                        Text(L("详情：数据来源、进程数和逐条任务", "Details: data sources, process counts and raw task list"))
+                        Spacer()
+                    }
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.78))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                if showTaskDetails {
+                    collectorHealthStrip
+                    collectorAlertBanner
+                    taskFilterBar
+                    taskDetailList
+                }
+            }
+            .padding(8)
         }
-        .padding(8)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.05)))
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(red: 0.07, green: 0.075, blue: 0.09)))
+    }
+
+    private var taskDetailList: some View {
+        let now = Date().timeIntervalSince1970
+        let items = filteredTasks()
+        return VStack(alignment: .leading, spacing: 5) {
+            if items.isEmpty {
+                Text(L("这个筛选条件下没有任务", "No tasks match current filter"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.7))
+                    .padding(.vertical, 8)
+            } else {
+                ForEach(items) { task in
+                    monitoredTaskRow(task, compact: false, now: now)
+                }
+            }
+        }
     }
 
     private var collectorHealthStrip: some View {
@@ -3037,7 +3095,14 @@ private struct NotchPillContainerView: View {
                 .font(.system(size: 9.5, weight: .semibold))
                 .foregroundStyle(Color(red: 0.48, green: 0.95, blue: 0.65))
         } else if let wsl = state.orca.wslSummary, wsl.reachable {
-            let schedText = [wsl.schedBudgetText, wsl.schedStateAgeSec.map { "sched \($0)s" }]
+            let budget = wsl.schedBudgetText.map { raw -> String in
+                let t = raw.replacingOccurrences(of: "offpeak", with: L("谷时", "off-peak"))
+                    .replacingOccurrences(of: "valley", with: L("谷时", "off-peak"))
+                    .replacingOccurrences(of: "peak", with: L("高峰时段", "peak hours"))
+                    .replacingOccurrences(of: "/", with: " / ")
+                return L("WSL 调度器今日预算 ", "WSL scheduler budget today ") + t
+            }
+            let schedText = [budget, wsl.schedStateAgeSec.map { L("状态 \($0) 秒前更新", "state updated \($0)s ago") }]
                 .compactMap { $0 }
                 .joined(separator: " · ")
             Text(schedText)

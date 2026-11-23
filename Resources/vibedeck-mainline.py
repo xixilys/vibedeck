@@ -499,7 +499,7 @@ def worktree_lane(wt, host, workers_by_path, shells_by_dir, now):
     name = wt.get("displayName") or os.path.basename(path)
     if shell is not None:
         name = "轮次外壳（agy）· " + name
-        agent_labels = agent_labels or []
+        agent_labels = agent_labels or [model_label("agy", shell.get("shell_model") or "") or "Gemini"]
     created = wt.get("createdAt")
     last = wt.get("lastActivityAt") or wt.get("lastOutputAt")
     branch = (wt.get("branch") or "").replace("refs/heads/", "")

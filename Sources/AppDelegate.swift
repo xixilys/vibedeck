@@ -115,6 +115,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         UsageHistory.shared.start()
         NerfDetector.shared.start()
         OrcaMonitor.shared.start()
+        MainlineMonitor.shared.start()
         NotchHUDController.shared.start { [weak self] in
             self?.showPanelFromNotch()
         }

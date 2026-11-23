@@ -338,6 +338,34 @@ final class OrcaMonitor: ObservableObject {
         }
     }
 
+    /// Already-fetched Orca / WSL data for the lane board helper (no extra CLI calls): stdin JSON of vibedeck-mainline.py.
+    func boardInputsJSON() -> Data {
+        stateLock.lock()
+        let lc = localCache
+        let rc = remoteCache
+        stateLock.unlock()
+        func result(_ data: Data?, _ key: String) -> Any {
+            guard let data,
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let res = root["result"] as? [String: Any] else { return [] }
+            return res[key] ?? []
+        }
+        func raw(_ data: Data?) -> Any {
+            guard let data, let obj = try? JSONSerialization.jsonObject(with: data) else { return [] }
+            return obj
+        }
+        let wslProbe = rc.probes["wsl"]
+        let payload: [String: Any] = [
+            "mac_worktrees": result(lc.worktreeData, "worktrees"),
+            "mac_workers": result(lc.workerData, "workers"),
+            "wsl_worktrees": result(rc.wslWorktreeData, "worktrees"),
+            "wsl_workers": result(rc.wslWorkerData, "workers"),
+            "wsl_lanes": raw(wslProbe?.lanesJSON),
+            "sched_runs": raw(wslProbe?.schedRunsJSON),
+        ]
+        return (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+    }
+
     func dismissPending(_ item: OrcaPendingItem) {
         stateLock.lock()
         dismissed[item.id] = max(dismissed[item.id] ?? 0, item.updatedAt)
@@ -357,6 +385,10 @@ final class OrcaMonitor: ObservableObject {
 
     func focusItem(_ item: OrcaPendingItem) {
         focusWorktree(worktreeId: item.worktreeId, paneKey: item.paneKey, terminalHandle: nil, environment: item.environment)
+    }
+
+    func focusWorktreeId(_ worktreeId: String, environment: String?) {
+        focusWorktree(worktreeId: worktreeId, paneKey: nil, environment: environment)
     }
 
     func focusTask(_ task: MonitoredTask) {
@@ -525,7 +557,7 @@ final class OrcaMonitor: ObservableObject {
         }
         group.enter()
         concurrent.async {
-            worktreeData = Self.runOrca(["worktree", "ps", "--limit", "40", "--json"], timeout: 4.0)
+            worktreeData = Self.runOrca(["worktree", "ps", "--limit", "200", "--json"], timeout: 4.0)
             group.leave()
         }
         group.enter()
@@ -613,7 +645,7 @@ final class OrcaMonitor: ObservableObject {
             }
             group.enter()
             concurrent.async {
-                wslWorktreeData = Self.runOrca(["worktree", "ps", "--environment", "wsl", "--limit", "30", "--json"], timeout: 4.5)
+                wslWorktreeData = Self.runOrca(["worktree", "ps", "--environment", "wsl", "--limit", "200", "--json"], timeout: 4.5)
                 group.leave()
             }
             group.enter()
@@ -996,6 +1028,8 @@ final class OrcaMonitor: ObservableObject {
                 guard !isArchived, unread else { continue }
                 let wtAgents = wt["agents"] as? [[String: Any]] ?? []
                 guard !wtAgents.isEmpty else { continue }
+                // An agent is still working here: it is already counted as running, not as an unread result.
+                if wtAgents.contains(where: { runningStates.contains((($0["state"] as? String) ?? "").lowercased()) }) { continue }
 
                 let worktreeId = (wt["worktreeId"] as? String) ?? ""
                 let displayName = (wt["displayName"] as? String) ?? ""
@@ -1644,7 +1678,7 @@ final class OrcaMonitor: ObservableObject {
                         }
                     }
                     var finalStatus: TaskStatus = (rawStatus == "failed") ? .failed : .done
-                    var phase = rc.map { "rc=\($0)" } ?? rawStatus
+                    var phase = rc.map { $0 == 0 ? L("已结束，退出码 0（成功）", "Finished, exit 0") : L("已结束，退出码 \($0)（失败）", "Finished, exit \($0) (failed)") } ?? rawStatus
                     let (jobLogTail, _) = logPath.map { readFileTailLines(atPath: $0, maxLines: 5) } ?? ("", nil)
                     var extraLogTail = jobLogTail
                     var swarmWarn: String? = nil
@@ -1709,7 +1743,7 @@ final class OrcaMonitor: ObservableObject {
         }
 
         let detail = dirExists
-            ? L("\(roundCount)轮 · \(jobCount)作业", "\(roundCount) loops · \(jobCount) jobs")
+            ? L("轮次外壳 \(roundCount) · 后台作业 \(jobCount)", "\(roundCount) round shells · \(jobCount) jobs")
             : L("未配置 agy-rounds", "No agy-rounds")
         let health = CollectorHealth(
             id: "agy-rounds",
@@ -1728,6 +1762,17 @@ final class OrcaMonitor: ObservableObject {
             matchedTerminalHandles: matchedHandles,
             matchedPaneKeys: matchedPaneKeys
         )
+    }
+
+    /// "运行 2 · 待确认 1 · 未读 3": approvals/inbox questions need a decision, unread are finished replies to read.
+    static func orcaCountsText(running: Int, pending: [OrcaPendingItem]) -> String {
+        let urgent = pending.filter(\.isUrgent).count
+        let unread = pending.count - urgent
+        var zh = ["运行 \(running)"]
+        var en = ["\(running) running"]
+        if urgent > 0 { zh.append("待确认 \(urgent)"); en.append("\(urgent) to confirm") }
+        if unread > 0 { zh.append("未读 \(unread)"); en.append("\(unread) unread") }
+        return L(zh.joined(separator: " · "), en.joined(separator: " · "))
     }
 
     static func mergeSnapshot(
@@ -1762,7 +1807,16 @@ final class OrcaMonitor: ObservableObject {
         )
         let macOrcaReachable = snap.reachable
         let macOrcaRunning = snap.running
-        let macOrcaPendingCount = snap.pending.count
+        // agy round shells finish a turn every few minutes and Orca marks their worktree unread each time; the shell
+        // is already tracked by the Agy row and the mainline board, so those are not "pending" for the owner.
+        let shellDirs = Set((agyScan?.active ?? []).filter { $0.source == .agyRound }.compactMap(\.cwd))
+        if !shellDirs.isEmpty {
+            snap.pending.removeAll { item in
+                guard item.kind == .unread, let wt = item.worktreeId else { return false }
+                return shellDirs.contains { wt.hasSuffix("::" + $0) }
+            }
+        }
+        let snapMacPending = snap.pending
 
         let wslOrcaSnap = parseSnapshot(
             agentListJSON: wslOrcaAgentsJSON,
@@ -2001,7 +2055,7 @@ final class OrcaMonitor: ObservableObject {
             updatedAt: macUpdatedAt > 0 ? macUpdatedAt : nil,
             activeCount: macOrcaRunning.count,
             detail: macOrcaReachable
-                ? L("\(macOrcaRunning.count)运行 · \(macOrcaPendingCount)待确", "\(macOrcaRunning.count) run · \(macOrcaPendingCount) pend")
+                ? Self.orcaCountsText(running: macOrcaRunning.count, pending: snapMacPending)
                 : L("离线", "Offline"),
             warning: macOrcaReachable ? nil : L("Mac Orca CLI 无响应", "Mac Orca CLI unreachable")
         ))
@@ -2017,7 +2071,7 @@ final class OrcaMonitor: ObservableObject {
                 updatedAt: wslOrcaUpdatedAt,
                 activeCount: wslOrcaSnap.runningCount,
                 detail: wslOrcaSnap.reachable
-                    ? L("\(wslOrcaSnap.runningCount)运行 · \(wslOrcaSnap.pendingCount)待确", "\(wslOrcaSnap.runningCount) run · \(wslOrcaSnap.pendingCount) pend")
+                    ? Self.orcaCountsText(running: wslOrcaSnap.runningCount, pending: wslOrcaSnap.pending)
                     : L("离线", "Offline"),
                 warning: wslOrcaSnap.reachable ? nil : wslOrcaError
             ))
@@ -2025,7 +2079,7 @@ final class OrcaMonitor: ObservableObject {
 
         if let wslProbe = remoteProbes["wsl"] {
             let activeWSL = wslProbe.tasks.count + wslProbe.sched.activeRuns.count
-            let hubText = wslProbe.sched.present ? (wslProbe.sched.hubAlive ? "sched在线" : "sched停") : "无sched"
+            let hubText = wslProbe.sched.present ? (wslProbe.sched.hubAlive ? L("调度器在线", "scheduler up") : L("调度器停了", "scheduler down")) : L("没有调度器", "no scheduler")
             collectors.append(CollectorHealth(
                 id: "wsl-tasks",
                 label: L("WSL 运行态", "WSL Runtime"),
@@ -2033,7 +2087,7 @@ final class OrcaMonitor: ObservableObject {
                 latencyMs: wslProbe.latencyMs,
                 updatedAt: remoteUpdatedAt["wsl"] ?? wslProbe.sampledAt,
                 activeCount: activeWSL,
-                detail: L("进程 \(wslProbe.tasks.count) · \(hubText)", "\(wslProbe.tasks.count) proc · \(hubText)"),
+                detail: L("工作进程 \(wslProbe.laneProcCount) · 工作目录 \(wslProbe.laneCount) · \(hubText)", "\(wslProbe.laneProcCount) processes · \(wslProbe.laneCount) work dirs · \(hubText)"),
                 warning: wslProbe.sched.warnings.first
             ))
             snap.wslSummary = WSLHostSummary(
@@ -2091,7 +2145,7 @@ final class OrcaMonitor: ObservableObject {
                     latencyMs: probe.latencyMs,
                     updatedAt: remoteUpdatedAt[host] ?? probe.sampledAt,
                     activeCount: probe.tasks.count + probe.sched.activeRuns.count,
-                    detail: L("进程 \(probe.tasks.count)", "\(probe.tasks.count) proc"),
+                    detail: L("工作进程 \(probe.laneProcCount) · 工作目录 \(probe.laneCount)", "\(probe.laneProcCount) processes · \(probe.laneCount) work dirs"),
                     warning: probe.sched.warnings.first
                 ))
             } else if let err = remoteErrors[host] {
@@ -2149,6 +2203,35 @@ final class OrcaMonitor: ObservableObject {
         return snap
     }
 
+    /// Same payload as `boardInputsJSON()`, fetched synchronously (for `--debug-board`).
+    static func liveBoardInputsSync() -> Data {
+        let group = DispatchGroup()
+        let q = DispatchQueue.global(qos: .utility)
+        var wt: Data?, wk: Data?, wwt: Data?, wwk: Data?
+        var probe: RemoteCollector.RemoteTaskProbe?
+        group.enter(); q.async { wt = runOrca(["worktree", "ps", "--limit", "200", "--json"], timeout: 8); group.leave() }
+        group.enter(); q.async { wk = runOrca(["orchestration", "worker-list", "--json"], timeout: 8); group.leave() }
+        group.enter(); q.async { wwt = runOrca(["worktree", "ps", "--environment", "wsl", "--limit", "200", "--json"], timeout: 8); group.leave() }
+        group.enter(); q.async { wwk = runOrca(["orchestration", "worker-list", "--environment", "wsl", "--json"], timeout: 8); group.leave() }
+        group.enter(); q.async {
+            if case .success(let p) = RemoteCollector.pullTasks(host: "wsl", timeout: 10) { probe = p }
+            group.leave()
+        }
+        group.wait()
+        func result(_ data: Data?, _ key: String) -> Any {
+            guard let data, let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let res = root["result"] as? [String: Any] else { return [] }
+            return res[key] ?? []
+        }
+        func raw(_ data: Data?) -> Any { data.flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? [] }
+        let payload: [String: Any] = [
+            "mac_worktrees": result(wt, "worktrees"), "mac_workers": result(wk, "workers"),
+            "wsl_worktrees": result(wwt, "worktrees"), "wsl_workers": result(wwk, "workers"),
+            "wsl_lanes": raw(probe?.lanesJSON), "sched_runs": raw(probe?.schedRunsJSON),
+        ]
+        return (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+    }
+
     static func collectLiveSnapshotSync() -> OrcaSnapshot {
         let concurrent = DispatchQueue.global(qos: .utility)
         let localGroup = DispatchGroup()
@@ -2160,7 +2243,7 @@ final class OrcaMonitor: ObservableObject {
         var localWorkers: Data?
 
         localGroup.enter(); concurrent.async { localAgents = runOrca(["agent", "list", "--json"], timeout: 4.5); localGroup.leave() }
-        localGroup.enter(); concurrent.async { localWorktrees = runOrca(["worktree", "ps", "--limit", "40", "--json"], timeout: 4.5); localGroup.leave() }
+        localGroup.enter(); concurrent.async { localWorktrees = runOrca(["worktree", "ps", "--limit", "200", "--json"], timeout: 4.5); localGroup.leave() }
         localGroup.enter(); concurrent.async { localInbox = runOrca(["orchestration", "inbox", "--json"], timeout: 4.5); localGroup.leave() }
         localGroup.enter(); concurrent.async { localTermsData = runOrca(["terminal", "list", "--json"], timeout: 4.5); localGroup.leave() }
         localGroup.enter(); concurrent.async { localWorkers = runOrca(["orchestration", "worker-list", "--json"], timeout: 4.5); localGroup.leave() }
@@ -2182,7 +2265,7 @@ final class OrcaMonitor: ObservableObject {
 
         if hasWSL {
             remoteGroup.enter(); concurrent.async { wslAgents = runOrca(["agent", "list", "--environment", "wsl", "--json"], timeout: 4.5); remoteGroup.leave() }
-            remoteGroup.enter(); concurrent.async { wslWorktrees = runOrca(["worktree", "ps", "--environment", "wsl", "--limit", "30", "--json"], timeout: 4.5); remoteGroup.leave() }
+            remoteGroup.enter(); concurrent.async { wslWorktrees = runOrca(["worktree", "ps", "--environment", "wsl", "--limit", "200", "--json"], timeout: 4.5); remoteGroup.leave() }
             remoteGroup.enter(); concurrent.async { wslInbox = runOrca(["orchestration", "inbox", "--environment", "wsl", "--json"], timeout: 4.5); remoteGroup.leave() }
             remoteGroup.enter(); concurrent.async { wslWorkers = runOrca(["orchestration", "worker-list", "--environment", "wsl", "--json"], timeout: 4.5); remoteGroup.leave() }
         }

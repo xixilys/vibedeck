@@ -37,7 +37,7 @@ if CommandLine.arguments.contains("--sync-prices") {
 }
 
 // Read-only diagnostics wait for discovery explicitly; normal UI readers use the cache.
-if CommandLine.arguments.contains("--debug-devices") || CommandLine.arguments.contains("--debug-remote") || CommandLine.arguments.contains("--debug-tasks") {
+if CommandLine.arguments.contains("--debug-devices") || CommandLine.arguments.contains("--debug-remote") || CommandLine.arguments.contains("--debug-tasks") || CommandLine.arguments.contains("--debug-board") {
     let discovery = DispatchSemaphore(value: 0)
     RemoteCollector.refreshDiscoveryIfDue(force: true) { discovery.signal() }
     _ = discovery.wait(timeout: .now() + 6)
@@ -83,6 +83,46 @@ if CommandLine.arguments.contains("--debug-tasks") {
     }
     for task in snap.recentTasks {
         print("RECENT [\(task.host.rawValue)/\(task.source.rawValue)/\(task.status.rawValue)] proj=\(task.project) title=\(task.title) phase=\(task.phaseText)")
+    }
+    exit(0)
+}
+
+// `VibeDeck --debug-board [--inputs FILE] [--render OUT.png]`: what the 任务观测 board shows, as text (and optionally a PNG).
+if CommandLine.arguments.contains("--debug-board") {
+    let args = CommandLine.arguments
+    func opt(_ name: String) -> String? { args.firstIndex(of: name).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } }
+    let inputs = opt("--inputs").flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) } ?? OrcaMonitor.liveBoardInputsSync()
+    guard let script = MainlineMonitor.scriptPath() else { print("vibedeck-mainline.py not found"); exit(1) }
+    let (out, err) = MainlineMonitor.runPython(script: script, args: ["--stdin"], stdin: inputs, timeout: 30)
+    guard let out, let root = try? MainlineMonitor.decodeRoot(out) else { print("board helper failed: \(err ?? "no output")"); exit(1) }
+    let now = Date().timeIntervalSince1970
+    for p in root.projects {
+        let mix = p.modelMix.map { "\($0.name)x\($0.count)" }.joined(separator: ",")
+        print("PROJECT \(p.name) status=\(p.statusKind) worktrees=\(p.worktreeCount) lanes=\(p.laneCount) agents=\(p.activeAgents) mix=[\(mix)] counts=\(p.counts.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ","))")
+        if let s = p.shell {
+            print("  shell alive=\(s.shellAlive ?? false) board=\(s.board != nil) now=\(s.board?.now ?? s.fallbackNext ?? "") pending=\(s.pendingCount ?? 0) cost=\(String(format: "%.4f", s.costTodayUsd ?? 0)) roundsToday=\(s.roundsToday ?? 0) lastCommitAgo=\(s.lastCommitAt.map { MBFormat.elapsed(now - $0) } ?? "never") progressAgo=\(s.board?.progressAt.map { MBFormat.elapsed(now - $0) } ?? "-")")
+        }
+        for l in p.laneList where l.status != "idle" {
+            print("  LANE [\(l.status)] \(l.kindLabel) | \(l.name) | agents=\(l.agents.joined(separator: ",")) | wsl=\(l.info?.wslLane?.name ?? "-") procs=\(l.info?.wslLane?.procCount ?? 0)")
+        }
+    }
+    if let qq = root.qq { print("QQ alive=\(qq.alive ?? false) outbox=\(qq.outboxCount ?? 0) stuck=\(qq.outboxStuck ?? 0)") }
+    if let path = opt("--render") {
+        _ = NSApplication.shared
+        MainlineMonitor.shared.inject(root)
+        let firstLane = root.projects.first?.laneList.first { $0.status == "running" }?.id
+        MainActor.assumeIsolated {
+            let view = MainlineBoardView(large: true, expandAll: true, openLanes: Set([firstLane].compactMap { $0 }))
+                .padding(14).frame(width: 900).background(Color(red: 0.06, green: 0.065, blue: 0.08))
+                .environment(\.colorScheme, .dark)
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 2
+            if let img = renderer.nsImage, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+               let png = rep.representation(using: .png, properties: [:]) {
+                try? png.write(to: URL(fileURLWithPath: path))
+                print("rendered \(path)")
+            }
+        }
     }
     exit(0)
 }

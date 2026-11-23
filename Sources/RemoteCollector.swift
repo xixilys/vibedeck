@@ -662,6 +662,11 @@ enum RemoteCollector {
         var tasks: [RemoteTaskItem]
         var recentTasks: [RemoteTaskItem]
         var sched: RemoteSchedSummary
+        /// Raw `lanes` (processes grouped by work directory) and sched `active_runs`, forwarded as-is to the lane board.
+        var lanesJSON: Data? = nil
+        var schedRunsJSON: Data? = nil
+        var laneCount: Int = 0
+        var laneProcCount: Int = 0
     }
 
     static func pullTasks(host: String, timeout: TimeInterval = 8) -> Result<RemoteTaskProbe, RemoteFailure> {
@@ -782,6 +787,8 @@ enum RemoteCollector {
             warnings: warnings
         )
 
+        let rawLanes = (tasksPayload["lanes"] as? [[String: Any]]) ?? []
+        let rawRuns = (rawSched["active_runs"] as? [[String: Any]]) ?? []
         return RemoteTaskProbe(
             host: host,
             sampledAt: sampledAt,
@@ -789,7 +796,11 @@ enum RemoteCollector {
             vitals: vitals,
             tasks: activeTasks,
             recentTasks: recentTasks,
-            sched: sched
+            sched: sched,
+            lanesJSON: try? JSONSerialization.data(withJSONObject: rawLanes),
+            schedRunsJSON: try? JSONSerialization.data(withJSONObject: rawRuns),
+            laneCount: rawLanes.count,
+            laneProcCount: rawLanes.reduce(0) { $0 + ((($1["proc_count"] as? NSNumber)?.intValue) ?? 0) }
         )
     }
 

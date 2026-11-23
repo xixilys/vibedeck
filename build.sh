@@ -72,7 +72,7 @@ for ARCH in ${ARCHS}; do
         Sources/PricingViews.swift \
         Sources/DashboardView.swift \
         Sources/DevicePicker.swift Sources/MenuBarPet.swift \
-        Sources/OrcaMonitor.swift Sources/NotchHUD.swift \
+        Sources/OrcaMonitor.swift Sources/NotchHUD.swift Sources/MainlineBoard.swift \
         Sources/AppDelegate.swift \
         Sources/main.swift \
         "${OUTPUT_DIR}/FanSMC-${ARCH}.o" \
@@ -100,6 +100,7 @@ mv "${OUTPUT_DIR}/VibeDeckFanHelper" "${APP_BUNDLE}/Contents/Library/LaunchServi
 cp Resources/Info.plist "${APP_BUNDLE}/Contents/Info.plist"
 cp Resources/vibedeck-proxy.py "${APP_BUNDLE}/Contents/Resources/vibedeck-proxy.py"
 cp Resources/vibedeck-collector.py "${APP_BUNDLE}/Contents/Resources/vibedeck-collector.py"
+cp Resources/vibedeck-mainline.py "${APP_BUNDLE}/Contents/Resources/vibedeck-mainline.py"
 cp Resources/prices.builtin.json "${APP_BUNDLE}/Contents/Resources/prices.builtin.json"
 if [ -f Resources/AppIcon.icns ]; then
     cp Resources/AppIcon.icns "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
