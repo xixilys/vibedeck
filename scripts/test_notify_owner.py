@@ -218,3 +218,75 @@ def test_post_notification_function_is_safe(env, monkeypatch):
     monkeypatch.setenv("NOTIFY_OWNER_NO_POST", "1")
     assert mod.post_distributed_notification() is False
     assert mod.NOTIFICATION_NAME == "io.github.xixilys.vibedeck.alertsUpdated"
+
+
+def dedup_state(env):
+    return json.loads((env["state"] / ".notify_dedup.json").read_text())
+
+
+def test_qq_failure_does_not_record_success_and_retry_sends(env):
+    # Outbox path is a regular file → mkdir/write fails → partial (rc 1).
+    env["outbox"].parent.mkdir(parents=True, exist_ok=True)
+    env["outbox"].write_text("not a directory")
+    res, _ = run(env, *base("--hud", "--qq"), check_rc=1)
+    assert res["status"] == "partial" and any(e.startswith("qq:") for e in res["errors"])
+    entry = dedup_state(env)["keys"]["k1"]
+    assert "last_sent_at" not in entry and entry["last_errors"], "a failed QQ send must not count as sent"
+    # Fix the outbox and retry the identical command: not blocked by the cooldown.
+    env["outbox"].unlink()
+    res2, _ = run(env, *base("--hud", "--qq"))
+    assert res2["status"] == "sent" and res2["id"] != res["id"]
+    assert [f.suffix for f in env["outbox"].iterdir()] == [".txt"]
+    entry = dedup_state(env)["keys"]["k1"]
+    assert entry["alert_id"] == res2["id"] and entry["count"] == 1 and entry["last_sent_at"] == res2["created_at"]
+    # HUD keeps one item for the key (the retry replaced the partial one).
+    (item,) = alerts(env)["items"]
+    assert item["id"] == res2["id"]
+    # And only now does the cooldown apply.
+    res3, _ = run(env, *base("--hud", "--qq"))
+    assert res3["status"] == "dedup_skipped"
+
+
+def test_cc_xixi_failure_does_not_block_retry(env):
+    good_orca = env["env"]["NOTIFY_OWNER_ORCA_BIN"]
+    env["env"]["NOTIFY_OWNER_ORCA_BIN"] = "/usr/bin/false"
+    res, _ = run(env, *base("--qq", "--cc-xixi"), check_rc=1)
+    assert res["status"] == "partial" and any(e.startswith("cc_xixi") for e in res["errors"])
+    assert "last_sent_at" not in dedup_state(env)["keys"]["k1"]
+    env["env"]["NOTIFY_OWNER_ORCA_BIN"] = good_orca
+    res2, _ = run(env, *base("--qq", "--cc-xixi"))
+    assert res2["status"] == "sent" and res2["cc_xixi_rc"] == 0
+    assert len(env["log"].read_text().splitlines()) == 1
+
+
+def test_failure_after_acked_success_keeps_previous_record(env):
+    first, _ = run(env, *base("--qq"))
+    ack = {"items": [{"id": first["id"], "dedup_key": "k1", "acked_at": time.time() + 0.01}]}
+    (env["state"] / "hud-alerts-ack.json").write_text(json.dumps(ack))
+    env["env"]["NOTIFY_OWNER_ORCA_BIN"] = "/usr/bin/false"
+    run(env, *base("--qq", "--cc-xixi"), check_rc=1)
+    entry = dedup_state(env)["keys"]["k1"]
+    assert entry["alert_id"] == first["id"] and entry["count"] == 1, "previous success record kept as-is"
+    res, _ = run(env, *base("--qq"))
+    assert res["status"] == "sent", "acked + failed attempt → retry must go out"
+
+
+def test_resend_right_after_ack_gets_strictly_newer_version(env):
+    first, _ = run(env, *base("--hud"))
+    # Ack stamped slightly in the future (clock jitter / rounding): the resend must still be newer than the ack.
+    acked_at = time.time() + 0.5
+    (env["state"] / "hud-alerts-ack.json").write_text(json.dumps(
+        {"items": [{"id": first["id"], "dedup_key": "k1", "acked_at": acked_at}]}))
+    res, _ = run(env, *base("--hud"))
+    assert res["status"] == "sent" and res["id"] != first["id"]
+    (item,) = alerts(env)["items"]
+    assert item["id"] == res["id"] and item["created_at"] > acked_at and item["created_at"] == res["created_at"]
+    assert item["expires_at"] > item["created_at"]
+    # VibeDeck's rule (hide by key only when acked_at >= created_at) therefore shows it.
+    assert not acked_at >= item["created_at"]
+
+
+def test_created_at_is_monotonic_per_key(env):
+    a, _ = run(env, *base("--hud", "--cooldown", "0"))
+    b, _ = run(env, *base("--hud", "--cooldown", "0"))
+    assert b["created_at"] > a["created_at"]

@@ -329,6 +329,24 @@ final class OrcaMonitor: ObservableObject {
     private var botAlertItems: [OrcaPendingItem] = []
     private var botAlertsMtime: TimeInterval = -1
     private var botAlertsAckMtime: TimeInterval = -1
+    /// Bot-alert parse ordering (under `stateLock`): a parse that started earlier never overwrites a newer one.
+    private var botAlertsParseSeq: UInt64 = 0
+    private var botAlertsAppliedParseSeq: UInt64 = 0
+    /// Ids acked in this process (under `stateLock`). Filtered out of every publish so an in-flight publish that
+    /// read the ack file before our write landed cannot resurrect the item. Alert ids are unique per send.
+    private var locallyAckedBotIDs: [String: TimeInterval] = [:]
+
+    /// Monotonic generations (all under `stateLock` except `appliedPublishSeq`, which is main-thread only).
+    /// `epoch` bumps on stop(): polls started before it drop their results. `localSeq` / `remoteSeq` order cache
+    /// writes. `publishSeq` is taken when a publish copies the caches; the main thread applies only a newer one,
+    /// and a dismiss / ack raises the floor so publishes computed before it cannot bring the item back.
+    private var epoch: UInt64 = 0
+    private var localSeqIssued: UInt64 = 0
+    private var localSeqWritten: UInt64 = 0
+    private var remoteSeqIssued: UInt64 = 0
+    private var remoteSeqWritten: UInt64 = 0
+    private var publishSeq: UInt64 = 0
+    private var appliedPublishSeq: UInt64 = 0
 
     private static let runningStates: Set<String> = [
         "working", "running", "thinking", "in_progress", "in-progress"
@@ -359,6 +377,7 @@ final class OrcaMonitor: ObservableObject {
     func stop() {
         stateLock.lock()
         started = false
+        epoch &+= 1
         nextPollTimer?.cancel()
         nextPollTimer = nil
         nextRemotePollTimer?.cancel()
@@ -424,9 +443,11 @@ final class OrcaMonitor: ObservableObject {
         stateLock.lock()
         dismissed[item.id] = max(dismissed[item.id] ?? 0, item.updatedAt)
         persistDismissedLocked()
+        let barrier = bumpPublishBarrierLocked()
         stateLock.unlock()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.appliedPublishSeq = max(self.appliedPublishSeq, barrier)
             var updated = self.snapshot
             updated.pending.removeAll { $0.id == item.id }
             self.snapshot = updated
@@ -595,6 +616,9 @@ final class OrcaMonitor: ObservableObject {
         guard started else { stateLock.unlock(); return }
         if polling { stateLock.unlock(); return }
         polling = true
+        let myEpoch = epoch
+        localSeqIssued &+= 1
+        let mySeq = localSeqIssued
         stateLock.unlock()
 
         defer {
@@ -646,6 +670,15 @@ final class OrcaMonitor: ObservableObject {
         let omittedEnvs = Self.parseOmittedEnvironments(agentData)
 
         stateLock.lock()
+        // Drop results from before a stop() or older than what is already cached.
+        guard myEpoch == epoch, mySeq > localSeqWritten else {
+            // A stop()+start() while we were fetching swallowed the new start's poll (we held `polling`): re-kick.
+            let restart = started
+            stateLock.unlock()
+            if restart { queue.async { [weak self] in self?.pollOnce() } }
+            return
+        }
+        localSeqWritten = mySeq
         localCache.agentData = agentData
         localCache.worktreeData = worktreeData
         localCache.inboxData = inboxData
@@ -678,6 +711,9 @@ final class OrcaMonitor: ObservableObject {
         remotePolling = true
         remoteCache.lastRemoteAttemptAt = now
         let shouldQueryWSLOrca = remoteCache.hasWSLEnvironment
+        let myEpoch = epoch
+        remoteSeqIssued &+= 1
+        let mySeq = remoteSeqIssued
         stateLock.unlock()
 
         defer {
@@ -752,6 +788,13 @@ final class OrcaMonitor: ObservableObject {
 
         let anyRemoteOK = !newProbes.isEmpty || (shouldQueryWSLOrca && wslAgentData != nil)
         stateLock.lock()
+        guard myEpoch == epoch, mySeq > remoteSeqWritten else {
+            let restart = started
+            stateLock.unlock()
+            if restart { remoteQueue.async { [weak self] in self?.pollRemoteOnce(force: true) } }
+            return
+        }
+        remoteSeqWritten = mySeq
         if shouldQueryWSLOrca {
             remoteCache.wslAgentData = wslAgentData
             remoteCache.wslWorktreeData = wslWorktreeData
@@ -794,6 +837,8 @@ final class OrcaMonitor: ObservableObject {
     @discardableResult
     private func publishMergedSnapshot(now: TimeInterval) -> OrcaSnapshot {
         stateLock.lock()
+        publishSeq &+= 1
+        let seq = publishSeq
         let lc = localCache
         let rc = remoteCache
         let dismissedCopy = dismissed
@@ -822,7 +867,11 @@ final class OrcaMonitor: ObservableObject {
             dismissed: dismissedCopy,
             now: now
         )
-        let next = Self.withBotAlerts(merged, alerts: currentBotAlerts(now: now), now: now)
+        let alerts = currentBotAlerts(now: now)
+        stateLock.lock()
+        let locallyAcked = locallyAckedBotIDs
+        stateLock.unlock()
+        let next = Self.withBotAlerts(merged, alerts: alerts.filter { locallyAcked[$0.id] == nil }, now: now)
 
         let healthSig = next.collectors.map { "\($0.id):\($0.reachable ? "ok" : "off"):\($0.activeCount)" }.joined(separator: ",")
         let logSig = "mac=\(next.macActiveCount) wsl=\(next.wslActiveCount) pending=\(next.pendingCount) recent=\(next.recentTasks.count) collectors=[\(healthSig)]"
@@ -836,11 +885,20 @@ final class OrcaMonitor: ObservableObject {
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            // A publish computed from older caches (or before a dismiss / ack) that lands late is dropped.
+            guard seq > self.appliedPublishSeq else { return }
+            self.appliedPublishSeq = seq
             if !self.snapshot.contentEquals(next) || (self.snapshot.updatedAt == 0 && next.updatedAt > 0) {
                 self.snapshot = next
             }
         }
         return next
+    }
+
+    /// Caller holds `stateLock`. Publishes that copied the caches before this point are stale.
+    private func bumpPublishBarrierLocked() -> UInt64 {
+        publishSeq &+= 1
+        return publishSeq
     }
 
     private func scheduleNextPoll(snapshot: OrcaSnapshot) {
@@ -2429,8 +2487,11 @@ extension OrcaMonitor {
             let expires = num(raw, "expires_at")
             if let expires, expires <= now { continue }
             let dedup = str(raw, "dedup_key") ?? id
-            if let ackAt = acks.ids[id], ackAt >= created - 1 { continue }
-            if let ackAt = acks.dedupKeys[dedup], ackAt >= created - 1 { continue }
+            // Strict version compare: an ack hides only alerts created at or before it. `notify-owner` stamps every
+            // resend with a fresh id and a created_at strictly above any ack of its key, so a resend 0.2 s after
+            // 「已读」 is visible at once (the old `created - 1` slack swallowed it).
+            if let ackAt = acks.ids[id], ackAt >= created { continue }
+            if let ackAt = acks.dedupKeys[dedup], ackAt >= created { continue }
             seen.insert(id)
             let t = raw["target"] as? [String: Any] ?? [:]
             let target = BotAlertTarget(
@@ -2504,6 +2565,8 @@ extension OrcaMonitor {
         stateLock.lock()
         let stale = force || am != botAlertsMtime || km != botAlertsAckMtime
         let cached = botAlertItems
+        botAlertsParseSeq &+= stale ? 1 : 0
+        let mySeq = botAlertsParseSeq
         stateLock.unlock()
         guard stale else { return cached }
         let parsed = Self.parseBotAlerts(
@@ -2512,10 +2575,13 @@ extension OrcaMonitor {
             now: now
         )
         stateLock.lock()
+        defer { stateLock.unlock() }
+        // A parse that started after ours already stored a newer view (e.g. right after an ack): keep it.
+        guard mySeq > botAlertsAppliedParseSeq else { return botAlertItems }
+        botAlertsAppliedParseSeq = mySeq
         botAlertItems = parsed
         botAlertsMtime = am
         botAlertsAckMtime = km
-        stateLock.unlock()
         return parsed
     }
 
@@ -2533,8 +2599,17 @@ extension OrcaMonitor {
         guard item.kind == .botAlert else { return }
         let rawID = item.id.hasPrefix("bot:") ? String(item.id.dropFirst(4)) : item.id
         let dedup = item.botAlert?.dedupKey ?? rawID
+        stateLock.lock()
+        let ackedAt = Date().timeIntervalSince1970
+        locallyAckedBotIDs[item.id] = ackedAt
+        if locallyAckedBotIDs.count > 500 {  // ids are unique per send; drop the oldest day+ entries
+            locallyAckedBotIDs = locallyAckedBotIDs.filter { ackedAt - $0.value < 86400 }
+        }
+        let barrier = bumpPublishBarrierLocked()
+        stateLock.unlock()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.appliedPublishSeq = max(self.appliedPublishSeq, barrier)
             var updated = self.snapshot
             updated.pending.removeAll { $0.id == item.id }
             self.snapshot = updated

@@ -661,6 +661,14 @@ if CommandLine.arguments.contains("--selftest") {
         // An alert re-sent after an ack (newer created_at) shows again.
         let ackOld = try! JSONSerialization.data(withJSONObject: ["items": [["id": "b", "acked_at": now - 500]]])
         precondition(OrcaMonitor.parseBotAlerts(alertsData: alerts, ackData: ackOld, now: now).contains { $0.id == "bot:b" })
+        // Resend 0.2 s after 「已读」 (same dedup_key, new id, newer created_at) must show; the old `created - 1` slack hid it.
+        let resend = try! JSONSerialization.data(withJSONObject: ["version": 1, "items": [
+            item("re2", "urgent", created: now, dedup: "k-re"), item("same", "urgent", created: now - 3, dedup: "k-same")]])
+        let ackRe = try! JSONSerialization.data(withJSONObject: ["items": [
+            ["id": "re1", "dedup_key": "k-re", "acked_at": now - 0.2], ["id": "same", "dedup_key": "k-same", "acked_at": now - 3]]])
+        let reParsed = OrcaMonitor.parseBotAlerts(alertsData: resend, ackData: ackRe, now: now)
+        precondition(reParsed.contains { $0.id == "bot:re2" }, "resend right after an ack of the same key is visible")
+        precondition(!reParsed.contains { $0.id == "bot:same" }, "ack at exactly created_at hides that alert")
         var snap = OrcaSnapshot()
         snap.pending = [OrcaPendingItem(id: "inbox:1", kind: .inbox, title: "q", subtitle: "", preview: "", updatedAt: now)]
         let merged = OrcaMonitor.withBotAlerts(snap, alerts: parsed, now: now)

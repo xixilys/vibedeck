@@ -496,6 +496,13 @@ struct NotchPalette {
         let v = min(1, o * contrast)
         return isLight ? Color(red: 0.08, green: 0.09, blue: 0.11).opacity(min(1, v * 1.02)) : Color.white.opacity(v)
     }
+    /// Selected chip/tab/segment fill. On light themes a near-solid dark ink pill (white text on it is ~13:1);
+    /// on dark themes the original translucent white fill. Never pair `.white` text with `ink(...)` fills on light.
+    func selectedFill(_ darkOpacity: Double) -> Color {
+        isLight ? Color(red: 0.08, green: 0.09, blue: 0.11).opacity(0.88) : Color.white.opacity(darkOpacity)
+    }
+    /// Text on `selectedFill`: white on both (dark pill on light themes, translucent white on dark themes).
+    var selectedInk: Color { Color.white }
     var accent: Color { accentColor }
     var green: Color { isLight ? Color(red: 0.06, green: 0.58, blue: 0.30) : Color(red: 0.30, green: 0.86, blue: 0.56) }
     var orange: Color { isLight ? Color(red: 0.86, green: 0.42, blue: 0.02) : .orange }
@@ -1259,6 +1266,9 @@ final class NotchHUDController: NSObject {
     private var cancellables: Set<AnyCancellable> = []
     private var screenObserver: NSObjectProtocol?
     private var activeSpaceObserver: NSObjectProtocol?
+    /// Block-based DistributedNotificationCenter tokens (openTasks / openBoardWindow / alertsUpdated); removed in
+    /// stop() so a stop()+start() cycle never registers the same handler twice.
+    private var distributedObservers: [NSObjectProtocol] = []
     private var globalMouseMonitor: Any?
     private var localKeyMonitor: Any?
     private var activeScreenTimer: Timer?
@@ -1280,23 +1290,26 @@ final class NotchHUDController: NSObject {
 
         // `io.github.xixilys.vibedeck.openTasks` (distributed notification): open the hub on the 任务观测 tab of the
         // screen under the pointer. Lets scripts and the owner's bots jump straight to the board without a hotkey.
-        DistributedNotificationCenter.default().addObserver(forName: Notification.Name("io.github.xixilys.vibedeck.openTasks"),
-                                                            object: nil, queue: .main) { [weak self] _ in
+        let dnc = DistributedNotificationCenter.default()
+        distributedObservers.forEach { dnc.removeObserver($0) }
+        distributedObservers.removeAll()
+        distributedObservers.append(dnc.addObserver(forName: Notification.Name("io.github.xixilys.vibedeck.openTasks"),
+                                                    object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.state.activeTab = .tasks
             if self.state.visualExpandedScreenID == nil { self.toggleDrawerOnActiveScreen() }
-        }
+        })
 
-        DistributedNotificationCenter.default().addObserver(forName: Notification.Name("io.github.xixilys.vibedeck.openBoardWindow"),
-                                                            object: nil, queue: .main) { _ in
+        distributedObservers.append(dnc.addObserver(forName: Notification.Name("io.github.xixilys.vibedeck.openBoardWindow"),
+                                                    object: nil, queue: .main) { _ in
             MainlineWindowController.shared.show()
-        }
+        })
 
         // `notify-owner --hud` rewrites hud-alerts.json and posts this: re-read at once (no polling needed).
-        DistributedNotificationCenter.default().addObserver(forName: OrcaMonitor.botAlertsUpdatedNotification,
-                                                            object: nil, queue: .main) { _ in
+        distributedObservers.append(dnc.addObserver(forName: OrcaMonitor.botAlertsUpdatedNotification,
+                                                    object: nil, queue: .main) { _ in
             OrcaMonitor.shared.reloadBotAlertsNow()
-        }
+        })
 
         let cfg = NotchConfig.shared
 
@@ -1464,6 +1477,8 @@ final class NotchHUDController: NSObject {
         prewarmWork?.cancel()
         if let obs = screenObserver { NotificationCenter.default.removeObserver(obs); screenObserver = nil }
         if let obs = activeSpaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(obs); activeSpaceObserver = nil }
+        distributedObservers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
+        distributedObservers.removeAll()
         for (_, pair) in panels { pair.panel.close() }
         panels.removeAll()
         cancellables.removeAll()
@@ -3070,9 +3085,9 @@ private struct NotchPillContainerView: View {
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
                             .background(
-                                Capsule().fill(selected ? palette.ink(0.18) : Color.clear)
+                                Capsule().fill(selected ? palette.selectedFill(0.18) : Color.clear)
                             )
-                            .foregroundStyle(selected ? .white : palette.ink(0.62))
+                            .foregroundStyle(selected ? palette.selectedInk : palette.ink(0.62))
                     }
                     .buttonStyle(.plain)
                 }
@@ -3092,9 +3107,9 @@ private struct NotchPillContainerView: View {
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 3)
                                 .background(
-                                    Capsule().fill(isCur ? palette.ink(0.20) : palette.ink(0.06))
+                                    Capsule().fill(isCur ? palette.selectedFill(0.20) : palette.ink(0.06))
                                 )
-                                .foregroundStyle(isCur ? .white : palette.ink(0.62))
+                                .foregroundStyle(isCur ? palette.selectedInk : palette.ink(0.62))
                         }
                         .buttonStyle(.plain)
                         .help(scr.name)
@@ -3570,7 +3585,12 @@ private struct NotchPillContainerView: View {
     private var tasksTab: some View {
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: 8) {
+                // MainlineBoardView draws fixed light-on-dark ink, so it keeps its own dark card on every theme;
+                // the details section below uses palette ink and therefore sits on the theme's card instead.
                 MainlineBoardView()
+                    .padding(6)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(red: 0.07, green: 0.075, blue: 0.09)))
+                VStack(alignment: .leading, spacing: 8) {
                 Button {
                     withAnimation(.easeInOut(duration: 0.15)) { showTaskDetails.toggle() }
                 } label: {
@@ -3590,10 +3610,14 @@ private struct NotchPillContainerView: View {
                     taskFilterBar
                     taskDetailList
                 }
+                }
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.card))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(palette.cardStroke, lineWidth: 0.75))
             }
             .padding(8)
         }
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.tone(Color(red: 0.07, green: 0.075, blue: 0.09))))
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.isLight ? Color.clear : Color(red: 0.07, green: 0.075, blue: 0.09)))
     }
 
     private var taskDetailList: some View {
@@ -3686,8 +3710,8 @@ private struct NotchPillContainerView: View {
                     Text(f.label)
                         .font(.system(size: 10, weight: sel ? .semibold : .medium))
                         .padding(.horizontal, 7).padding(.vertical, 3)
-                        .background(Capsule().fill(sel ? palette.ink(0.22) : palette.ink(0.06)))
-                        .foregroundStyle(sel ? .white : palette.ink(0.64))
+                        .background(Capsule().fill(sel ? palette.selectedFill(0.22) : palette.ink(0.06)))
+                        .foregroundStyle(sel ? palette.selectedInk : palette.ink(0.64))
                 }
                 .buttonStyle(.plain)
             }
@@ -4562,8 +4586,8 @@ private struct NotchPillContainerView: View {
                 .font(.system(size: 10, weight: selected ? .semibold : .medium))
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3)
-                .background(Capsule().fill(selected ? palette.ink(0.22) : palette.ink(0.07)))
-                .foregroundStyle(selected ? .white : palette.ink(0.64))
+                .background(Capsule().fill(selected ? palette.selectedFill(0.22) : palette.ink(0.07)))
+                .foregroundStyle(selected ? palette.selectedInk : palette.ink(0.64))
                 .lineLimit(1)
         }
         .buttonStyle(.plain)

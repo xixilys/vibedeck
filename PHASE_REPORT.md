@@ -47,3 +47,46 @@ Branch `xixilys/vibedeck-hud-smooth-alerts` (cut from `74b98e3`). **Not installe
 ## Not done yet
 - No GUI launch of the new build, so the running instance is not disturbed by a second status bar item. Frame timing and the light-theme visuals still need to be checked by hand or reviewed by a separate reviewer before backing up and switching `/Applications/VibeDeck.app`.
 - `notify-owner` is not yet in `~/.local/lib/orca-bot-shared/`, and neither bot has been wired to call it yet.
+
+---
+
+## Follow-up: fixes for the 586773a cross-family review (2 × P0, 2 × P1)
+
+Source: Codex read-only review `vibedeck_review_586773a/run_r2/artifacts/seq_1_verifier.md` (verdict FIX_BEFORE_DEPLOY).
+
+### P0-1 Light-theme selected states were unreadable (`Sources/NotchHUD.swift`)
+- New `NotchPalette.selectedFill(_:)` / `selectedInk`. On the light themes (`lightPaper` / `warmPaper` / `mistGray`, and `followSystem` when it resolves to light) the selected fill is a dark pill `rgb(0.08,0.09,0.11)` at 0.88 opacity with white text. Estimated contrast over white is about 13:1 (and still > 10:1 over warm white or mist grey), which clears the 4.5:1 requirement. Dark themes keep their original translucent-white fill.
+- Four places changed: tab bar selection, screen switcher (屏1/屏2), task filter `taskFilterBar`, and settings options `chip(...)`. I re-checked the whole file: no remaining `.white` foreground paired with an `ink(...)` fill. The remaining `.white` text belongs to the collapsed island/notch pill, which always has a dark base (the reviewer already confirmed that direction is correct).
+- Tasks tab: `MainlineBoardView` uses fixed light ink, so it now sits on its own dark card on every theme. The details area below it uses the theme card plus palette ink, so the board's white text no longer lands on a light background.
+
+### P0-2 Resend right after "已读" was swallowed, and a failure was recorded as a successful dedup
+- Swift (`OrcaMonitor.parseBotAlerts`): `acked_at >= created_at - 1` is now a strict `acked_at >= created_at` (same rule for id and dedup_key).
+- CLI (`scripts/notify-owner`):
+  - Under the writer lock, every new alert gets a fresh id. Its `created_at` is forced strictly above all of these: the ack time of this key, the ack time of the previous id, the previous `last_sent_at`, and the previous `last_created_at`. So even if the ack timestamp is slightly ahead (clock or rounding), the resend still shows.
+  - Only a run where **every** requested channel succeeds writes the dedup success record (`last_sent_at` / `alert_id` / `count`). If QQ, cc_xixi, or the HUD write fails (rc 1 `partial`), the previous success record stays untouched and only `last_failed_at` / `last_errors` are added. Rerunning the same command right away is not blocked by the cooldown.
+  - The HUD write now also catches `OSError` and reports it as `partial` instead of crashing with a stack trace.
+  - Known trade-off: when QQ succeeded but cc_xixi failed, a retry sends that QQ message again (repeat delivery is preferred over losing a notification).
+- 5 new pytest cases: QQ failure does not record and the retry goes out; cc_xixi failure does not block the retry; an acked earlier success plus a failure keeps the old record; a resend right after an ack (ack time 0.5 s in the future) still gets `created_at > acked_at`; `created_at` is monotonic for the same key. Against the old script all 5 fail; against the new script all pass.
+- `--selftest` adds: a resend 0.2 s after an ack of the same key is visible; an ack exactly at `created_at` hides that alert.
+
+### P1 Concurrent overwrites and observer leak
+- `NotchHUDController`: the three `DistributedNotificationCenter` block observers (openTasks / openBoardWindow / alertsUpdated) now keep their tokens. `stop()` removes them, and `start()` clears any leftovers before registering, so repeated start/stop no longer registers them twice.
+- `OrcaMonitor` gets monotonic generation numbers (all under `stateLock`):
+  - `epoch`: incremented by `stop()`. Local/remote polls that started before it drop their results. If it has since been `start()`ed again, a new poll is kicked off immediately (otherwise the `polling` flag held by the old poll would swallow the new start's first poll and polling would stop).
+  - `localSeq` / `remoteSeq`: writes to the local and remote caches only accept a newer sequence number.
+  - `publishSeq`: taken under the lock when the caches are copied. The main thread only applies snapshots with a higher number, so an older result arriving late is dropped. `dismissPending` / `ackBotAlert` raise this floor, so a publish computed before the dismiss/ack cannot bring the item back.
+  - `botAlertsParseSeq`: an earlier-started parse of `hud-alerts*.json` never overwrites a newer cache.
+  - `locallyAckedBotIDs`: ids acked in this process are filtered out of every publish. This covers the window where the ack file is not yet written but a publish has already read the old cache (ids are unique per send, so filtering by id is safe).
+
+### Verification (this round)
+See the table below.
+
+| Step | Command | Result |
+|---|---|---|
+| Universal build | `OUTPUT_DIR=build ./build.sh` (only writes `build/`) | `rc=0`, 0 `error:`, `x86_64 + arm64` |
+| Signature | `codesign --verify --deep --strict build/VibeDeck.app` | `rc=0`, `Signature=adhoc` |
+| CLI tests | `TMPDIR=<tmp> pytest -q -p no:cacheprovider --basetemp=<tmp>/bt scripts/test_notify_owner.py` | **24 passed** (19 old + 5 new; all 5 new cases fail against the old script) |
+| Binary self-test | `TMPDIR=<tmp>/tmp NOTIFY_OWNER_STATE_DIR=<tmp>/state NOTIFY_OWNER_NO_POST=1 VIBEGAUGE_HISTORY_CACHE=<tmp>/usage-daily.json build/VibeDeck.app/Contents/MacOS/VibeDeck --selftest` | `rc=0`, last line "新增纯函数、Tab 迁移、Agy/Orca/NotchHUD 自测通过" (new pure functions, tab migration, Agy/Orca/NotchHUD self-tests passed); isolated state dir stays empty |
+
+Not touched: `/Applications/VibeDeck.app`, `~/.local/lib/orca-bot-shared/`, real QQ (the tests use a temporary outbox and a fake orca), no push.
+Still needs a person: I did not launch the GUI or look at the three light themes in the real UI. The contrast figure is estimated from the source colour values. The reviewer or the owner can check it by eye before switching `/Applications`.

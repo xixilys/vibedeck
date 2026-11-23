@@ -12,7 +12,11 @@ Channels
   (neither --hud nor --qq given → --hud.)
 
 Dedup: the same --dedup-key inside --cooldown seconds is skipped (prints status `dedup_skipped`, rc 0) unless the
-owner has acked it since (hud-alerts-ack.json written by VibeDeck's 「已读」).
+owner has acked it since (hud-alerts-ack.json written by VibeDeck's 「已读」). Only a run where every requested
+channel succeeded counts as "sent" for dedup; a partial failure (rc 1) leaves the previous record in place, so the
+same command can be retried at once.
+Every new alert gets a fresh id and a `created_at` strictly greater than any ack / previous send of its dedup key,
+so a resend right after 「已读」 is always visible in VibeDeck (which hides by key only when acked_at >= created_at).
 
 Paths (env overrides, used by the tests):
   NOTIFY_OWNER_STATE_DIR  shared dir (default ~/.local/lib/orca-bot-shared): hud-alerts.json, hud-alerts-ack.json,
@@ -216,12 +220,19 @@ def main(argv: list[str] | None = None) -> int:
     dedup_path = sdir / ".notify_dedup.json"
 
     # ---- dedup (read-only check first; re-checked under the writer lock below)
-    def dedup_hit() -> dict | None:
+    def dedup_entry() -> dict:
         state = read_json(dedup_path, {})
         entry = (state.get("keys") or {}).get(args.dedup_key) if isinstance(state.get("keys"), dict) else None
-        if not isinstance(entry, dict):
+        return entry if isinstance(entry, dict) else {}
+
+    def as_time(v) -> float:
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0.0
+
+    def dedup_hit() -> dict | None:
+        entry = dedup_entry()
+        last = as_time(entry.get("last_sent_at"))
+        if last <= 0:
             return None
-        last = float(entry.get("last_sent_at") or 0)
         ack_ids, ack_keys = ack_times(sdir)
         acked_at = max(ack_keys.get(args.dedup_key, 0.0), ack_ids.get(str(entry.get("alert_id") or ""), 0.0))
         if acked_at >= last:
@@ -286,15 +297,32 @@ def main(argv: list[str] | None = None) -> int:
         hit = dedup_hit()  # another bot may have sent the same key while we waited for the lock
         if hit:
             return emit({"status": "dedup_skipped", "dedup_key": args.dedup_key, **hit})
+        prev = dedup_entry()
+        # Monotonic version per dedup key: created_at must be strictly newer than any ack of this key (or of the
+        # previous alert id) and than the previous send, even when the clock barely moved or rounding went down.
+        ack_ids, ack_keys = ack_times(sdir)
+        floor = max(ack_keys.get(args.dedup_key, 0.0), ack_ids.get(str(prev.get("alert_id") or ""), 0.0),
+                    as_time(prev.get("last_sent_at")), as_time(prev.get("last_created_at")))
+        created_at = round(now, 3)
+        if created_at <= floor:
+            created_at = round(floor + 0.001, 3)
+            while created_at <= floor:
+                created_at = round(created_at + 0.001, 3)
+        alert["created_at"] = created_at
+        alert["expires_at"] = round(max(now, created_at) + args.ttl, 3)
+        result["created_at"] = created_at
         if args.hud:
-            root = read_json(sdir / "hud-alerts.json", {})
-            items = root.get("items") if isinstance(root.get("items"), list) else []
-            items = [it for it in items if not (isinstance(it, dict) and it.get("dedup_key") == args.dedup_key)]
-            items = prune_alerts(items + [alert], now)
-            atomic_write_json(sdir / "hud-alerts.json",
-                              {"version": SCHEMA_VERSION, "updated_at": round(now, 3), "items": items})
-            result["hud_items"] = len(items)
-            result["posted"] = post_distributed_notification()
+            try:
+                root = read_json(sdir / "hud-alerts.json", {})
+                items = root.get("items") if isinstance(root.get("items"), list) else []
+                items = [it for it in items if not (isinstance(it, dict) and it.get("dedup_key") == args.dedup_key)]
+                items = prune_alerts(items + [alert], now)
+                atomic_write_json(sdir / "hud-alerts.json",
+                                  {"version": SCHEMA_VERSION, "updated_at": round(now, 3), "items": items})
+                result["hud_items"] = len(items)
+                result["posted"] = post_distributed_notification()
+            except OSError as exc:
+                failures.append(f"hud: {exc}")
         if args.qq:
             try:
                 atomic_write_text(qq_outbox_dir() / qq_name, qq_text + "\n")
@@ -311,12 +339,26 @@ def main(argv: list[str] | None = None) -> int:
                 failures.append(f"cc_xixi: {exc}")
         state = read_json(dedup_path, {})
         keys = state.get("keys") if isinstance(state.get("keys"), dict) else {}
-        prev = keys.get(args.dedup_key) if isinstance(keys.get(args.dedup_key), dict) else {}
-        keys[args.dedup_key] = {"last_sent_at": round(now, 3), "alert_id": alert_id, "source": slug,
-                                "count": int(prev.get("count") or 0) + 1, "title": args.title[:120]}
+        if failures:
+            # Not a successful send: keep the previous success record (last_sent_at / alert_id / count) untouched so
+            # the cooldown never blocks a retry of this failed attempt; only note the failure for diagnosis.
+            entry = dict(prev)
+            entry.update({"last_failed_at": round(now, 3), "last_created_at": created_at,
+                          "last_errors": [f[:200] for f in failures], "source": slug, "title": args.title[:120]})
+        else:
+            entry = {"last_sent_at": created_at, "last_created_at": created_at, "alert_id": alert_id, "source": slug,
+                     "count": int(as_time(prev.get("count"))) + 1, "title": args.title[:120]}
+        keys[args.dedup_key] = entry
+
+        def last_touch(v: dict) -> float:
+            return max(as_time(v.get("last_sent_at")), as_time(v.get("last_failed_at")))
+
         # Forget keys idle for a week so the file stays small.
-        keys = {k: v for k, v in keys.items() if isinstance(v, dict) and now - float(v.get("last_sent_at") or 0) < 7 * 86400}
-        atomic_write_json(dedup_path, {"version": SCHEMA_VERSION, "updated_at": round(now, 3), "keys": keys})
+        keys = {k: v for k, v in keys.items() if isinstance(v, dict) and now - last_touch(v) < 7 * 86400}
+        try:
+            atomic_write_json(dedup_path, {"version": SCHEMA_VERSION, "updated_at": round(now, 3), "keys": keys})
+        except OSError as exc:
+            failures.append(f"dedup_state: {exc}")
     if failures:
         result["status"] = "partial"
         result["errors"] = failures
