@@ -621,7 +621,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         actions.setLaunchAtLogin = { [weak self] on in self?.setLaunchAtLogin(on) }
         actions.setThresholdNotify = { [weak self] on in self?.isThresholdNotifyEnabled = on }
         actions.setExitChangeNotify = { [weak self] on in self?.isExitChangeNotifyEnabled = on }
-        actions.setFontScale = { value in UserDefaults.standard.set(value, forKey: UITheme.scaleKey) }
+        actions.setFontScale = { value in
+            let clamped = min(1.5, max(0.85, value))
+            UserDefaults.standard.set(clamped, forKey: UITheme.scaleKey)
+            NotchConfig.shared.fontScale = clamped
+        }
         actions.installProxy = { [weak self] in
             self?.closePanel()
             self?.installProxy()

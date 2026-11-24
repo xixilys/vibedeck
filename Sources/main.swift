@@ -134,6 +134,7 @@ if CommandLine.arguments.contains("--debug-hud") {
     let isLive = args.contains("--live")
     func opt(_ name: String) -> String? { args.firstIndex(of: name).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } }
     let outDir = opt("--render-dir") ?? "/tmp/vibedeck-hud-shots"
+    let requestedFontScale = opt("--font-scale").flatMap(Double.init)
     try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
 
     let now = Date().timeIntervalSince1970
@@ -190,6 +191,19 @@ if CommandLine.arguments.contains("--debug-hud") {
         _ = NSApplication.shared
         MainActor.assumeIsolated {
             let cfg = NotchConfig.shared
+            let savedScaleObj = UserDefaults.standard.object(forKey: UITheme.scaleKey)
+            let prevFontScale = cfg.fontScale
+            defer {
+                if let savedScaleObj {
+                    UserDefaults.standard.set(savedScaleObj, forKey: UITheme.scaleKey)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: UITheme.scaleKey)
+                }
+                cfg.fontScale = prevFontScale
+            }
+            if let requestedFontScale {
+                cfg.fontScale = min(1.5, max(0.85, requestedFontScale))
+            }
             cfg.style = .menuBar
             cfg.surface = .lightPaper
             if let mbRoot { MainlineMonitor.shared.inject(mbRoot) }
@@ -203,8 +217,9 @@ if CommandLine.arguments.contains("--debug-hud") {
                 hasInitialScan: true,
                 orca: liveOrca
             )
-            let capLayout = NotchHUDController.capsuleLayout(model: capModel, hasToast: false)
-            print("LIVE CAPSULE MODEL: dot=\(capModel.dot) running=\(capModel.runningCount) decisions=\(capModel.decisionCount) criticalPhrase=\"\(capModel.criticalPhrase ?? "")\" width=\(capLayout.totalWidth)")
+            let fs = CGFloat(cfg.fontScale)
+            let capLayout = NotchHUDController.capsuleLayout(model: capModel, hasToast: false, fontScale: fs)
+            print("LIVE CAPSULE MODEL: dot=\(capModel.dot) running=\(capModel.runningCount) decisions=\(capModel.decisionCount) criticalPhrase=\"\(capModel.criticalPhrase ?? "")\" fontScale=\(cfg.fontScale) width=\(capLayout.totalWidth)")
             print("LIVE RUNNING ITEMS (\(liveRunning.count)):")
             for (idx, t) in liveRunning.enumerated() {
                 let plain = NotchPlainText.plainRunningTaskTitle(t)
@@ -249,10 +264,11 @@ if CommandLine.arguments.contains("--debug-hud") {
                 print("rendered \(dest.path)")
             }
 
+            let expW = NotchHUDController.expandedWidth(fontScale: fs)
             let placement = NotchGeometry.Placement(
-                frame: NSRect(x: 0, y: 0, width: 680, height: 440),
+                frame: NSRect(x: 0, y: 0, width: expW, height: 440),
                 collapsedWidth: 200, collapsedHeight: 30,
-                expandedWidth: 680, expandedHeight: 440,
+                expandedWidth: expW, expandedHeight: 440,
                 hasHardwareNotch: false, usesConcaveNotch: false,
                 notchWidth: 0, notchHeight: 30, leftWingWidth: 0, rightWingWidth: 0, topClearance: 0
             )
@@ -284,8 +300,10 @@ if CommandLine.arguments.contains("--debug-hud") {
 
             @MainActor func renderLiveTab(_ tab: NotchHubTab, name: String) {
                 liveState.activeTab = tab
-                let h = NotchHUDController.expandedHeight(for: liveState)
+                let h = NotchHUDController.expandedHeight(for: liveState, fontScale: fs)
                 var p = placement
+                p.frame.size.width = expW
+                p.expandedWidth = expW
                 p.frame.size.height = h
                 p.expandedHeight = h
                 liveState.placements[1] = p
@@ -299,6 +317,7 @@ if CommandLine.arguments.contains("--debug-hud") {
             renderLiveTab(.projects, name: "live_panel_running.png")
             renderLiveTab(.issues, name: "live_panel_issues.png")
             renderLiveTab(.quotas, name: "live_panel_quotas.png")
+            renderLiveTab(.settings, name: "live_panel_settings.png")
         }
         exit(0)
     }
@@ -3435,6 +3454,110 @@ if CommandLine.arguments.contains("--selftest") {
         ]
         let recLive = NotchHUDController.liveRunningTasks(from: recSnap)
         precondition(recLive.count == 3 && NotchHUDController.reconciledRunningProjectCount(runningTasks: recLive, pausedProjects: ["diagrtl": "paused"]) == 3)
+
+        // 5e) Msg_308d1ca8ba9a fixes: dead agy-round must not resurrect, PID-less statuses share pane 1:1,
+        // live retry job auto-supersedes stale failure alerts of the same stem, and full project names in capsule
+        let deadRoot = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("vibe_dead_round_\(UUID().uuidString)")
+        let deadProjDir = deadRoot.appendingPathComponent("run/DSE-RSI")
+        try! FileManager.default.createDirectory(at: deadProjDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: deadRoot) }
+        try! Data("{\"DSE-RSI\":{\"terminal\":\"term_dead\",\"pid\":99999999}}".utf8)
+            .write(to: deadRoot.appendingPathComponent("peers.json"))
+        try! Data("99999999\n".utf8).write(to: deadProjDir.appendingPathComponent("shell.pid"))
+        let staleTerms = [
+            OrcaTerminalInfo(
+                handle: "term_dead", worktreeId: "wt_dse", worktreePath: "/tmp/dse",
+                tabId: "t_dead", leafId: "l_dead", paneKey: "t_dead:l_dead",
+                title: "轮次主控", preview: "[agy-rounds] 第 1161 轮开始；唤醒原因 1 条",
+                lastOutputAt: nowTS - 3600, connected: true, agentIdentity: "antigravity"
+            )
+        ]
+        let deadScan = OrcaMonitor.scanAgyRounds(
+            rootPath: deadRoot.path,
+            terminals: staleTerms,
+            isPIDAlive: { _ in false },
+            now: nowTS
+        )
+        precondition(deadScan.active.isEmpty, "dead shell.pid agy-round must not count as running from stale terminal scrollback")
+
+        // Multiple PID-less vibe-report statuses on the same active Orca pane enrich without inflating count
+        let paneKey = "tab_dse:pane_main"
+        var dedupPaneSnap = OrcaSnapshot(); dedupPaneSnap.reachable = true
+        dedupPaneSnap.tasks = [
+            MonitoredTask(
+                id: "orca-mac:main1", host: .mac, hostLabel: "Mac", source: .orcaAgent, status: .running,
+                project: "DSE-RSI", title: "DSE 主控", agentOrModel: "antigravity", phaseText: "working",
+                logTail: "", startedAt: nowTS - 200, lastActivityAt: nowTS - 10, pid: nil, rssMB: nil,
+                cwd: nil, logPath: nil, terminalHandle: "term_main", worktreeId: nil, paneKey: paneKey,
+                environment: nil, commandPreview: nil
+            )
+        ]
+        let stOld = AgentStatusItem(
+            id: "dse-rsi:p1", project: "DSE-RSI", lane: "phase1-unified", state: .running,
+            summary: "旧阶段文案", progress: "", source: "AGY", model: "", host: .mac,
+            pid: nil, filePath: nil, cwd: nil, terminalHandle: "term_main", paneKey: paneKey,
+            environment: nil, updatedAt: nowTS - 20, expiresAt: nowTS + 300
+        )
+        let stNew = AgentStatusItem(
+            id: "dse-rsi:p2", project: "DSE-RSI", lane: "phase2-sandbox", state: .running,
+            summary: "最新阶段文案", progress: "2/4", source: "AGY", model: "", host: .mac,
+            pid: nil, filePath: nil, cwd: nil, terminalHandle: "term_main", paneKey: paneKey,
+            environment: nil, updatedAt: nowTS - 2, expiresAt: nowTS + 300
+        )
+        let dedupPaneOut = OrcaMonitor.withBotAlertsAndStatuses(dedupPaneSnap, alerts: [], statuses: [stOld, stNew], now: nowTS)
+        precondition(dedupPaneOut.tasks.count == 1 && dedupPaneOut.tasks[0].phaseText.contains("最新阶段文案"), "PID-less statuses on same pane must deduplicate and apply newest")
+
+        // Stale blocked alert auto-superseded by live running retry job of the same jobStem, and full capsule project name
+        precondition(OrcaMonitor.jobStem("skv-struct-r1-colab-run") == OrcaMonitor.jobStem("skv-struct-r1-colab-l4-resume"))
+        let staleBlockedAlertJSON = try! JSONSerialization.data(withJSONObject: [
+            "version": 1, "updated_at": nowTS,
+            "items": [
+                ["id": "b1", "dedup_key": "skv-struct-r1-colab-run", "source": "agy", "source_label": "AGY", "priority": "urgent", "kind": "blocked", "project": "SpliceKV", "badge": "Splic·卡住", "title": "旧实验失败需关注", "body": "old fail", "created_at": nowTS - 1200],
+                ["id": "d1", "dedup_key": "skv-discuss-branch", "source": "agy", "source_label": "AGY", "priority": "urgent", "kind": "discuss", "project": "SpliceKV", "badge": "Splic·讨论", "title": "需主人拍板方向", "body": "choose", "options": ["A", "B"], "created_at": nowTS - 1100]
+            ]
+        ])
+        let retryJob = MonitoredTask(
+            id: "agy-job:SpliceKV:skv-struct-r1-colab-l4-resume", host: .mac, hostLabel: "Mac", source: .agyJob, status: .running,
+            project: "SpliceKV", title: "skv-struct-r1-colab-l4-resume", agentOrModel: "python", phaseText: "running",
+            logTail: "", startedAt: nowTS - 60, lastActivityAt: nowTS - 5, pid: 1234, rssMB: nil,
+            cwd: nil, logPath: nil, terminalHandle: nil, worktreeId: nil, paneKey: nil, environment: nil, commandPreview: nil
+        )
+        var retrySnap = OrcaSnapshot(); retrySnap.reachable = true
+        retrySnap.tasks = [retryJob]
+        retrySnap.pending = OrcaMonitor.parseBotAlerts(alertsData: staleBlockedAlertJSON, ackData: nil, now: nowTS)
+        let retryGrouped = NotchIssue.collectGrouped(orca: retrySnap, quota: NotchQuotaSummary(), mainline: nil, health: NerfReport(), unconfirmedLogins: [], now: nowTS)
+        precondition(retryGrouped.problems.isEmpty && retryGrouped.decisions.count == 1, "live retry supersedes stale blocked alert but keeps discuss decision")
+
+        let skvBlockIssue = NotchIssue(
+            id: "test-skv-blk", severity: .critical, priorityRank: 1, isDecision: false,
+            categoryLabel: "卡住", projectOrSource: "SpliceKV",
+            pillHeadline: "SpliceKV 卡住", title: "SpliceKV 需关注", detail: "", sinceAt: nowTS,
+            actionLabel: "打开", action: .openTab(.issues)
+        )
+        precondition(NotchPlainText.shortCriticalCapsulePhrase(for: skvBlockIssue) == "SpliceKV卡住")
+        precondition(NotchPlainText.shortProjectTag("DiagRTL") == "DiagRTL")
+
+        // 5f) HUD fontScale support: shared UITheme.scaleKey persistence, capsule width, and panel size scaling
+        precondition(NotchHUDController.expandedWidth(fontScale: 1.0) == 680)
+        precondition(NotchHUDController.expandedWidth(fontScale: 0.85) == 680)
+        precondition(NotchHUDController.expandedWidth(fontScale: 1.3) > 680)
+        precondition(NotchHUDController.expandedHeight(for: hTestState, fontScale: 1.3) > NotchHUDController.expandedHeight(for: hTestState, fontScale: 1.0))
+        precondition(NotchHUDController.clampedPillFontScale(1.5) == 1.22)
+        precondition(NotchHUDController.clampedPillFontScale(0.85) == 0.88)
+        let capScaleModel = NotchHUDController.capsuleModel(decisions: [], problems: [skvBlockIssue], runningCount: 3, acknowledgedCount: 0, hasInitialScan: true, orca: retrySnap)
+        precondition(NotchHUDController.capsuleLayout(model: capScaleModel, fontScale: 1.3).totalWidth > NotchHUDController.capsuleLayout(model: capScaleModel, fontScale: 1.0).totalWidth)
+        let prevDefaultsScale = UserDefaults.standard.object(forKey: UITheme.scaleKey)
+        let prevCfgScale = NotchConfig.shared.fontScale
+        defer {
+            if let prevDefaultsScale {
+                UserDefaults.standard.set(prevDefaultsScale, forKey: UITheme.scaleKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: UITheme.scaleKey)
+            }
+            NotchConfig.shared.fontScale = prevCfgScale
+        }
+        NotchConfig.shared.fontScale = 1.45
+        precondition(abs(UITheme.fontScale - 1.45) < 0.001, "NotchConfig.fontScale must sync to UITheme.fontScale")
     }
 
     print("新增纯函数、Tab 迁移、Agy/Orca/NotchHUD 自测通过")

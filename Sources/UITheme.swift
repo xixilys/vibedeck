@@ -49,7 +49,7 @@ enum UITheme {
     /// Keep the menu readable while allowing the requested compact-to-large range.
     static var fontScale: CGFloat {
         let value = UserDefaults.standard.double(forKey: scaleKey)
-        return value >= 0.85 && value <= 1.3 ? CGFloat(value) : 1.0
+        return value >= 0.85 && value <= 1.5 ? CGFloat(value) : 1.0
     }
 
     /// 菜单档位（标题, 倍率）。

@@ -1260,7 +1260,7 @@ final class OrcaMonitor: ObservableObject {
     }
 
     private static let markdownLinkRegex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\([^)]+\)"#)
-    private static let jobStemSuffixRegex = try? NSRegularExpression(pattern: #"(?i)(?:-\d{4}(?:\d{4})?|-(?:r|v|retry|fix)\d*|-(?:codex|claude|opus|sonnet))+$"#)
+    private static let jobStemSuffixRegex = try? NSRegularExpression(pattern: #"(?i)(?:-\d{4}(?:\d{4})?|-(?:r|v|retry|fix)\d*|-(?:codex|claude|opus|sonnet)|-(?:run|resume|rerun|l4|a100|h100|g4|t4|gpu|cpu))+$"#)
 
     static func compactText(_ raw: String?, limit: Int = 140) -> String {
         guard let raw else { return "" }
@@ -2065,7 +2065,7 @@ final class OrcaMonitor: ObservableObject {
             }
 
             let isTurnRunning = lastActiveIdx.map { $0 > (lastWaitIdx ?? -1) } ?? false
-            if shellAlive || isTurnRunning {
+            if shellAlive {
                 roundCount += 1
                 if let h = matchedTerm?.handle ?? termHandle, !h.isEmpty { matchedHandles.insert(h) }
                 if let pk = matchedTerm?.paneKey, !pk.isEmpty { matchedPaneKeys.insert(pk) }
@@ -3305,27 +3305,45 @@ extension OrcaMonitor {
             out.agentStatuses = mergedStatusesByID.values.sorted { $0.updatedAt > $1.updatedAt }
             var activeTasks: [MonitoredTask] = []
             var recentDone: [MonitoredTask] = []
-            for st in liveStatuses {
+            let sortedStatuses = liveStatuses.sorted { $0.updatedAt > $1.updatedAt }
+            var enrichedTaskIDs = Set<String>()
+            var seenPidlessPanes = Set<String>()
+            for st in sortedStatuses {
                 let phase = st.progress.isEmpty ? st.summary : "\(st.summary) · \(st.progress)"
                 let model = st.model.isEmpty ? st.source : st.model
                 if st.state != .done {
                     let stKey = Self.canonicalProjectKey(st.project)
                     let stLane = st.lane.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                     let stStem = Self.jobStem(st.lane).lowercased()
+                    let stPane = st.paneKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let stTerm = st.terminalHandle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let pidlessTargetKey: String? = (st.pid == nil)
+                        ? (!stPane.isEmpty ? "pane:\(stPane)" : (!stTerm.isEmpty ? "term:\(stTerm)" : nil))
+                        : nil
                     if let idx = out.tasks.firstIndex(where: { t in
                         if t.id == "report:\(st.id)" { return true }
                         guard t.status == .running || t.status == .blocked else { return false }
                         if let spid = st.pid, let tpid = t.pid, spid == tpid { return true }
+                        if st.pid == nil {
+                            if !stPane.isEmpty, t.paneKey == stPane { return true }
+                            if !stTerm.isEmpty, t.terminalHandle == stTerm { return true }
+                        }
                         guard !stKey.isEmpty, Self.canonicalProjectKey(t.project) == stKey, !stLane.isEmpty else { return false }
                         let tTitle = t.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                         return tTitle == stLane || (!stStem.isEmpty && Self.jobStem(t.title).lowercased() == stStem)
                     }) {
-                        if !phase.isEmpty { out.tasks[idx].phaseText = phase }
-                        out.tasks[idx].lastActivityAt = max(out.tasks[idx].lastActivityAt ?? 0, st.updatedAt)
-                        if out.tasks[idx].logPath == nil, let fp = st.filePath, !fp.isEmpty { out.tasks[idx].logPath = fp }
-                        if out.tasks[idx].terminalHandle == nil, let th = st.terminalHandle, !th.isEmpty { out.tasks[idx].terminalHandle = th }
-                        if out.tasks[idx].worktreeId == nil, let wid = st.worktreeId, !wid.isEmpty { out.tasks[idx].worktreeId = wid }
-                        if out.tasks[idx].paneKey == nil, let pk = st.paneKey, !pk.isEmpty { out.tasks[idx].paneKey = pk }
+                        if enrichedTaskIDs.insert(out.tasks[idx].id).inserted {
+                            if !phase.isEmpty { out.tasks[idx].phaseText = phase }
+                            out.tasks[idx].lastActivityAt = max(out.tasks[idx].lastActivityAt ?? 0, st.updatedAt)
+                            if out.tasks[idx].logPath == nil, let fp = st.filePath, !fp.isEmpty { out.tasks[idx].logPath = fp }
+                            if out.tasks[idx].terminalHandle == nil, let th = st.terminalHandle, !th.isEmpty { out.tasks[idx].terminalHandle = th }
+                            if out.tasks[idx].worktreeId == nil, let wid = st.worktreeId, !wid.isEmpty { out.tasks[idx].worktreeId = wid }
+                            if out.tasks[idx].paneKey == nil, let pk = st.paneKey, !pk.isEmpty { out.tasks[idx].paneKey = pk }
+                        }
+                        if let key = pidlessTargetKey { seenPidlessPanes.insert(key) }
+                        continue
+                    }
+                    if let key = pidlessTargetKey, !seenPidlessPanes.insert(key).inserted {
                         continue
                     }
                 }
