@@ -312,8 +312,9 @@ enum AccountQuotaRingPresentation {
         let current = pools[pool] ?? []
         func newest(_ window: String) -> AccountQuotaObservation? {
             current.filter { $0.window == window }.sorted {
+                if $0.capturedAt != $1.capturedAt { return $0.capturedAt > $1.capturedAt }
                 if $0.trusted != $1.trusted { return $0.trusted }
-                return $0.capturedAt == $1.capturedAt ? $0.id < $1.id : $0.capturedAt > $1.capturedAt
+                return $0.id < $1.id
             }.first
         }
         let outer = newest("week"), inner = newest("5h")
@@ -622,6 +623,7 @@ enum Brand {
         case "gemini", "google", "antigravity": return Color(red: 0.26, green: 0.52, blue: 0.96)
         case "kimi", "moonshot": return Color(red: 0.55, green: 0.40, blue: 0.95)
         case "glm", "zhipu", "z.ai": return Color(red: 0.20, green: 0.55, blue: 0.95)
+        case "opendesign", "ds·go": return Color(red: 0.16, green: 0.68, blue: 0.78)
         default: return .secondary
         }
     }
@@ -839,7 +841,7 @@ struct PlanQuota: Identifiable {
     }
 
     static func collect(local: [DetectedLLMRuntime], remote: [String: [DetectedLLMRuntime]], now: TimeInterval) -> [PlanQuota] {
-        let names = ["Grok": "Grok", "GLM": "GLM", "Gemini": "Antigravity", "Antigravity": "Antigravity"]
+        let names = ["Grok": "Grok", "GLM": "GLM", "OpenDesign": "OpenDesign", "Gemini": "Antigravity", "Antigravity": "Antigravity"]
         var best: [String: (runtime: DetectedLLMRuntime, device: String, captured: TimeInterval, host: String?)] = [:]
         let candidates: [(DetectedLLMRuntime, String, String?)] = local.map { ($0, L("本机", "Local"), nil) }
             + remote.sorted { $0.key < $1.key }.flatMap { host, list in list.map { ($0, RemoteCollector.displayName(for: host), host) } }
@@ -909,7 +911,7 @@ struct PlanQuota: Identifiable {
             return [PlanQuota(id: key, brand: brand, title: title, detail: makeDetail(bars, captured: entry.captured),
                               bars: bars, runtimeName: r.name, source: source, observations: observations)]
         }.sorted { a, b in
-            let order = ["Grok", "GLM", "Antigravity"]
+            let order = ["Grok", "GLM", "OpenDesign", "Antigravity"]
             return (order.firstIndex(of: a.brand) ?? 9, a.id) < (order.firstIndex(of: b.brand) ?? 9, b.id)
         }
     }

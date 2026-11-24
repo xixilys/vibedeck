@@ -164,6 +164,7 @@ struct NotchHotkey: Equatable {
 
     static let defaultSwitch = NotchHotkey(keyCode: UInt32(kVK_ANSI_S), modifiers: UInt32(shiftKey | cmdKey))
     static let defaultDrawer = NotchHotkey(keyCode: UInt32(kVK_ANSI_N), modifiers: UInt32(optionKey | cmdKey))
+    static let defaultJump = NotchHotkey(keyCode: UInt32(kVK_ANSI_J), modifiers: UInt32(optionKey | cmdKey))
 
     static let switchPresets: [NotchHotkey] = [
         NotchHotkey(keyCode: UInt32(kVK_ANSI_S), modifiers: UInt32(shiftKey | cmdKey)),
@@ -176,6 +177,12 @@ struct NotchHotkey: Equatable {
         NotchHotkey(keyCode: UInt32(kVK_ANSI_N), modifiers: UInt32(optionKey | cmdKey)),
         NotchHotkey(keyCode: UInt32(kVK_ANSI_N), modifiers: UInt32(shiftKey | optionKey)),
         NotchHotkey(keyCode: UInt32(kVK_Space), modifiers: UInt32(optionKey)),
+    ]
+
+    static let jumpPresets: [NotchHotkey] = [
+        NotchHotkey(keyCode: UInt32(kVK_ANSI_J), modifiers: UInt32(optionKey | cmdKey)),
+        NotchHotkey(keyCode: UInt32(kVK_ANSI_J), modifiers: UInt32(shiftKey | optionKey)),
+        NotchHotkey(keyCode: UInt32(kVK_ANSI_J), modifiers: UInt32(controlKey | optionKey)),
     ]
 
     var label: String {
@@ -346,6 +353,15 @@ final class NotchConfig: ObservableObject {
         static let customBackgroundHex = "vg.notch.customBackgroundHex"
         static let panelOpacity = "vg.notch.panelOpacity"
         static let textContrast = "vg.notch.textContrast"
+        static let soundMode = "vg.notch.soundMode"
+        static let discussSound = "vg.notch.discussSound"
+        static let alertSound = "vg.notch.alertSound"
+        static let doneSound = "vg.notch.doneSound"
+        static let soundVolume = "vg.notch.soundVolume"
+        static let autoSessionChimeSec = "vg.notch.autoSessionChimeSec"
+        static let systemBannerEnabled = "vg.notch.systemBannerEnabled"
+        static let jumpKeyCode = "vg.notch.jumpKeyCode"
+        static let jumpModifiers = "vg.notch.jumpModifiers"
     }
 
     private let defaults: UserDefaults
@@ -379,6 +395,12 @@ final class NotchConfig: ObservableObject {
             defaults.set(Int(drawerHotkey.modifiers), forKey: Keys.drawerModifiers)
         }
     }
+    @Published var jumpHotkey: NotchHotkey {
+        didSet {
+            defaults.set(Int(jumpHotkey.keyCode), forKey: Keys.jumpKeyCode)
+            defaults.set(Int(jumpHotkey.modifiers), forKey: Keys.jumpModifiers)
+        }
+    }
     @Published var mergeMenuBarIcon: Bool { didSet { defaults.set(mergeMenuBarIcon, forKey: Keys.mergeMenuBarIcon) } }
     @Published var accent: NotchAccent { didSet { defaults.set(accent.rawValue, forKey: Keys.accent) } }
     @Published var customAccentHex: String { didSet { defaults.set(customAccentHex, forKey: Keys.customAccentHex) } }
@@ -388,6 +410,13 @@ final class NotchConfig: ObservableObject {
     @Published var panelOpacity: Double { didSet { defaults.set(panelOpacity, forKey: Keys.panelOpacity) } }
     /// Text contrast multiplier for secondary ink (1 = default).
     @Published var textContrast: Double { didSet { defaults.set(textContrast, forKey: Keys.textContrast) } }
+    @Published var soundMode: NotchSoundMode { didSet { defaults.set(soundMode.rawValue, forKey: Keys.soundMode) } }
+    @Published var discussSound: String { didSet { defaults.set(discussSound, forKey: Keys.discussSound) } }
+    @Published var alertSound: String { didSet { defaults.set(alertSound, forKey: Keys.alertSound) } }
+    @Published var doneSound: String { didSet { defaults.set(doneSound, forKey: Keys.doneSound) } }
+    @Published var soundVolume: Double { didSet { defaults.set(soundVolume, forKey: Keys.soundVolume) } }
+    @Published var autoSessionChimeSec: Double { didSet { defaults.set(autoSessionChimeSec, forKey: Keys.autoSessionChimeSec) } }
+    @Published var systemBannerEnabled: Bool { didSet { defaults.set(systemBannerEnabled, forKey: Keys.systemBannerEnabled) } }
 
     var shouldHideStandaloneDogIcon: Bool {
         NotchGeometry.shouldHideStandaloneDogIcon(enabled: enabled, style: style, mergeMenuBarIcon: mergeMenuBarIcon)
@@ -430,12 +459,21 @@ final class NotchConfig: ObservableObject {
         self.hotkeyEnabled = boolDefault(Keys.hotkeyEnabled, true)
         self.switchHotkey = hotkeyDefault(Keys.switchKeyCode, Keys.switchModifiers, .defaultSwitch)
         self.drawerHotkey = hotkeyDefault(Keys.drawerKeyCode, Keys.drawerModifiers, .defaultDrawer)
+        self.jumpHotkey = hotkeyDefault(Keys.jumpKeyCode, Keys.jumpModifiers, .defaultJump)
         self.mergeMenuBarIcon = boolDefault(Keys.mergeMenuBarIcon, true)
         self.accent = NotchAccent(rawValue: defaults.string(forKey: Keys.accent) ?? "") ?? .blue
         self.customAccentHex = defaults.string(forKey: Keys.customAccentHex) ?? "#1A6BE0"
         self.customBackgroundHex = defaults.string(forKey: Keys.customBackgroundHex) ?? ""
         self.panelOpacity = doubleDefault(Keys.panelOpacity, 1.0, 0.80...1.0)
         self.textContrast = doubleDefault(Keys.textContrast, 1.0, 0.8...1.3)
+        self.soundMode = NotchSoundMode(rawValue: defaults.string(forKey: Keys.soundMode) ?? "") ?? .all
+        self.discussSound = defaults.string(forKey: Keys.discussSound) ?? "Glass"
+        self.alertSound = defaults.string(forKey: Keys.alertSound) ?? "Hero"
+        self.doneSound = defaults.string(forKey: Keys.doneSound) ?? "Tink"
+        self.soundVolume = doubleDefault(Keys.soundVolume, 0.75, 0.1...1.0)
+        let chimeVal = doubleDefault(Keys.autoSessionChimeSec, 30.0, 0.0...120.0)
+        self.autoSessionChimeSec = (chimeVal == 0 || chimeVal == 60) ? chimeVal : 30.0
+        self.systemBannerEnabled = boolDefault(Keys.systemBannerEnabled, false)
     }
 }
 
@@ -639,6 +677,7 @@ struct NotchPoolQuota: Identifiable, Equatable {
     var remaining5h: Int?
     var resetText: String
     var tint: Color
+    var capturedAt: TimeInterval? = nil
 
     var primaryRemaining: Int? { remaining7d ?? remaining5h }
 }
@@ -714,11 +753,12 @@ struct NotchQuotaSummary: Equatable {
                 remaining7d: rem7d,
                 remaining5h: rem5h,
                 resetText: reset,
-                tint: Brand.color(tool)
+                tint: Brand.color(tool),
+                capturedAt: (weekQ ?? fiveQ)?.capturedAt
             ))
         }
 
-        // 2) Coding plans (Antigravity Gemini / 3P, Grok, GLM)
+        // 2) Coding plans (Antigravity Gemini / 3P, Grok, GLM, OpenDesign)
         for plan in plans where isMonitored("plan:" + plan.id) {
             let active = plan.observations.filter { q in
                 q.resetAt.map { $0 > now } ?? true
@@ -732,6 +772,7 @@ struct NotchQuotaSummary: Equatable {
             let shortName: String = {
                 if plan.title.contains("Gemini") { return "Gemini" }
                 if plan.title.contains("3P") || plan.title.contains("三方") { return "Agy·3P" }
+                if plan.brand == "OpenDesign" { return "DS·Go" }
                 return plan.brand
             }()
             let reset = UIFormat.countdown(to: (weekQ ?? fiveQ)?.resetAt, now: now) ?? ""
@@ -742,7 +783,8 @@ struct NotchQuotaSummary: Equatable {
                 remaining7d: rem7d,
                 remaining5h: rem5h,
                 resetText: reset,
-                tint: Brand.color(plan.brand)
+                tint: Brand.color(plan.brand),
+                capturedAt: (weekQ ?? fiveQ)?.capturedAt
             ))
         }
 
@@ -763,6 +805,7 @@ struct NotchQuotaSummary: Equatable {
                 let avg7 = r7s.isEmpty ? nil : Int(round(Double(r7s.reduce(0, +)) / Double(r7s.count)))
                 let avg5 = r5s.isEmpty ? nil : Int(round(Double(r5s.reduce(0, +)) / Double(r5s.count)))
                 let nextReset = vmClaude.compactMap { $0.sevenDay }.filter { !$0.isExpired(now: now) }.compactMap(\.resetsAt).min()
+                let maxCaptured = vmClaude.map(\.capturedAt).filter { $0 > 0 }.max()
                 pools.append(NotchPoolQuota(
                     id: "vm2api:claude",
                     shortName: "Claude VM",
@@ -770,7 +813,8 @@ struct NotchQuotaSummary: Equatable {
                     remaining7d: avg7,
                     remaining5h: avg5,
                     resetText: UIFormat.countdown(to: nextReset, now: now) ?? "",
-                    tint: Brand.color("Claude")
+                    tint: Brand.color("Claude"),
+                    capturedAt: maxCaptured
                 ))
             }
         }
@@ -1032,12 +1076,15 @@ final class GlobalHotkeyManager {
     private var handlerRef: EventHandlerRef?
     private var switchHotKeyRef: EventHotKeyRef?
     private var drawerHotKeyRef: EventHotKeyRef?
+    private var jumpHotKeyRef: EventHotKeyRef?
     private var onSwitchScreen: (() -> Void)?
     private var onToggleDrawer: (() -> Void)?
+    private var onJumpAttention: (() -> Void)?
 
     private static let signature: OSType = 0x56444E48 // 'VDNH'
     private static let switchID: UInt32 = 1
     private static let drawerID: UInt32 = 2
+    private static let jumpID: UInt32 = 3
 
     private init() {}
 
@@ -1045,12 +1092,15 @@ final class GlobalHotkeyManager {
         enabled: Bool,
         switchHotkey: NotchHotkey,
         drawerHotkey: NotchHotkey,
+        jumpHotkey: NotchHotkey,
         onSwitchScreen: @escaping () -> Void,
-        onToggleDrawer: @escaping () -> Void
+        onToggleDrawer: @escaping () -> Void,
+        onJumpAttention: @escaping () -> Void
     ) {
         unregister()
         self.onSwitchScreen = onSwitchScreen
         self.onToggleDrawer = onToggleDrawer
+        self.onJumpAttention = onJumpAttention
         guard enabled else { return }
 
         Self.activeInstance = self
@@ -1075,6 +1125,7 @@ final class GlobalHotkeyManager {
                 guard let mgr = GlobalHotkeyManager.activeInstance else { return }
                 if hkID.id == GlobalHotkeyManager.switchID { mgr.onSwitchScreen?() }
                 else if hkID.id == GlobalHotkeyManager.drawerID { mgr.onToggleDrawer?() }
+                else if hkID.id == GlobalHotkeyManager.jumpID { mgr.onJumpAttention?() }
             }
             return noErr
         }
@@ -1085,12 +1136,16 @@ final class GlobalHotkeyManager {
 
         let drID = EventHotKeyID(signature: Self.signature, id: Self.drawerID)
         let drErr = RegisterEventHotKey(drawerHotkey.keyCode, drawerHotkey.modifiers, drID, GetApplicationEventTarget(), 0, &drawerHotKeyRef)
-        notchLog.notice("hotkeys registered switch=\(switchHotkey.label, privacy: .public)(\(swErr)) drawer=\(drawerHotkey.label, privacy: .public)(\(drErr))")
+
+        let jpID = EventHotKeyID(signature: Self.signature, id: Self.jumpID)
+        let jpErr = RegisterEventHotKey(jumpHotkey.keyCode, jumpHotkey.modifiers, jpID, GetApplicationEventTarget(), 0, &jumpHotKeyRef)
+        notchLog.notice("hotkeys registered switch=\(switchHotkey.label, privacy: .public)(\(swErr)) drawer=\(drawerHotkey.label, privacy: .public)(\(drErr)) jump=\(jumpHotkey.label, privacy: .public)(\(jpErr))")
     }
 
     func unregister() {
         if let ref = switchHotKeyRef { UnregisterEventHotKey(ref); switchHotKeyRef = nil }
         if let ref = drawerHotKeyRef { UnregisterEventHotKey(ref); drawerHotKeyRef = nil }
+        if let ref = jumpHotKeyRef { UnregisterEventHotKey(ref); jumpHotKeyRef = nil }
         if let h = handlerRef { RemoveEventHandler(h); handlerRef = nil }
     }
 }
@@ -1101,6 +1156,7 @@ final class HotkeyRecorderSession: ObservableObject {
     enum Target: Equatable {
         case switchScreen
         case toggleDrawer
+        case jumpAlert
     }
 
     @Published var activeTarget: Target? = nil
@@ -1218,7 +1274,9 @@ struct NotchPillAlert: Equatable {
     var id: String
     var badge: String
     var sourceLabel: String
-    /// Badge text is shown inside the pill until `sticky_pill_sec` runs out, then it shrinks back to the bell count.
+    var kind: String = "alert"
+    var urgentCount: Int = 1
+    /// Badge text is shown inside the pill until `sticky_pill_sec` runs out (or sticky <= 0 until handled).
     var showsBadge: Bool
 }
 
@@ -1247,8 +1305,10 @@ final class NotchHUDController: NSObject {
 
     private let state = NotchHUDState()
     private let vitalsStore = NotchVitalsStore()
+    private let attentionEngine = NotchAttentionEngine()
     private var deferredRefreshWork: DispatchWorkItem?
     private var pillAlertWork: DispatchWorkItem?
+    private var snoozeWakeWork: DispatchWorkItem?
     private var prewarmWork: DispatchWorkItem?
     private var panels: [UInt32: (panel: NotchPanel, host: NSHostingView<NotchPillContainerView>)] = [:]
     private var menuBarStatusItem: NSStatusItem?
@@ -1305,20 +1365,31 @@ final class NotchHUDController: NSObject {
             MainlineWindowController.shared.show()
         })
 
-        // `notify-owner --hud` rewrites hud-alerts.json and posts this: re-read at once (no polling needed).
+        // `notify-owner --hud` / `vibe-report` rewrites hud-alerts.json or hud-status.json and posts this: re-read at once.
         distributedObservers.append(dnc.addObserver(forName: OrcaMonitor.botAlertsUpdatedNotification,
                                                     object: nil, queue: .main) { _ in
             OrcaMonitor.shared.reloadBotAlertsNow()
+            MainlineMonitor.shared.refreshIfVisible()
         })
 
         let cfg = NotchConfig.shared
 
+        NotificationCenter.default.publisher(for: OrcaMonitor.snoozeScheduleChangedNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.rescheduleSnoozeTimer()
+            }
+            .store(in: &cancellables)
+
         OrcaMonitor.shared.$snapshot
             .receive(on: DispatchQueue.main)
             .sink { [weak self] snap in
-                self?.state.orca = snap
-                self?.syncPillAlert()
-                self?.reconcileAllPanels()
+                guard let self else { return }
+                self.state.orca = snap
+                self.evaluateAttention(snapshot: snap)
+                self.syncPillAlert()
+                self.rescheduleSnoozeTimer()
+                self.reconcileAllPanels()
             }
             .store(in: &cancellables)
 
@@ -1424,14 +1495,79 @@ final class NotchHUDController: NSObject {
         }
     }
 
+    private func evaluateAttention(snapshot: OrcaSnapshot) {
+        let cfg = NotchConfig.shared
+        let now = Date().timeIntervalSince1970
+        let snoozed = OrcaMonitor.shared.activeSnoozedIDs(at: now)
+        if let event = attentionEngine.evaluate(
+            snapshot: snapshot,
+            now: now,
+            mode: cfg.soundMode,
+            minSessionSec: cfg.autoSessionChimeSec,
+            snoozedIDs: snoozed
+        ) {
+            NotchSoundPlayer.play(event: event, config: cfg)
+        }
+    }
+
+    private func rescheduleSnoozeTimer() {
+        snoozeWakeWork?.cancel()
+        snoozeWakeWork = nil
+        guard let wakeAt = OrcaMonitor.shared.earliestSnoozeWakeTime() else { return }
+        let now = Date().timeIntervalSince1970
+        let delay = max(0.2, wakeAt - now + 0.05)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.snoozeWakeWork = nil
+            let woken = OrcaMonitor.shared.unsnoozeDueNow(now: Date().timeIntervalSince1970)
+            let cfg = NotchConfig.shared
+            for item in woken {
+                if let event = self.attentionEngine.evaluateSnoozeWake(item: item, now: Date().timeIntervalSince1970, mode: cfg.soundMode) {
+                    NotchSoundPlayer.play(event: event, config: cfg)
+                    break
+                }
+            }
+            self.rescheduleSnoozeTimer()
+        }
+        snoozeWakeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func jumpToTopAttention() {
+        let targetScreen = menuBarStatusItem?.button?.window?.screen ?? NSScreen.main ?? NotchGeometry.sortedScreens().first
+        let targetSID = state.visualExpandedScreenID ?? state.hoveredScreenID ?? targetScreen.map { NotchGeometry.screenID(for: $0) }
+        if let top = state.orca.urgentBotAlerts.first {
+            if let hint = OrcaMonitor.shared.focusBotAlert(top), let targetSID {
+                showToast(hint, on: targetSID)
+            }
+            return
+        }
+        if let first = state.orca.orcaUrgentPending.first {
+            OrcaMonitor.shared.focusItem(first)
+            return
+        }
+        state.activeTab = .overview
+        if state.visualExpandedScreenID == nil {
+            toggleDrawerOnActiveScreen()
+        }
+    }
+
     /// Pill badge for the newest unread urgent bot alert; schedules its own shrink-back when `sticky_pill_sec` ends.
     private func syncPillAlert() {
         pillAlertWork?.cancel()
         pillAlertWork = nil
         let now = Date().timeIntervalSince1970
+        let urgentCount = state.orca.urgentBotAlerts.count
         let next: NotchPillAlert? = state.orca.urgentBotAlerts.first.flatMap { item in
             guard let info = item.botAlert else { return nil }
-            return NotchPillAlert(id: item.id, badge: info.badge, sourceLabel: info.sourceLabel, showsBadge: info.isSticky(at: now))
+            return NotchPillAlert(
+                id: item.id,
+                badge: info.badge,
+                sourceLabel: info.sourceLabel,
+                kind: info.kind,
+                urgentCount: urgentCount,
+                showsBadge: info.isSticky(at: now)
+            )
         }
         if state.pillAlert != next {
             withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
@@ -1443,7 +1579,8 @@ final class NotchHUDController: NSObject {
         var wakeAt: TimeInterval?
         for item in state.orca.pending where item.kind == .botAlert {
             guard let info = item.botAlert else { continue }
-            let candidates = [info.isSticky(at: now) ? info.createdAt + info.stickyPillSec : nil, info.expiresAt].compactMap { $0 }
+            let stickyEnd: TimeInterval? = (info.stickyPillSec > 0 && info.isSticky(at: now)) ? (info.createdAt + info.stickyPillSec) : nil
+            let candidates = [stickyEnd, info.expiresAt].compactMap { $0 }
             for c in candidates where c > now { wakeAt = min(wakeAt ?? c, c) }
         }
         if let wakeAt {
@@ -1474,6 +1611,7 @@ final class NotchHUDController: NSObject {
         toastClearWork?.cancel()
         deferredRefreshWork?.cancel()
         pillAlertWork?.cancel()
+        snoozeWakeWork?.cancel()
         prewarmWork?.cancel()
         if let obs = screenObserver { NotificationCenter.default.removeObserver(obs); screenObserver = nil }
         if let obs = activeSpaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(obs); activeSpaceObserver = nil }
@@ -1510,8 +1648,22 @@ final class NotchHUDController: NSObject {
             now: now
         )
         let plans = PlanQuota.collect(local: latestReport.detectedLLMs, remote: latestReport.remoteLLMs, now: now)
+        let planIDs = Set(plans.map { $0.card.id })
+        var monitored = UserDefaults.standard.string(forKey: "vg.monitoredSubs") ?? ""
+        if !planIDs.isEmpty {
+            let seenRaw = UserDefaults.standard.string(forKey: "vg.seenPlanIDs") ?? ""
+            let seen = Set(seenRaw.split(separator: ",").map(String.init))
+            let fresh = planIDs.subtracting(seen)
+            if !fresh.isEmpty {
+                UserDefaults.standard.set(seen.union(fresh).sorted().joined(separator: ","), forKey: "vg.seenPlanIDs")
+                let selection = Set(monitored.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
+                if !selection.isEmpty && !selection.contains("__none__") {
+                    monitored = selection.union(fresh).sorted().joined(separator: ",")
+                    UserDefaults.standard.set(monitored, forKey: "vg.monitoredSubs")
+                }
+            }
+        }
         let vmAccounts = VM2APIQuotaStore.shared.snapshot.accounts
-        let monitored = UserDefaults.standard.string(forKey: "vg.monitoredSubs") ?? ""
         let mode = DisplayCurrency(rawValue: UserDefaults.standard.string(forKey: DisplayCurrency.defaultsKey) ?? "usd") ?? .usd
 
         let summary = NotchQuotaSummary.build(
@@ -1564,8 +1716,10 @@ final class NotchHUDController: NSObject {
             enabled: cfg.enabled && cfg.hotkeyEnabled,
             switchHotkey: cfg.switchHotkey,
             drawerHotkey: cfg.drawerHotkey,
+            jumpHotkey: cfg.jumpHotkey,
             onSwitchScreen: { [weak self] in self?.switchToNextScreen() },
-            onToggleDrawer: { [weak self] in self?.toggleDrawerOnActiveScreen() }
+            onToggleDrawer: { [weak self] in self?.toggleDrawerOnActiveScreen() },
+            onJumpAttention: { [weak self] in self?.jumpToTopAttention() }
         )
     }
 
@@ -1647,8 +1801,9 @@ final class NotchHUDController: NSObject {
         if cfg.showPending { w += 32 }
         if let alert = state.pillAlert, alert.showsBadge {
             let font = NSFont.systemFont(ofSize: 10.5, weight: .bold)
-            let textW = (alert.badge as NSString).size(withAttributes: [.font: font]).width
-            w += ceil(textW) + 30
+            let extra = alert.urgentCount > 1 ? " +\(alert.urgentCount - 1)" : ""
+            let textW = ((alert.badge + extra) as NSString).size(withAttributes: [.font: font]).width
+            w += ceil(textW) + 32
         }
         let hasLeft = cfg.showRunning || cfg.showPending
         let hasRight = cfg.showQuota || (cfg.showPoolDots && !state.quota.pools.isEmpty) || cfg.showTokens
@@ -2540,9 +2695,11 @@ private struct MenuBarPillView: View {
             } else {
                 if let alert = state.pillAlert, alert.showsBadge {
                     // 一抬头直显: unread urgent bot alert shows its short badge right in the menu bar.
+                    let icon = (alert.kind == "discuss" || alert.kind == "decision") ? "💬 " : ((alert.kind == "blocked" || alert.kind == "error") ? "⚠️ " : "⚡ ")
+                    let suffix = alert.urgentCount > 1 ? " +\(alert.urgentCount - 1)" : ""
                     HStack(spacing: 4) {
                         NotchBreathingDot(color: alertInk)
-                        Text("⚡ " + alert.badge)
+                        Text(icon + alert.badge + suffix)
                             .font(.system(size: 10.5, weight: .bold))
                             .foregroundStyle(alertInk)
                             .lineLimit(1)
@@ -3117,6 +3274,31 @@ private struct NotchPillContainerView: View {
                 }
             }
 
+            // Quick sound mode switch (All cues / Important-only / Muted).
+            Menu {
+                Section(L("提示音模式", "Sound Mode")) {
+                    ForEach(NotchSoundMode.allCases) { mode in
+                        Button { config.soundMode = mode } label: {
+                            Text((config.soundMode == mode ? "✓ " : "   ") + mode.label)
+                        }
+                    }
+                }
+                Divider()
+                Button(L("更多声音设置…", "Sound settings…")) {
+                    withAnimation(.easeInOut(duration: 0.16)) { state.activeTab = .settings }
+                }
+            } label: {
+                Image(systemName: config.soundMode.iconName)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(config.soundMode == .muted ? palette.ink(0.42) : palette.ink(0.75))
+                    .frame(width: 24, height: 24)
+                    .background(Circle().fill(palette.ink(0.07)))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(L("提示音模式：\(config.soundMode.label)", "Sound mode: \(config.soundMode.label)"))
+
             // Quick theme switch (persisted via NotchConfig, applies immediately).
             Menu {
                 Section(L("主题", "Theme")) {
@@ -3185,8 +3367,8 @@ private struct NotchPillContainerView: View {
 
     private var overviewTab: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if !state.orca.urgentBotAlerts.isEmpty {
-                importantStrip
+            if !state.orca.urgentBotAlerts.isEmpty || !state.orca.orcaUrgentPending.isEmpty {
+                needsAttentionStrip
             }
             HStack(alignment: .top, spacing: 10) {
                 projectsColumn
@@ -3195,25 +3377,34 @@ private struct NotchPillContainerView: View {
         }
     }
 
-    // 重要待看: unread `priority == urgent` bot alerts, at most 3, collapses away when there are none.
-    private var importantStrip: some View {
-        let all = state.orca.urgentBotAlerts
+    // Zone ①: Unified "需要我讨论 / 拍板" strip (bot urgent/discuss + Orca approval/inbox), collapses away when empty.
+    private var needsAttentionStrip: some View {
+        let bots = state.orca.urgentBotAlerts
+        let orca = state.orca.orcaUrgentPending
+        let total = bots.count + orca.count
+        let visibleBots = Array(bots.prefix(3))
+        let remainingSlots = max(0, 3 - visibleBots.count)
+        let visibleOrca = Array(orca.prefix(remainingSlots))
+        let overflow = max(0, total - visibleBots.count - visibleOrca.count)
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 5) {
                 Image(systemName: "bolt.fill")
                     .font(.system(size: 10, weight: .bold))
-                Text(L("重要待看 \(all.count)", "Needs you \(all.count)"))
+                Text(L("需要我讨论 / 拍板 \(total)", "Needs my decision \(total)"))
                     .font(.system(size: 11, weight: .semibold))
                 Spacer()
-                if all.count > 3 {
-                    Text(L("另有 \(all.count - 3) 条", "+\(all.count - 3) more"))
+                if overflow > 0 {
+                    Text(L("另有 \(overflow) 条", "+\(overflow) more"))
                         .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(palette.ink(0.5))
+                        .foregroundStyle(palette.ink(0.55))
                 }
             }
             .foregroundStyle(palette.alert)
-            ForEach(all.prefix(3)) { item in
+            ForEach(visibleBots) { item in
                 botAlertRow(item)
+            }
+            ForEach(visibleOrca) { item in
+                pendingRow(item)
             }
         }
         .padding(8)
@@ -3228,6 +3419,15 @@ private struct NotchPillContainerView: View {
         return palette.ink(0.6)
     }
 
+    private func botKindMeta(_ kind: String) -> (String, Color) {
+        switch kind.lowercased() {
+        case "discuss", "decision": return (L("讨论", "Discuss"), palette.orange)
+        case "blocked", "error": return (L("阻塞", "Blocked"), palette.red)
+        case "done": return (L("完成", "Done"), palette.green)
+        default: return (L("提醒", "Alert"), palette.alert)
+        }
+    }
+
     private func openBotAlert(_ item: OrcaPendingItem) {
         if let hint = OrcaMonitor.shared.focusBotAlert(item) {
             onActionToast(hint)
@@ -3238,49 +3438,103 @@ private struct NotchPillContainerView: View {
     private func botAlertRow(_ item: OrcaPendingItem) -> some View {
         let info = item.botAlert
         let tint = botSourceTint(info)
-        return HStack(alignment: .center, spacing: 7) {
-            Text(info?.sourceLabel ?? "bot")
-                .font(.system(size: 9.5, weight: .bold))
-                .lineLimit(1)
-                .padding(.horizontal, 6).padding(.vertical, 2)
-                .background(Capsule().fill(tint.opacity(0.16)))
-                .foregroundStyle(tint)
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 5) {
-                    if let badge = info?.badge, !badge.isEmpty {
-                        Text(badge)
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(item.isUrgentBotAlert ? palette.alert : palette.ink(0.6))
+        let (kindText, kindColor) = botKindMeta(info?.kind ?? "alert")
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .center, spacing: 6) {
+                Text(info?.sourceLabel ?? "agent")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .lineLimit(1)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Capsule().fill(tint.opacity(0.16)))
+                    .foregroundStyle(tint)
+                if let proj = info?.project, !proj.isEmpty {
+                    Text(proj)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .lineLimit(1)
+                        .padding(.horizontal, 5.5).padding(.vertical, 1.5)
+                        .background(Capsule().fill(palette.ink(0.08)))
+                        .foregroundStyle(palette.ink(0.75))
+                }
+                Text(kindText)
+                    .font(.system(size: 9, weight: .bold))
+                    .lineLimit(1)
+                    .padding(.horizontal, 5).padding(.vertical, 1.5)
+                    .background(Capsule().fill(kindColor.opacity(0.15)))
+                    .foregroundStyle(kindColor)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 5) {
+                        if let badge = info?.badge, !badge.isEmpty {
+                            Text(badge)
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(item.isUrgentBotAlert ? palette.alert : palette.ink(0.6))
+                        }
+                        Text(item.title)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(palette.ink(0.94))
+                            .lineLimit(1)
                     }
-                    Text(item.title)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(palette.ink(0.94))
-                        .lineLimit(1)
+                    if !item.preview.isEmpty {
+                        Text(item.preview)
+                            .font(.system(size: 10))
+                            .foregroundStyle(palette.ink(0.65))
+                            .lineLimit(2)
+                    }
                 }
-                if !item.preview.isEmpty {
-                    Text(item.preview)
-                        .font(.system(size: 10))
-                        .foregroundStyle(palette.ink(0.6))
-                        .lineLimit(1)
+                Spacer(minLength: 4)
+                HStack(spacing: 4) {
+                    Button { openBotAlert(item) } label: {
+                        Text(L(item.isUrgentBotAlert ? "去讨论" : "跳转", "Open"))
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .padding(.horizontal, 7).padding(.vertical, 3)
+                            .background(Capsule().fill((item.isUrgentBotAlert ? palette.alert : palette.blue).opacity(0.16)))
+                            .foregroundStyle(item.isUrgentBotAlert ? palette.alert : palette.blue)
+                    }
+                    .buttonStyle(.plain)
+                    if let filePath = info?.filePath, !filePath.isEmpty {
+                        Button {
+                            OrcaMonitor.shared.openFilePath(filePath)
+                        } label: {
+                            Text(L("文档", "Doc"))
+                                .font(.system(size: 9.5, weight: .medium))
+                                .padding(.horizontal, 6).padding(.vertical, 3)
+                                .background(Capsule().fill(palette.ink(0.07)))
+                                .foregroundStyle(palette.ink(0.75))
+                        }
+                        .buttonStyle(.plain)
+                        .help(filePath)
+                    }
+                    Button { OrcaMonitor.shared.snoozePending(item, duration: 900) } label: {
+                        Text("15m")
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .padding(.horizontal, 6).padding(.vertical, 3)
+                            .background(Capsule().fill(palette.ink(0.07)))
+                            .foregroundStyle(palette.ink(0.68))
+                    }
+                    .buttonStyle(.plain)
+                    .help(L("15 分钟后再提醒我", "Snooze for 15 minutes"))
+                    Button { OrcaMonitor.shared.ackBotAlert(item) } label: {
+                        Text(L("已读", "Read"))
+                            .font(.system(size: 9.5, weight: .medium))
+                            .padding(.horizontal, 6).padding(.vertical, 3)
+                            .background(Capsule().fill(palette.ink(0.07)))
+                            .foregroundStyle(palette.ink(0.70))
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-            Spacer(minLength: 4)
-            Button { openBotAlert(item) } label: {
-                Text(L("跳转", "Open"))
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .padding(.horizontal, 7).padding(.vertical, 3)
-                    .background(Capsule().fill(palette.alert.opacity(0.16)))
-                    .foregroundStyle(palette.alert)
+            if let opts = info?.options, !opts.isEmpty {
+                HStack(spacing: 4) {
+                    ForEach(Array(opts.prefix(3).enumerated()), id: \.offset) { _, opt in
+                        Text(opt)
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(palette.ink(0.72))
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Capsule().fill(palette.ink(0.06)))
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.leading, 4)
             }
-            .buttonStyle(.plain)
-            Button { OrcaMonitor.shared.ackBotAlert(item) } label: {
-                Text(L("已读", "Read"))
-                    .font(.system(size: 9.5, weight: .medium))
-                    .padding(.horizontal, 7).padding(.vertical, 3)
-                    .background(Capsule().fill(palette.ink(0.07)))
-                    .foregroundStyle(palette.ink(0.7))
-            }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, 7).padding(.vertical, 5)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.card))
@@ -3289,7 +3543,7 @@ private struct NotchPillContainerView: View {
         .help((info.map { "\($0.sourceLabel) · " } ?? "") + item.title + (item.preview.isEmpty ? "" : "\n" + item.preview))
     }
 
-    // Core projects: one card per project (mainline status / current action / blocker), at most 4.
+    // Core projects: one card per project (fuses MainlineMonitor .agy_ops anchors + OrcaMonitor tasks / agent reports), at most 4.
     private struct ProjectCard: Identifiable {
         var id: String
         var name: String
@@ -3302,34 +3556,75 @@ private struct NotchPillContainerView: View {
         var focus: MonitoredTask?
     }
 
+    private func normalizedProjectKey(_ raw: String) -> String {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower == "dse-rsi" || lower == "dse" || lower == "dsersi" || lower == "dseharness" { return "dse-rsi" }
+        if lower == "splicekv" || lower == "splice" { return "splicekv" }
+        if lower == "diagrtl" || lower == "diag" { return "diagrtl" }
+        if lower == "vibedeck" || lower == "vibe" { return "vibedeck" }
+        return lower
+    }
+
     private func projectCards() -> [ProjectCard] {
         let live = state.orca.tasks
         let recent = state.orca.recentTasks
         var order: [String] = []
+        var displayName: [String: String] = [:]
         var groups: [String: [MonitoredTask]] = [:]
         for t in live + recent {
-            let name = t.project.trimmingCharacters(in: .whitespaces).isEmpty ? L("其他", "Other") : t.project
-            if groups[name] == nil { order.append(name) }
-            groups[name, default: []].append(t)
+            let rawName = t.project.trimmingCharacters(in: .whitespaces).isEmpty ? L("其他", "Other") : t.project
+            let key = normalizedProjectKey(rawName)
+            if groups[key] == nil {
+                order.append(key)
+                displayName[key] = rawName
+            }
+            groups[key, default: []].append(t)
+        }
+        var mbByKey: [String: MBProject] = [:]
+        for p in MainlineMonitor.shared.root?.projects ?? [] {
+            let key = normalizedProjectKey(p.name)
+            mbByKey[key] = p
+            if groups[key] == nil && p.hasActivity {
+                order.append(key)
+                displayName[key] = p.name
+                groups[key] = []
+            }
         }
         let liveIDs = Set(live.map(\.id))
-        var cards: [ProjectCard] = order.compactMap { name in
-            guard let ts = groups[name], !ts.isEmpty else { return nil }
+        var cards: [ProjectCard] = order.compactMap { key in
+            let ts = groups[key] ?? []
+            let mb = mbByKey[key]
+            if ts.isEmpty && mb == nil { return nil }
+            let name = mb?.name ?? displayName[key] ?? key
             let current = ts.filter { liveIDs.contains($0.id) }
             let blocked = ts.first { $0.status == .blocked || ($0.status == .failed && liveIDs.contains($0.id)) }
             let running = current.filter { $0.status == .running }
-            let status: TaskStatus = blocked != nil ? .blocked : (!running.isEmpty ? .running : (current.first?.status ?? ts[0].status))
-            let lead = running.max { ($0.lastActivityAt ?? 0) < ($1.lastActivityAt ?? 0) } ?? current.first ?? ts[0]
-            let actionRaw = lead.phaseText.isEmpty ? lead.title : lead.phaseText
+            let status: TaskStatus = {
+                if blocked != nil || mb?.statusKind == "blocked" { return .blocked }
+                if !running.isEmpty || mb?.statusKind == "active" { return .running }
+                if mb?.statusKind == "waiting" || mb?.statusKind == "owner" { return .waiting }
+                return current.first?.status ?? ts.first?.status ?? .waiting
+            }()
+            let reportLead = current.first { $0.source == .agentReport }
+            let lead = reportLead ?? running.max { ($0.lastActivityAt ?? 0) < ($1.lastActivityAt ?? 0) } ?? current.first ?? ts.first
+            let reportSummary = reportLead.map { ($0.phaseText.isEmpty ? $0.title : $0.phaseText).replacingOccurrences(of: "\n", with: " ") }
+            let mbNow = mb?.shell?.board?.now?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallbackSummary = lead.map { ($0.phaseText.isEmpty ? $0.title : $0.phaseText).replacingOccurrences(of: "\n", with: " ") } ?? ""
+            let action = (reportSummary?.isEmpty == false ? reportSummary! : ((mbNow?.isEmpty == false ? mbNow! : fallbackSummary)))
+            let blockerText = blocked.map { ($0.phaseText.isEmpty ? $0.title : $0.phaseText).replacingOccurrences(of: "\n", with: " ") }
+                ?? mb?.shell?.board?.blocker
+            let macCount = max(running.filter { $0.host == .mac }.count, mb?.laneList.filter { $0.status == "running" && $0.host == "mac" }.count ?? 0)
+            let wslCount = max(running.filter { $0.host != .mac }.count, mb?.laneList.filter { $0.status == "running" && $0.host == "wsl" }.count ?? 0)
+            let lastAt = [ts.compactMap(\.lastActivityAt).max(), mb?.shell?.board?.progressAt].compactMap { $0 }.max()
             return ProjectCard(
-                id: name,
+                id: key,
                 name: name,
                 status: status,
-                action: actionRaw.replacingOccurrences(of: "\n", with: " "),
-                blocker: blocked.map { ($0.phaseText.isEmpty ? $0.title : $0.phaseText).replacingOccurrences(of: "\n", with: " ") },
-                mac: running.filter { $0.host == .mac }.count,
-                wsl: running.filter { $0.host != .mac }.count,
-                lastAt: ts.compactMap(\.lastActivityAt).max(),
+                action: action,
+                blocker: blockerText?.isEmpty == true ? nil : blockerText,
+                mac: macCount,
+                wsl: wslCount,
+                lastAt: lastAt,
                 focus: blocked ?? lead
             )
         }
@@ -3414,6 +3709,8 @@ private struct NotchPillContainerView: View {
             if let t = c.focus {
                 OrcaMonitor.shared.focusTask(t)
                 onFocusDone()
+            } else {
+                withAnimation(.easeInOut(duration: 0.16)) { state.activeTab = .tasks }
             }
         }
     }
@@ -3460,7 +3757,7 @@ private struct NotchPillContainerView: View {
                 let cards = projectCards()
                 ScrollView(.vertical, showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: 6) {
-                        if !state.orca.anyReachable {
+                        if !state.orca.anyReachable && cards.isEmpty {
                             Text(L("Orca 与远端探针均离线", "Orca and remote probes offline"))
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(palette.orange)
@@ -3471,21 +3768,35 @@ private struct NotchPillContainerView: View {
                                 .foregroundStyle(palette.ink(0.5))
                                 .padding(.vertical, 6)
                         }
-                        // Orca approvals / inbox questions need a decision: keep them right above the cards.
-                        ForEach(state.orca.orcaUrgentPending.prefix(3)) { item in
-                            pendingRow(item)
-                        }
                         ForEach(cards) { card in
                             projectCardRow(card, now: now)
                         }
+                        // Zone ③: Unread / completed items with one-click Dismiss All
                         let others = state.orca.unreadPending
                         if !others.isEmpty {
-                            Text(L("未读 \(others.count)", "Unread \(others.count)"))
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(palette.ink(0.5))
-                                .padding(.top, 2)
+                            HStack(spacing: 6) {
+                                Text(L("未读完成 \(others.count)", "Unread \(others.count)"))
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(palette.ink(0.55))
+                                Spacer()
+                                Button {
+                                    OrcaMonitor.shared.dismissAllUnread()
+                                } label: {
+                                    Text(L("全部已读", "Dismiss all"))
+                                        .font(.system(size: 9.5, weight: .medium))
+                                        .foregroundStyle(palette.ink(0.62))
+                                        .padding(.horizontal, 6).padding(.vertical, 1.5)
+                                        .background(Capsule().fill(palette.ink(0.07)))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.top, 2)
                             ForEach(others.prefix(4)) { item in
-                                pendingRow(item)
+                                if item.kind == .botAlert {
+                                    botAlertRow(item)
+                                } else {
+                                    pendingRow(item)
+                                }
                             }
                         }
                     }
@@ -3585,11 +3896,10 @@ private struct NotchPillContainerView: View {
     private var tasksTab: some View {
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: 8) {
-                // MainlineBoardView draws fixed light-on-dark ink, so it keeps its own dark card on every theme;
-                // the details section below uses palette ink and therefore sits on the theme's card instead.
                 MainlineBoardView()
                     .padding(6)
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(red: 0.07, green: 0.075, blue: 0.09)))
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.card))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(palette.cardStroke, lineWidth: 0.75))
                 VStack(alignment: .leading, spacing: 8) {
                 Button {
                     withAnimation(.easeInOut(duration: 0.15)) { showTaskDetails.toggle() }
@@ -3809,6 +4119,10 @@ private struct NotchPillContainerView: View {
 
     private func compactPoolBar(_ pool: NotchPoolQuota) -> some View {
         let pct = pool.primaryRemaining ?? 0
+        let staleAge: Int? = pool.capturedAt.flatMap { at in
+            let age = Int(Date().timeIntervalSince1970 - at)
+            return age > 3600 ? age : nil
+        }
         return VStack(alignment: .leading, spacing: 2.5) {
             HStack(spacing: 4) {
                 Circle().fill(pool.tint).frame(width: 5, height: 5)
@@ -3819,6 +4133,10 @@ private struct NotchPillContainerView: View {
                     Text("5h \(r5)%")
                         .font(.system(size: 9, design: .monospaced))
                         .foregroundStyle(palette.quota(r5))
+                } else if let staleAge {
+                    Text(UIFormat.agoShort(staleAge))
+                        .font(.system(size: 8.5, design: .monospaced))
+                        .foregroundStyle(palette.ink(0.42))
                 }
                 Spacer(minLength: 2)
                 Text(pool.primaryRemaining.map { "\($0)%" } ?? "—")
@@ -3833,7 +4151,9 @@ private struct NotchPillContainerView: View {
                         .scaleEffect(x: max(0.02, min(1, CGFloat(pct) / 100.0)), y: 1, anchor: .leading)
                 }
         }
-        .help(pool.fullName + (pool.resetText.isEmpty ? "" : " · " + L("重置 ", "Resets ") + pool.resetText))
+        .help(pool.fullName
+              + (pool.resetText.isEmpty ? "" : " · " + L("重置 ", "Resets ") + pool.resetText)
+              + (staleAge.map { " · " + L("读数于 ", "sampled ") + UIFormat.agoShort($0) + L("前", " ago") } ?? ""))
     }
 
     private func pendingRow(_ item: OrcaPendingItem) -> some View {
@@ -4000,6 +4320,7 @@ private struct NotchPillContainerView: View {
         case .agyJob: return palette.tone(Color(red: 0.28, green: 0.84, blue: 0.78))
         case .orcaAgent, .orcaWorker: return palette.tone(Color(red: 0.32, green: 0.88, blue: 0.56))
         case .wslAgent, .wslSched: return palette.tone(Color(red: 0.34, green: 0.84, blue: 0.98))
+        case .agentReport: return palette.blue
         }
     }
 
@@ -4138,7 +4459,7 @@ private struct NotchPillContainerView: View {
                             .lineLimit(compact ? 4 : 6)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(5)
-                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.black.opacity(0.32)))
+                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(palette.isLight ? palette.ink(0.05) : Color.black.opacity(0.32)))
                     }
 
                     HStack(spacing: 6) {
@@ -4550,10 +4871,109 @@ private struct NotchPillContainerView: View {
                             }
                         }
                     }
+
+                    HStack(spacing: 5) {
+                        Text(L("跳讨论", "Jump")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58)).frame(width: 48, alignment: .leading)
+                        recorderChipButton(
+                            current: config.jumpHotkey.label,
+                            isRecording: recorder.activeTarget == .jumpAlert
+                        ) {
+                            recorder.toggle(target: .jumpAlert) { captured in
+                                config.jumpHotkey = captured
+                            }
+                        }
+                        ForEach(NotchHotkey.jumpPresets, id: \.label) { preset in
+                            chipButton(preset.label, selected: config.jumpHotkey == preset) {
+                                recorder.cancel()
+                                config.jumpHotkey = preset
+                            }
+                        }
+                    }
                 }
             }
             .padding(8)
             .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(palette.ink(0.05)))
+
+            // Sound & Attention Settings
+            VStack(alignment: .leading, spacing: 7) {
+                Text(L("提示音与提醒", "Sound & Attention"))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.ink(0.9))
+
+                HStack(spacing: 5) {
+                    Text(L("模式", "Mode")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58)).frame(width: 48, alignment: .leading)
+                    ForEach(NotchSoundMode.allCases) { mode in
+                        chipButton(mode.label, selected: config.soundMode == mode) {
+                            config.soundMode = mode
+                        }
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    Text(L("长会话", "Session")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58)).frame(width: 48, alignment: .leading)
+                    chipButton("30s", selected: config.autoSessionChimeSec == 30) { config.autoSessionChimeSec = 30 }
+                    chipButton("60s", selected: config.autoSessionChimeSec == 60) { config.autoSessionChimeSec = 60 }
+                    chipButton(L("关闭", "Off"), selected: config.autoSessionChimeSec == 0) { config.autoSessionChimeSec = 0 }
+                    Spacer()
+                    chipButton(L("系统横幅", "Banner"), selected: config.systemBannerEnabled) {
+                        config.systemBannerEnabled.toggle()
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    soundPickerChip(title: L("讨论", "Discuss"), selection: $config.discussSound)
+                    soundPickerChip(title: L("告警", "Alert"), selection: $config.alertSound)
+                    soundPickerChip(title: L("完成", "Done"), selection: $config.doneSound)
+                }
+
+                HStack(spacing: 6) {
+                    Text(L("音量", "Vol")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58)).frame(width: 48, alignment: .leading)
+                    Slider(value: $config.soundVolume, in: 0.1...1.0, step: 0.05)
+                        .controlSize(.mini)
+                    Text("\(Int(round(config.soundVolume * 100)))%")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(palette.ink(0.65))
+                        .frame(width: 34, alignment: .trailing)
+                }
+            }
+            .padding(8)
+            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(palette.ink(0.05)))
+        }
+    }
+
+    private func soundPickerChip(title: String, selection: Binding<String>) -> some View {
+        HStack(spacing: 3) {
+            Text(title)
+                .font(.system(size: 10))
+                .foregroundStyle(palette.ink(0.58))
+            Menu {
+                ForEach(NotchSoundCatalog.builtinNames, id: \.self) { name in
+                    Button {
+                        selection.wrappedValue = name
+                        NotchSoundPlayer.play(named: name, volume: config.soundVolume)
+                    } label: {
+                        Text((selection.wrappedValue == name ? "✓ " : "   ") + name)
+                    }
+                }
+            } label: {
+                Text(selection.wrappedValue)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(palette.ink(0.88))
+                    .padding(.horizontal, 6).padding(.vertical, 2.5)
+                    .background(Capsule().fill(palette.ink(0.09)))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            Button {
+                NotchSoundPlayer.play(named: selection.wrappedValue, volume: config.soundVolume)
+            } label: {
+                Image(systemName: "play.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.accent)
+            }
+            .buttonStyle(.plain)
+            .help(L("试听 \(selection.wrappedValue)", "Preview \(selection.wrappedValue)"))
         }
     }
 

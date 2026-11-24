@@ -112,7 +112,7 @@ struct AccountPresentation: Identifiable {
                 $0.observation.pool == q.pool && $0.observation.window == q.window && sameCycle($0.observation.resetAt, q.resetAt)
             }) {
                 let old = kept[index].observation
-                if (q.trusted && !old.trusted) || (q.trusted == old.trusted && q.capturedAt > old.capturedAt) { kept[index] = cycle }
+                if AccountUsage.isPreferredObservation(q, over: old) { kept[index] = cycle }
             } else {
                 kept.append(cycle)
             }
@@ -168,10 +168,7 @@ struct AccountPresentation: Identifiable {
         var latest: [String: AccountQuotaObservation] = [:]
         for q in quotas {
             let key = q.pool + ":" + q.window
-            if let old = latest[key] {
-                if old.trusted && !q.trusted { continue }
-                if q.trusted == old.trusted && q.capturedAt < old.capturedAt { continue }
-            }
+            if let old = latest[key], !AccountUsage.isPreferredObservation(q, over: old) { continue }
             latest[key] = q
         }
         return latest.values.sorted { ($0.pool, $0.window) < ($1.pool, $1.window) }
@@ -180,8 +177,8 @@ struct AccountPresentation: Identifiable {
         var latest: [String: AccountQuotaObservation] = [:]
         for q in quotas where q.resetAt.map({ $0 > now }) ?? true {
             let key = q.pool + ":" + q.window
-            if let old = latest[key], old.trusted && !q.trusted { continue }
-            if latest[key] == nil || (q.trusted && latest[key]?.trusted == false) || (latest[key]?.capturedAt ?? 0) < q.capturedAt { latest[key] = q }
+            if let old = latest[key], !AccountUsage.isPreferredObservation(q, over: old) { continue }
+            latest[key] = q
         }
         return latest.values.sorted { ($0.pool, $0.window) < ($1.pool, $1.window) }
     }

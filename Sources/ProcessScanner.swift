@@ -2150,10 +2150,22 @@ public final class ProcessScanner {
         var buckets: [String: CodexBucket] = [:]
     }
 
+    private func localCodexAccountIdentity() -> AccountIdentity? {
+        guard let auth = readJSON("\(home)/.codex/auth.json") else { return nil }
+        let mode = auth["auth_mode"] as? String
+        guard mode == nil || mode == "chatgpt" || mode == "chatgptAuthTokens",
+              let tokens = auth["tokens"] as? [String: Any],
+              let id = tokens["account_id"] as? String,
+              !id.isEmpty, id.utf8.count <= 512 else { return nil }
+        return AccountIdentity(provider: "openai", accountID: id)
+    }
+
     /// 只展示主桶 "codex"；其他桶（如 codex_bengalfox / Spark）解析出来只为了不被误当主桶，不显示
-    private func codexSnapshot() -> CodexSnapshot {
+    private func codexSnapshot(magpie: MagpieQuotaSummary? = nil) -> CodexSnapshot {
         let merged = readLocalCodex()
-        let plan = merged.buckets.values.sorted { $0.captured > $1.captured }.first { !$0.plan.isEmpty }?.plan ?? ""
+        let magpieData = magpie ?? readMagpieQuotas()
+        var plan = merged.buckets.values.sorted { $0.captured > $1.captured }.first { !$0.plan.isEmpty }?.plan ?? ""
+        if plan.isEmpty { plan = magpieData.codex.plan }
         var primary = merged.buckets["codex"]
 
         // 额度耗尽事件比最后一个百分比快照更新 → 真值就是 100%，重置时刻取错误文案里的时间
@@ -2171,44 +2183,75 @@ public final class ProcessScanner {
                 }
             }
         }
+
+        // Merge newer non-expired windows from Magpie (`provider == "codex"` only; never vm2api Codex).
+        func newerWindow(_ cur: QuotaWindow?, _ alt: QuotaWindow?) -> QuotaWindow? {
+            guard let alt else { return cur }
+            guard let cur else { return alt }
+            return (alt.capturedAt ?? 0) > (cur.capturedAt ?? 0) ? alt : cur
+        }
+        let m5 = newerWindow(primary?.fiveHour, magpieData.codex.fiveHour)
+        let mW = newerWindow(primary?.weekly, magpieData.codex.weekly)
+        if m5 != nil || mW != nil {
+            let acct = primary?.account ?? localCodexAccountIdentity()
+            let cap = max(primary?.captured ?? 0, max(m5?.capturedAt ?? 0, mW?.capturedAt ?? 0))
+            if primary == nil {
+                primary = CodexBucket(id: "codex", name: "", fiveHour: m5, weekly: mW, plan: plan, captured: cap, account: acct)
+            } else {
+                primary?.fiveHour = m5
+                primary?.weekly = mW
+                primary?.captured = cap
+                if primary?.account == nil { primary?.account = acct }
+            }
+        }
         return CodexSnapshot(primary: primary, plan: plan, buckets: merged.buckets)
     }
 
-    /// Grok：grok CLI 自己在 ~/.grok/logs/unified.jsonl 记 "billing: fetched credits config"
-    /// （creditUsagePercent = 周额度已用 %，currentPeriod.end = 重置点，subscriptionTier）。文件按 mtime+size 缓存。
+    /// Grok：合并 `~/.grok/logs/unified.jsonl` 与 Magpie (`~/.config/magpie/quotas.json`) 最新非过期读数。
     private var grokQuotaCache: (mtime: TimeInterval, size: UInt64, weekly: QuotaWindow?, tier: String)? = nil
-    private func readGrokQuota() -> (weekly: QuotaWindow?, tier: String) {
+    private func readGrokQuota(magpie: MagpieQuotaSummary? = nil) -> (weekly: QuotaWindow?, tier: String) {
         let path = "\(home)/.grok/logs/unified.jsonl"
-        guard let probe = vgFileStat(path) else { return (nil, "") }
-        let mtime = probe.mtime
-        let size = probe.size
-        if let c = grokQuotaCache, c.mtime == mtime, c.size == size { return (c.weekly, c.tier) }
-
-        var weekly: QuotaWindow? = nil
-        var tier = ""
-        outer: for maxBytes in [512 * 1024, Int.max] {
-            let text = readTail(path, maxBytes: maxBytes)
-            for l in text.components(separatedBy: "\n").reversed() where l.contains("fetched credits config") {
-                guard let data = l.data(using: .utf8),
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let ctx = json["ctx"] as? [String: Any],
-                      let cfg = ctx["config"] as? [String: Any] else { continue }
-                if tier.isEmpty, let named = ctx["subscriptionTier"] as? String { tier = named }
-                if weekly != nil { if !tier.isEmpty { break outer }; continue }
-                let period = cfg["currentPeriod"] as? [String: Any]
-                // Grok omits creditUsagePercent while it is 0 (protobuf default): a period without it means unused.
-                guard let pct = clampPct(cfg["creditUsagePercent"] as? NSNumber ?? (period != nil ? 0 : nil)) else { continue }
-                let pStart = parseISO(period?["start"] as? String)
-                let pEnd = parseISO(period?["end"] as? String)
-                // 周期长度用它自己给的起止算；给不出就不推算（windowSeconds 留 0）
-                weekly = QuotaWindow(usedPct: pct, resetsAt: pEnd, capturedAt: parseISO(json["ts"] as? String),
-                                     windowSeconds: (pStart != nil && pEnd != nil) ? max(0, pEnd! - pStart!) : 0)
+        var logWeekly: QuotaWindow? = nil
+        var logTier = ""
+        if let probe = vgFileStat(path) {
+            let mtime = probe.mtime
+            let size = probe.size
+            if let c = grokQuotaCache, c.mtime == mtime, c.size == size {
+                logWeekly = c.weekly
+                logTier = c.tier
+            } else {
+                outer: for maxBytes in [512 * 1024, Int.max] {
+                    let text = readTail(path, maxBytes: maxBytes)
+                    for l in text.components(separatedBy: "\n").reversed() where l.contains("fetched credits config") {
+                        guard let data = l.data(using: .utf8),
+                              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                              let ctx = json["ctx"] as? [String: Any],
+                              let cfg = ctx["config"] as? [String: Any] else { continue }
+                        if logTier.isEmpty, let named = ctx["subscriptionTier"] as? String { logTier = named }
+                        if logWeekly != nil { if !logTier.isEmpty { break outer }; continue }
+                        let period = cfg["currentPeriod"] as? [String: Any]
+                        guard let pct = clampPct(cfg["creditUsagePercent"] as? NSNumber ?? (period != nil ? 0 : nil)) else { continue }
+                        let pStart = parseISO(period?["start"] as? String)
+                        let pEnd = parseISO(period?["end"] as? String)
+                        logWeekly = QuotaWindow(usedPct: pct, resetsAt: pEnd, capturedAt: parseISO(json["ts"] as? String),
+                                                windowSeconds: (pStart != nil && pEnd != nil) ? max(0, pEnd! - pStart!) : 0)
+                    }
+                    if logWeekly != nil { break }
+                    if text.utf8.count < maxBytes { break }
+                }
+                grokQuotaCache = (mtime, size, logWeekly, logTier)
             }
-            if weekly != nil { break }
-            if text.utf8.count < maxBytes { break }
         }
-        grokQuotaCache = (mtime, size, weekly, tier)
-        return (weekly, tier)
+        let magpieGrok = (magpie ?? readMagpieQuotas()).grok
+        let mergedWeekly: QuotaWindow? = {
+            switch (logWeekly, magpieGrok.weekly) {
+            case (nil, let m): return m
+            case (let l, nil): return l
+            case let (l?, m?): return (m.capturedAt ?? 0) >= (l.capturedAt ?? 0) ? m : l
+            }
+        }()
+        let tier = !logTier.isEmpty ? logTier : magpieGrok.tier
+        return (mergedWeekly, tier)
     }
 
     // MARK: GLM Coding Plan
@@ -2295,6 +2338,112 @@ public final class ProcessScanner {
 
     static func fingerprint(_ key: String) -> String {
         String(SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined().prefix(8))
+    }
+
+    // MARK: Magpie Shared Quota Snapshot
+
+    public struct MagpieQuotaSummary {
+        public var codex: (fiveHour: QuotaWindow?, weekly: QuotaWindow?, plan: String) = (nil, nil, "")
+        public var grok: (weekly: QuotaWindow?, tier: String) = (nil, "")
+        public var glm: (fiveHour: QuotaWindow?, weekly: QuotaWindow?, tier: String) = (nil, nil, "")
+        public var openDesign: (fiveHour: QuotaWindow?, weekly: QuotaWindow?, plan: String, accountCount: Int) = (nil, nil, "", 0)
+        public init() {}
+    }
+
+    public static func parseMagpieQuotas(_ root: [String: Any], now: TimeInterval) -> MagpieQuotaSummary {
+        var out = MagpieQuotaSummary()
+        func parseWin(_ w: [String: Any], captured: TimeInterval?) -> (is5h: Bool, isWeek: Bool, win: QuotaWindow)? {
+            guard let rawName = w["name"] as? String,
+                  let usedNum = RemoteCollector.finiteNumber(w["used"]) else { return nil }
+            let lower = rawName.lowercased()
+            let is5h = lower.contains("5 hour") || lower.contains("5h") || lower.contains("five")
+            let isWeek = lower.contains("7 day") || lower.contains("7d") || lower.contains("week")
+            guard is5h || isWeek else { return nil }
+            let reset = Fmt.parseISODate(w["resetsAt"] as? String) ?? RemoteCollector.finiteNumber(w["resetsAt"])
+            if let reset, reset <= now { return nil }
+            let raw = max(0.0, min(100.0, usedNum))
+            let span: Double = is5h ? 5 * 3600 : 7 * 86400
+            let win = QuotaWindow(usedPct: Int(raw.rounded()), resetsAt: reset, capturedAt: captured,
+                                  windowSeconds: span, rawUsedPercent: raw)
+            return (is5h, isWeek, win)
+        }
+        func newer(_ a: QuotaWindow?, _ b: QuotaWindow) -> QuotaWindow {
+            guard let a else { return b }
+            return (b.capturedAt ?? 0) >= (a.capturedAt ?? 0) ? b : a
+        }
+
+        var od5h: [QuotaWindow] = []
+        var odW: [QuotaWindow] = []
+        var odPlan = ""
+        var odAccounts = 0
+
+        for (_, value) in root {
+            guard let entry = value as? [String: Any],
+                  let quota = entry["quota"] as? [String: Any] ?? (entry["windows"] != nil ? entry : nil),
+                  let windows = quota["windows"] as? [[String: Any]] else { continue }
+            let provider = (quota["provider"] as? String ?? "").lowercased()
+            // Strictly exclude vm2api Codex / plugin rows per global channel rules.
+            if provider == "vm2api-quota" || provider == "vm2api-plugin" { continue }
+            let captured = Fmt.parseISODate(quota["readAt"] as? String)
+                ?? Fmt.parseISODate(entry["at"] as? String)
+                ?? RemoteCollector.finiteNumber(quota["readAt"])
+            let plan = (quota["plan"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+            var acct5h: QuotaWindow? = nil
+            var acctW: QuotaWindow? = nil
+            for w in windows {
+                guard let parsed = parseWin(w, captured: captured) else { continue }
+                if parsed.is5h { acct5h = newer(acct5h, parsed.win) }
+                else if parsed.isWeek { acctW = newer(acctW, parsed.win) }
+            }
+
+            switch provider {
+            case "codex":
+                if let acct5h { out.codex.fiveHour = newer(out.codex.fiveHour, acct5h) }
+                if let acctW { out.codex.weekly = newer(out.codex.weekly, acctW) }
+                if out.codex.plan.isEmpty, !plan.isEmpty { out.codex.plan = plan }
+            case "grok":
+                if let acctW { out.grok.weekly = newer(out.grok.weekly, acctW) }
+                if out.grok.tier.isEmpty, !plan.isEmpty { out.grok.tier = plan }
+            case "zhipu", "zai":
+                if let acct5h { out.glm.fiveHour = newer(out.glm.fiveHour, acct5h) }
+                if let acctW { out.glm.weekly = newer(out.glm.weekly, acctW) }
+                if out.glm.tier.isEmpty, !plan.isEmpty { out.glm.tier = plan }
+            case "opendesign-plugin":
+                if acct5h != nil || acctW != nil {
+                    odAccounts += 1
+                    if let acct5h { od5h.append(acct5h) }
+                    if let acctW { odW.append(acctW) }
+                    if odPlan.isEmpty, !plan.isEmpty { odPlan = plan }
+                }
+            default:
+                break
+            }
+        }
+
+        func averageWindows(_ items: [QuotaWindow], span: Double) -> QuotaWindow? {
+            guard !items.isEmpty else { return nil }
+            let avg = items.map(\.accountingUsedPercent).reduce(0, +) / Double(items.count)
+            let clamped = max(0.0, min(100.0, avg))
+            let earliestReset = items.compactMap(\.resetsAt).min()
+            let latestCap = items.compactMap(\.capturedAt).max()
+            return QuotaWindow(usedPct: Int(clamped.rounded()), resetsAt: earliestReset, capturedAt: latestCap,
+                               windowSeconds: span, rawUsedPercent: clamped)
+        }
+        if odAccounts > 0 {
+            out.openDesign = (
+                fiveHour: averageWindows(od5h, span: 5 * 3600),
+                weekly: averageWindows(odW, span: 7 * 86400),
+                plan: odPlan.isEmpty ? "Design Plan Go" : odPlan,
+                accountCount: odAccounts
+            )
+        }
+        return out
+    }
+
+    private func readMagpieQuotas() -> MagpieQuotaSummary {
+        guard let root = readJSON("\(home)/.config/magpie/quotas.json") else { return MagpieQuotaSummary() }
+        return Self.parseMagpieQuotas(root, now: Date().timeIntervalSince1970)
     }
 
     // MARK: Antigravity (agy / Gemini + 三方 Claude & GPT)
@@ -2745,6 +2894,7 @@ public final class ProcessScanner {
     private func detectAllLLMRuntimes(_ c: SessionCounts) -> [DetectedLLMRuntime] {
         var list: [DetectedLLMRuntime] = []
         let fm = FileManager.default
+        let magpie = readMagpieQuotas()
 
         // Claude
         if c.claude > 0 || fm.fileExists(atPath: "\(home)/.claude.json") {
@@ -2760,9 +2910,9 @@ public final class ProcessScanner {
             ))
         }
 
-        // Codex（只读本机；远程按设备独立展示）
-        if c.codex > 0 || fm.fileExists(atPath: "\(home)/.codex/auth.json") {
-            let q = codexSnapshot()
+        // Codex（只读本机 + Magpie；远程按设备独立展示）
+        if c.codex > 0 || fm.fileExists(atPath: "\(home)/.codex/auth.json") || magpie.codex.fiveHour != nil || magpie.codex.weekly != nil {
+            let q = codexSnapshot(magpie: magpie)
             let allBuckets = q.buckets
             list.append(DetectedLLMRuntime(
                 name: "Codex",
@@ -2794,9 +2944,9 @@ public final class ProcessScanner {
             ))
         }
 
-        // Grok（周额度来自 grok 自己的 billing 日志）
-        if c.grok > 0 || fm.fileExists(atPath: "\(home)/.grok/auth.json") {
-            let q = readGrokQuota()
+        // Grok（合并 unified.jsonl 与 Magpie 最新额度）
+        if c.grok > 0 || fm.fileExists(atPath: "\(home)/.grok/auth.json") || magpie.grok.weekly != nil {
+            let q = readGrokQuota(magpie: magpie)
             var tier = getGrokTier()
             if (tier == "已登录" || tier == "未登录"), !q.tier.isEmpty { tier = q.tier }
             list.append(DetectedLLMRuntime(
@@ -2807,14 +2957,40 @@ public final class ProcessScanner {
             ))
         }
 
-        // GLM Coding Plan（opencode 已配置的 key；后台每 5 分钟查一次额度）
+        // GLM Coding Plan（opencode key + Magpie 兜底）
         if let glm = readGLMQuota() {
+            var five = glm.fiveHour
+            var week = glm.weekly
+            if five == nil || (magpie.glm.fiveHour?.capturedAt ?? 0) > (five?.capturedAt ?? 0) {
+                if let mf = magpie.glm.fiveHour { five = mf }
+            }
+            if week == nil || (magpie.glm.weekly?.capturedAt ?? 0) > (week?.capturedAt ?? 0) {
+                if let mw = magpie.glm.weekly { week = mw }
+            }
             var runtime = DetectedLLMRuntime(
                 name: "GLM", isRunning: false, tier: glm.tier, detail: "Coding Plan",
-                fiveHour: glm.fiveHour, sevenDay: glm.weekly,
+                fiveHour: five, sevenDay: week,
                 quotaSubtitle: glm.error ?? L("智谱 · 额度暂不可读", "Zhipu · quota unavailable"))
             runtime.planKey = glm.key
             list.append(runtime)
+        } else if magpie.glm.fiveHour != nil || magpie.glm.weekly != nil {
+            list.append(DetectedLLMRuntime(
+                name: "GLM", isRunning: false, tier: magpie.glm.tier.isEmpty ? "Coding Plan" : magpie.glm.tier,
+                detail: "Coding Plan", fiveHour: magpie.glm.fiveHour, sevenDay: magpie.glm.weekly,
+                quotaSubtitle: L("智谱 · 额度暂不可读", "Zhipu · quota unavailable")
+            ))
+        }
+
+        // OpenDesign / DeepSeek Go（来自 Magpie 多账号平均额度）
+        if magpie.openDesign.accountCount > 0 {
+            list.append(DetectedLLMRuntime(
+                name: "OpenDesign", isRunning: false,
+                tier: magpie.openDesign.plan,
+                detail: L("\(magpie.openDesign.accountCount) 账号", "\(magpie.openDesign.accountCount) accounts"),
+                fiveHour: magpie.openDesign.fiveHour,
+                sevenDay: magpie.openDesign.weekly,
+                quotaSubtitle: L("OpenDesign · DeepSeek 订阅", "OpenDesign · DeepSeek Plan")
+            ))
         }
 
         // Ollama（探测结果缓存 10s，避免 ticker 每秒阻塞）

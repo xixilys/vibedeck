@@ -53,6 +53,8 @@ struct MBShell: Decodable, Equatable {
     var shellAlive: Bool?
     var updatedText: String?
     var statePath: String?
+    var sourceKind: String?
+    var shellRetired: Bool?
 }
 
 struct MBProc: Decodable, Equatable, Identifiable {
@@ -111,6 +113,8 @@ struct MBLaneDetail: Decodable, Equatable {
     var branch: String?
     var comment: String?
     var worktreeId: String?
+    var paneKey: String?
+    var terminalHandle: String?
     var workspaceStatus: String?
     var agents: [MBAgent]?
     var workers: [MBWorker]?
@@ -155,6 +159,7 @@ struct MBLane: Decodable, Equatable, Identifiable {
         case "swarm": return L("蜂群", "Swarm")
         case "wsl": return L("WSL 工作目录", "WSL work dir")
         case "sched": return L("调度器任务", "Scheduler run")
+        case "agent_report": return L("Agent 上报", "Agent report")
         default: return kind
         }
     }
@@ -270,6 +275,13 @@ final class MainlineMonitor: ObservableObject {
 
     func refreshNow() {
         queue.async { [weak self] in self?.schedule(after: 0) }
+    }
+
+    func refreshIfVisible() {
+        queue.async { [weak self] in
+            guard let self, self.visibleCount > 0 else { return }
+            self.schedule(after: 0.1)
+        }
     }
 
     private var interval: TimeInterval { visibleCount > 0 ? 30 : 120 }
@@ -403,71 +415,78 @@ enum MBFormat {
         return f.string(from: date)
     }
 
-    static func projectStatus(_ kind: String) -> (String, Color) {
+    static func projectStatus(_ kind: String, palette: NotchPalette) -> (String, Color) {
         switch kind {
-        case "active": return (L("推进中", "Moving"), Color(red: 0.32, green: 0.86, blue: 0.52))
-        case "waiting": return (L("等结果", "Waiting on results"), Color(red: 0.42, green: 0.70, blue: 1.0))
-        case "blocked": return (L("卡住", "Blocked"), Color(red: 1.0, green: 0.42, blue: 0.38))
-        case "owner": return (L("等主人", "Needs owner"), Color(red: 1.0, green: 0.66, blue: 0.22))
-        default: return (L("空闲", "Idle"), Color(white: 0.62))
+        case "active": return (L("推进中", "Moving"), palette.green)
+        case "waiting": return (L("等结果", "Waiting on results"), palette.isLight ? palette.blue : Color(red: 0.42, green: 0.70, blue: 1.0))
+        case "blocked": return (L("卡住", "Blocked"), palette.red)
+        case "owner": return (L("等主人", "Needs owner"), palette.orange)
+        default: return (L("空闲", "Idle"), palette.ink(0.55))
         }
     }
 
-    static func laneColor(_ status: String) -> Color {
+    static func laneColor(_ status: String, palette: NotchPalette) -> Color {
         switch status {
-        case "running": return Color(red: 0.32, green: 0.86, blue: 0.52)
-        case "waiting": return Color(red: 0.42, green: 0.70, blue: 1.0)
-        case "review": return Color(red: 0.78, green: 0.62, blue: 1.0)
-        case "failed": return Color(red: 1.0, green: 0.42, blue: 0.38)
-        default: return Color(white: 0.62)
+        case "running": return palette.green
+        case "waiting": return palette.isLight ? palette.blue : Color(red: 0.42, green: 0.70, blue: 1.0)
+        case "review": return palette.isLight ? Color(red: 0.48, green: 0.24, blue: 0.78) : Color(red: 0.78, green: 0.62, blue: 1.0)
+        case "failed": return palette.red
+        default: return palette.ink(0.55)
         }
     }
 
-    /// >3 h yellow, >8 h red, as the owner asked for "最后实质进展".
-    static func ageColor(_ ts: Double?, now: Double, warn: Double = 3 * 3600, bad: Double = 8 * 3600) -> Color {
-        guard let ts else { return Color(white: 0.75) }
+    /// >3 h yellow/amber, >8 h red, as the owner asked for "最后实质进展".
+    static func ageColor(_ ts: Double?, now: Double, palette: NotchPalette, warn: Double = 3 * 3600, bad: Double = 8 * 3600) -> Color {
+        guard let ts else { return palette.ink(0.65) }
         let age = now - ts
-        if age > bad { return Color(red: 1.0, green: 0.45, blue: 0.40) }
-        if age > warn { return Color(red: 1.0, green: 0.82, blue: 0.30) }
-        return Color(white: 0.88)
+        if age > bad { return palette.red }
+        if age > warn { return palette.isLight ? Color(red: 0.72, green: 0.44, blue: 0.02) : Color(red: 1.0, green: 0.82, blue: 0.30) }
+        return palette.ink(0.82)
+    }
+
+    static func warnColor(_ palette: NotchPalette) -> Color {
+        palette.isLight ? Color(red: 0.72, green: 0.44, blue: 0.02) : Color(red: 1.0, green: 0.82, blue: 0.30)
     }
 }
 
 // MARK: - Views
 
-private enum MBStyle {
-    static let ink = Color(white: 0.96)
-    static let ink2 = Color(white: 0.80)
-    static let ink3 = Color(white: 0.66)
-    static let card = Color(red: 0.11, green: 0.115, blue: 0.14)
-    static let card2 = Color(red: 0.15, green: 0.155, blue: 0.185)
-    static let line = Color.white.opacity(0.10)
-}
-
 /// Three levels: project cards -> parallel lanes -> one lane's full information.
 struct MainlineBoardView: View {
     @ObservedObject var monitor = MainlineMonitor.shared
+    @ObservedObject private var config = NotchConfig.shared
+    @Environment(\.colorScheme) private var colorScheme
     var large: Bool = false
     /// Offline rendering: open every active project card (ImageRenderer has no clicks).
     var expandAll: Bool = false
     var openLanes: Set<String> = []
+    var overridePalette: NotchPalette? = nil
     @State private var expandedProjects: Set<String> = []
     @State private var expandedLanes: Set<String> = []
     @State private var showIdleProjects = false
     @State private var showIdleLanes: Set<String> = []
 
+    private var palette: NotchPalette {
+        overridePalette ?? NotchPalette(config: config, scheme: colorScheme)
+    }
+
+    private var innerCardFill: Color {
+        palette.isLight ? palette.ink(0.04) : Color.white.opacity(0.05)
+    }
+
     var body: some View {
+        let pal = palette
         TimelineView(.periodic(from: .now, by: 30)) { ctx in
             let now = ctx.date.timeIntervalSince1970
             VStack(alignment: .leading, spacing: 8) {
-                summaryBar(now: now)
+                summaryBar(now: now, palette: pal)
                 if let err = monitor.lastError {
-                    Text(err).font(.system(size: 11)).foregroundStyle(Color(red: 1.0, green: 0.75, blue: 0.45)).lineLimit(2)
+                    Text(err).font(.system(size: 11)).foregroundStyle(pal.orange).lineLimit(2)
                 }
                 if let root = monitor.root {
                     let active = root.projects.filter(\.hasActivity)
                     let idle = root.projects.filter { !$0.hasActivity }
-                    ForEach(active) { p in projectCard(p, now: now) }
+                    ForEach(active) { p in projectCard(p, now: now, palette: pal) }
                     if !idle.isEmpty {
                         Button {
                             showIdleProjects.toggle()
@@ -479,18 +498,19 @@ struct MainlineBoardView: View {
                                 Spacer()
                             }
                             .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(MBStyle.ink2)
+                            .foregroundStyle(pal.ink(0.75))
                             .padding(.horizontal, 10).padding(.vertical, 7)
-                            .background(RoundedRectangle(cornerRadius: 9).fill(MBStyle.card))
+                            .background(RoundedRectangle(cornerRadius: 9).fill(pal.card))
+                            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(pal.cardStroke, lineWidth: 0.7))
                         }
                         .buttonStyle(.plain)
                         if showIdleProjects {
-                            ForEach(idle) { p in projectCard(p, now: now) }
+                            ForEach(idle) { p in projectCard(p, now: now, palette: pal) }
                         }
                     }
                 } else {
                     Text(L("正在读取各项目的主线和并行车道…", "Reading projects and lanes…"))
-                        .font(.system(size: 12)).foregroundStyle(MBStyle.ink2).padding(.vertical, 12)
+                        .font(.system(size: 12)).foregroundStyle(pal.ink(0.72)).padding(.vertical, 12)
                 }
             }
         }
@@ -499,50 +519,50 @@ struct MainlineBoardView: View {
     }
 
     // Top line: totals + QQ bridge + refresh + big window
-    private func summaryBar(now: Double) -> some View {
+    private func summaryBar(now: Double, palette: NotchPalette) -> some View {
         let projects = monitor.root?.projects ?? []
         let running = projects.reduce(0) { $0 + ($1.counts["running"] ?? 0) }
         let agents = projects.reduce(0) { $0 + $1.activeAgents }
-        let cost = projects.compactMap { $0.shell?.costTodayUsd }.reduce(0, +)
+        let cost = projects.filter { $0.shell?.shellRetired != true }.compactMap { $0.shell?.costTodayUsd }.reduce(0, +)
         return HStack(spacing: 8) {
             Text(L("跑着的车道 \(running) · 在干活的 agent \(agents)", "\(running) lanes running · \(agents) agents working"))
-                .font(.system(size: 12, weight: .semibold)).foregroundStyle(MBStyle.ink)
+                .font(.system(size: 12, weight: .semibold)).foregroundStyle(palette.ink(0.95))
             if cost > 0 {
                 Text(L(String(format: "外壳今日花费 $%.2f（官方价）", cost), String(format: "Shells today $%.2f (list price)", cost)))
-                    .font(.system(size: 11)).foregroundStyle(MBStyle.ink2)
+                    .font(.system(size: 11)).foregroundStyle(palette.ink(0.72))
                     .help(L("三个 agy 轮次外壳今天每一轮的 Gemini 用量，按 Google 官方 API 价换算的美元；不含后台作业里另起的模型。",
                             "Gemini usage of the agy round shells today at Google's official API prices; background jobs' own models are not included."))
             }
-            qqChip(now: now)
+            qqChip(now: now, palette: palette)
             Spacer(minLength: 4)
             Button { monitor.refreshNow(); OrcaMonitor.shared.refreshNow(includeRemote: true) } label: {
                 Label(L("刷新", "Refresh"), systemImage: "arrow.clockwise")
             }
-            .buttonStyle(.plain).font(.system(size: 11, weight: .semibold)).foregroundStyle(MBStyle.ink2)
+            .buttonStyle(.plain).font(.system(size: 11, weight: .semibold)).foregroundStyle(palette.ink(0.75))
             if !large {
                 Button { MainlineWindowController.shared.show() } label: {
                     Label(L("大窗口", "Open window"), systemImage: "macwindow")
                 }
-                .buttonStyle(.plain).font(.system(size: 11, weight: .semibold)).foregroundStyle(MBStyle.ink2)
+                .buttonStyle(.plain).font(.system(size: 11, weight: .semibold)).foregroundStyle(palette.ink(0.75))
             }
         }
     }
 
     @ViewBuilder
-    private func qqChip(now: Double) -> some View {
+    private func qqChip(now: Double, palette: NotchPalette) -> some View {
         if let qq = monitor.root?.qq, qq.present == true {
             let stuck = qq.outboxStuck ?? 0
             let (text, color): (String, Color) = {
-                if qq.alive != true { return (L("QQ 桥没在运行", "QQ bridge down"), Color(red: 1.0, green: 0.45, blue: 0.40)) }
+                if qq.alive != true { return (L("QQ 桥没在运行", "QQ bridge down"), palette.red) }
                 if stuck > 0 {
                     let age = MBFormat.elapsed(qq.outboxOldestAgeS ?? 0)
-                    return (L("QQ 桥有 \(stuck) 条消息没发出去（最久 \(age)）", "QQ bridge: \(stuck) unsent (oldest \(age))"), Color(red: 1.0, green: 0.82, blue: 0.30))
+                    return (L("QQ 桥有 \(stuck) 条消息没发出去（最久 \(age)）", "QQ bridge: \(stuck) unsent (oldest \(age))"), MBFormat.warnColor(palette))
                 }
-                return (L("QQ 桥正常", "QQ bridge OK"), Color(red: 0.32, green: 0.86, blue: 0.52))
+                return (L("QQ 桥正常", "QQ bridge OK"), palette.green)
             }()
             HStack(spacing: 4) {
                 Circle().fill(color).frame(width: 7, height: 7)
-                Text(text).font(.system(size: 11)).foregroundStyle(MBStyle.ink2)
+                Text(text).font(.system(size: 11)).foregroundStyle(palette.ink(0.72))
             }
             .help(qq.lastInboundAt.map { L("最近一次收到 QQ 消息：", "Last QQ message received: ") + MBFormat.ago($0, now: now) } ?? "")
         }
@@ -550,9 +570,9 @@ struct MainlineBoardView: View {
 
     // MARK: Level 1 — project card
 
-    private func projectCard(_ p: MBProject, now: Double) -> some View {
+    private func projectCard(_ p: MBProject, now: Double, palette: NotchPalette) -> some View {
         let expanded = (expandAll && p.hasActivity) || expandedProjects.contains(p.key)
-        let (statusText, statusColor) = MBFormat.projectStatus(p.statusKind)
+        let (statusText, statusColor) = MBFormat.projectStatus(p.statusKind, palette: palette)
         let board = p.shell?.board
         return VStack(alignment: .leading, spacing: 6) {
             Button {
@@ -561,25 +581,25 @@ struct MainlineBoardView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 8) {
                         Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 10, weight: .bold)).foregroundStyle(MBStyle.ink3)
+                            .font(.system(size: 10, weight: .bold)).foregroundStyle(palette.ink(0.55))
                         Circle().fill(statusColor).frame(width: 9, height: 9)
-                        Text(p.name).font(.system(size: 14, weight: .bold)).foregroundStyle(MBStyle.ink)
+                        Text(p.name).font(.system(size: 14, weight: .bold)).foregroundStyle(palette.ink(0.95))
                         Text(statusText).font(.system(size: 11, weight: .semibold))
                             .padding(.horizontal, 7).padding(.vertical, 2)
-                            .background(Capsule().fill(statusColor.opacity(0.22)))
+                            .background(Capsule().fill(statusColor.opacity(palette.isLight ? 0.14 : 0.22)))
                             .foregroundStyle(statusColor)
                         Spacer(minLength: 4)
-                        Text(headerCounts(p)).font(.system(size: 11)).foregroundStyle(MBStyle.ink2).lineLimit(1)
+                        Text(headerCounts(p)).font(.system(size: 11)).foregroundStyle(palette.ink(0.70)).lineLimit(1)
                     }
                     if let line = nowLine(p) {
                         Text(line.text)
                             .font(.system(size: 12))
-                            .foregroundStyle(line.stale ? Color(red: 1.0, green: 0.82, blue: 0.30) : MBStyle.ink)
+                            .foregroundStyle(line.stale ? MBFormat.warnColor(palette) : palette.ink(0.92))
                             .fixedSize(horizontal: false, vertical: true)
                             .multilineTextAlignment(.leading)
                     }
                     if let shell = p.shell {
-                        shellFacts(shell, board: board, now: now)
+                        shellFacts(shell, board: board, now: now, palette: palette)
                     }
                 }
                 .contentShape(Rectangle())
@@ -587,19 +607,46 @@ struct MainlineBoardView: View {
             .buttonStyle(.plain)
 
             if expanded {
-                if let shell = p.shell { boardFields(shell) }
-                lanesList(p, now: now)
+                if let shell = p.shell { boardFields(shell, palette: palette) }
+                lanesList(p, now: now, palette: palette)
             }
         }
         .padding(10)
-        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(MBStyle.card))
-        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(statusColor.opacity(0.35), lineWidth: 0.8))
+        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(palette.card))
+        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(statusColor.opacity(palette.isLight ? 0.30 : 0.35), lineWidth: 0.8))
     }
 
     private func headerCounts(_ p: MBProject) -> String {
         let mix = p.modelMix.map { "\($0.name)×\($0.count)" }.joined(separator: "、")
-        var zh = "工作区 \(p.worktreeCount) · 车道 \(p.laneCount) · 在干活的 agent \(p.activeAgents)"
-        var en = "\(p.worktreeCount) worktrees · \(p.laneCount) lanes · \(p.activeAgents) agents working"
+        let running = p.counts["running"] ?? 0
+        let waiting = p.counts["waiting"] ?? 0
+        var zhParts: [String] = []
+        var enParts: [String] = []
+        if running > 0 {
+            zhParts.append("运行中 \(running)")
+            enParts.append("\(running) running")
+        } else if p.laneCount > 0 {
+            zhParts.append("车道 \(p.laneCount)")
+            enParts.append("\(p.laneCount) lanes")
+        }
+        if waiting > 0 {
+            zhParts.append("等待 \(waiting)")
+            enParts.append("\(waiting) waiting")
+        }
+        if p.activeAgents > 0 {
+            zhParts.append("agent \(p.activeAgents)")
+            enParts.append("\(p.activeAgents) agents")
+        }
+        if p.worktreeCount > 0 && running == 0 && p.activeAgents == 0 {
+            zhParts.append("工作区 \(p.worktreeCount)")
+            enParts.append("\(p.worktreeCount) worktrees")
+        }
+        if zhParts.isEmpty {
+            zhParts.append("空闲")
+            enParts.append("idle")
+        }
+        var zh = zhParts.joined(separator: " · ")
+        var en = enParts.joined(separator: " · ")
         if !mix.isEmpty { zh += "（\(mix)）"; en += " (\(mix))" }
         return L(zh, en)
     }
@@ -615,40 +662,41 @@ struct MainlineBoardView: View {
         return nil
     }
 
-    private func shellFacts(_ s: MBShell, board: MBBoard?, now: Double) -> some View {
-        HStack(spacing: 10) {
+    private func shellFacts(_ s: MBShell, board: MBBoard?, now: Double, palette: NotchPalette) -> some View {
+        let isOpsAnchor = (s.shellRetired == true) || (s.sourceKind == "agy_ops")
+        return HStack(spacing: 10) {
             if let at = board?.progressAt {
-                Text(L("最后实质进展 ", "Last real progress ") + MBFormat.ago(at, now: now))
-                    .foregroundStyle(MBFormat.ageColor(at, now: now))
+                Text(L(isOpsAnchor ? "锚点更新 " : "最后实质进展 ", isOpsAnchor ? "Anchor updated " : "Last real progress ") + MBFormat.ago(at, now: now))
+                    .foregroundStyle(MBFormat.ageColor(at, now: now, palette: palette))
                     .help(board?.progress ?? "")
             }
             if let n = s.pendingCount, n > 0 {
                 Text(L("待主人拍板 \(n) 条", "\(n) decisions for owner") + (s.pendingSince.map { L("（已等 ", " (waiting ") + MBFormat.elapsed(now - $0) + L("）", ")") } ?? ""))
-                    .foregroundStyle(Color(red: 1.0, green: 0.70, blue: 0.30))
+                    .foregroundStyle(palette.orange)
                     .help((s.pendingItems ?? []).joined(separator: "\n"))
             }
-            if let c = s.costTodayUsd {
+            if !isOpsAnchor, let c = s.costTodayUsd {
                 Text(L(String(format: "今日花费 $%.2f", c), String(format: "Today $%.2f", c)))
-                    .foregroundStyle(MBStyle.ink2)
+                    .foregroundStyle(palette.ink(0.72))
                     .help(L("外壳今天 \(s.roundsToday ?? 0) 轮的 Gemini 用量，按官方 API 价换算", "\(s.roundsToday ?? 0) shell rounds today at official API prices"))
             }
             if let at = s.lastCommitAt {
                 Text(L("距上次提交 ", "Since last commit ") + MBFormat.elapsed(now - at))
-                    .foregroundStyle(MBFormat.ageColor(at, now: now, warn: 6 * 3600, bad: 24 * 3600))
+                    .foregroundStyle(MBFormat.ageColor(at, now: now, palette: palette, warn: 6 * 3600, bad: 24 * 3600))
                     .help(L("第 \(s.lastCommitRound ?? 0) 轮提交，之后 \(s.roundsWithoutCommit ?? 0) 轮没有新提交", "Round \(s.lastCommitRound ?? 0); \(s.roundsWithoutCommit ?? 0) rounds without commits since"))
-            } else {
+            } else if !isOpsAnchor {
                 Text(L("外壳跟踪的仓库还没有提交过", "No commits recorded by the shell"))
-                    .foregroundStyle(Color(red: 1.0, green: 0.82, blue: 0.30))
+                    .foregroundStyle(MBFormat.warnColor(palette))
             }
-            if s.shellAlive == false {
-                Text(L("外壳没在运行", "Shell not running")).foregroundStyle(Color(red: 1.0, green: 0.45, blue: 0.40))
+            if !isOpsAnchor && s.shellAlive == false {
+                Text(L("外壳没在运行", "Shell not running")).foregroundStyle(palette.red)
             }
         }
         .font(.system(size: 11))
         .lineLimit(1)
     }
 
-    private func boardFields(_ s: MBShell) -> some View {
+    private func boardFields(_ s: MBShell, palette: NotchPalette) -> some View {
         let b = s.board
         let rows: [(String, String?)] = b == nil
             ? [(L("下一步", "Next"), s.fallbackNext), (L("在等什么", "Waiting on"), s.fallbackWaiting)]
@@ -658,40 +706,40 @@ struct MainlineBoardView: View {
             ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                 if let v = row.1, !v.isEmpty {
                     HStack(alignment: .top, spacing: 6) {
-                        Text(row.0).font(.system(size: 11, weight: .semibold)).foregroundStyle(MBStyle.ink3).frame(width: 74, alignment: .leading)
-                        Text(v).font(.system(size: 11.5)).foregroundStyle(MBStyle.ink).fixedSize(horizontal: false, vertical: true)
+                        Text(row.0).font(.system(size: 11, weight: .semibold)).foregroundStyle(palette.ink(0.55)).frame(width: 74, alignment: .leading)
+                        Text(v).font(.system(size: 11.5)).foregroundStyle(palette.ink(0.95)).fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
             if let items = s.pendingItems, !items.isEmpty {
                 HStack(alignment: .top, spacing: 6) {
-                    Text(L("待主人拍板", "Decisions")).font(.system(size: 11, weight: .semibold)).foregroundStyle(Color(red: 1.0, green: 0.70, blue: 0.30)).frame(width: 74, alignment: .leading)
+                    Text(L("待主人拍板", "Decisions")).font(.system(size: 11, weight: .semibold)).foregroundStyle(palette.orange).frame(width: 74, alignment: .leading)
                     VStack(alignment: .leading, spacing: 2) {
                         ForEach(Array(items.enumerated()), id: \.offset) { _, it in
-                            Text("• " + it).font(.system(size: 11.5)).foregroundStyle(MBStyle.ink).fixedSize(horizontal: false, vertical: true)
+                            Text("• " + it).font(.system(size: 11.5)).foregroundStyle(palette.ink(0.95)).fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
             }
             if b == nil {
                 Text(L("这个项目的状态文件还没有「主线看板」一节，上面是从「下一步」「在等什么」里摘的。", "No mainline board section yet; showing Next / Waiting from the state file."))
-                    .font(.system(size: 10.5)).foregroundStyle(Color(red: 1.0, green: 0.82, blue: 0.30))
+                    .font(.system(size: 10.5)).foregroundStyle(MBFormat.warnColor(palette))
             }
             if let path = s.statePath {
-                Button { NSWorkspace.shared.open(URL(fileURLWithPath: path)) } label: {
-                    Text(L("打开状态文件", "Open state file") + (s.updatedText.map { "（" + $0 + "）" } ?? ""))
-                        .font(.system(size: 10.5)).underline().foregroundStyle(Color(red: 0.55, green: 0.78, blue: 1.0))
+                Button { OrcaMonitor.shared.openFilePath(path) } label: {
+                    Text(L("打开锚点文件", "Open anchor file") + (s.updatedText.map { "（" + $0 + "）" } ?? ""))
+                        .font(.system(size: 10.5)).underline().foregroundStyle(palette.accent)
                 }
                 .buttonStyle(.plain)
             }
         }
         .padding(8)
-        .background(RoundedRectangle(cornerRadius: 8).fill(MBStyle.card2))
+        .background(RoundedRectangle(cornerRadius: 8).fill(innerCardFill))
     }
 
     // MARK: Level 2 — lanes
 
-    private func lanesList(_ p: MBProject, now: Double) -> some View {
+    private func lanesList(_ p: MBProject, now: Double, palette: NotchPalette) -> some View {
         let lanes = p.laneList
         let busy = lanes.filter { $0.status != "idle" }
         let idle = lanes.filter { $0.status == "idle" }
@@ -699,25 +747,25 @@ struct MainlineBoardView: View {
         return VStack(alignment: .leading, spacing: 4) {
             if busy.isEmpty {
                 Text(L("没有正在跑、等待或待验收的车道", "Nothing running, waiting or awaiting review"))
-                    .font(.system(size: 11)).foregroundStyle(MBStyle.ink3)
+                    .font(.system(size: 11)).foregroundStyle(palette.ink(0.55))
             }
-            ForEach(busy) { lane in laneRow(lane, now: now) }
+            ForEach(busy) { lane in laneRow(lane, now: now, palette: palette) }
             if !idle.isEmpty {
                 Button {
                     if showIdle { showIdleLanes.remove(p.key) } else { showIdleLanes.insert(p.key) }
                 } label: {
                     Text((showIdle ? "▾ " : "▸ ") + L("空闲车道 \(idle.count) 条", "\(idle.count) idle lanes"))
-                        .font(.system(size: 11)).foregroundStyle(MBStyle.ink3)
+                        .font(.system(size: 11)).foregroundStyle(palette.ink(0.55))
                 }
                 .buttonStyle(.plain)
-                if showIdle { ForEach(idle) { lane in laneRow(lane, now: now) } }
+                if showIdle { ForEach(idle) { lane in laneRow(lane, now: now, palette: palette) } }
             }
         }
     }
 
-    private func laneRow(_ lane: MBLane, now: Double) -> some View {
+    private func laneRow(_ lane: MBLane, now: Double, palette: NotchPalette) -> some View {
         let open = openLanes.contains(lane.id) || expandedLanes.contains(lane.id)
-        let color = MBFormat.laneColor(lane.status)
+        let color = MBFormat.laneColor(lane.status, palette: palette)
         return VStack(alignment: .leading, spacing: 4) {
             Button {
                 if open { expandedLanes.remove(lane.id) } else {
@@ -730,34 +778,34 @@ struct MainlineBoardView: View {
                         Text(lane.statusText ?? lane.status)
                             .font(.system(size: 10.5, weight: .bold))
                             .padding(.horizontal, 6).padding(.vertical, 1.5)
-                            .background(Capsule().fill(color.opacity(0.22)))
+                            .background(Capsule().fill(color.opacity(palette.isLight ? 0.14 : 0.22)))
                             .foregroundStyle(color)
-                        Text(lane.name).font(.system(size: 12, weight: .semibold)).foregroundStyle(MBStyle.ink).lineLimit(1)
+                        Text(lane.name).font(.system(size: 12, weight: .semibold)).foregroundStyle(palette.ink(0.95)).lineLimit(1)
                         Spacer(minLength: 4)
-                        Text(lane.kindLabel + (lane.host == "wsl" ? " · WSL" : "")).font(.system(size: 10.5)).foregroundStyle(MBStyle.ink3)
+                        Text(lane.kindLabel + (lane.host == "wsl" ? " · WSL" : "")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.55))
                     }
                     HStack(spacing: 8) {
                         Text(lane.agents.isEmpty
                              ? ((lane.kind == "worktree" || lane.kind == "shell") ? L("没有 agent 在线", "No agent online") : L("脚本（没有模型）", "Script (no model)"))
                              : lane.agents.joined(separator: "、"))
-                            .foregroundStyle(MBStyle.ink2)
+                            .foregroundStyle(palette.ink(0.72))
                         if let s = lane.startedAt {
                             Text(L("开始 ", "Started ") + MBFormat.clock(s, now: now) + (lane.status == "running" ? L(" · 已跑 ", " · running ") + MBFormat.elapsed(now - s) : ""))
-                                .foregroundStyle(MBStyle.ink2)
+                                .foregroundStyle(palette.ink(0.72))
                         }
                     }
                     .font(.system(size: 11))
                     if let doing = lane.doing, !doing.isEmpty {
-                        Text(doing).font(.system(size: 11)).foregroundStyle(MBStyle.ink2).lineLimit(open ? 4 : 1)
+                        Text(doing).font(.system(size: 11)).foregroundStyle(palette.ink(0.78)).lineLimit(open ? 4 : 1)
                     }
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            if open { LaneDetailView(lane: lane, extra: monitor.extras[lane.id], loading: monitor.loadingDetail.contains(lane.id), now: now) }
+            if open { LaneDetailView(lane: lane, extra: monitor.extras[lane.id], loading: monitor.loadingDetail.contains(lane.id), now: now, palette: palette) }
         }
         .padding(.horizontal, 8).padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 8).fill(MBStyle.card2))
+        .background(RoundedRectangle(cornerRadius: 8).fill(innerCardFill))
     }
 }
 
@@ -768,39 +816,52 @@ private struct LaneDetailView: View {
     let extra: MBLaneExtra?
     let loading: Bool
     let now: Double
+    let palette: NotchPalette
 
     var body: some View {
         let d = lane.info
         VStack(alignment: .leading, spacing: 6) {
             if let spec = specText(d), !spec.isEmpty {
                 section(L("任务说明", "Task")) {
-                    Text(spec).font(.system(size: 11.5)).foregroundStyle(MBStyle.ink).textSelection(.enabled)
+                    Text(spec).font(.system(size: 11.5)).foregroundStyle(palette.ink(0.95)).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
             if let sw = d?.swarm, let members = sw.members, !members.isEmpty {
                 section(L("蜂群成员", "Swarm members")) {
                     Text(members.map { [$0.name, $0.provider, $0.model].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ") }.joined(separator: "\n"))
-                        .font(.system(size: 11)).foregroundStyle(MBStyle.ink2)
-                    if let st = sw.status, !st.isEmpty { Text(L("蜂群状态：", "Status: ") + st + (sw.reason.map { " · " + $0 } ?? "")).font(.system(size: 11)).foregroundStyle(MBStyle.ink2) }
+                        .font(.system(size: 11)).foregroundStyle(palette.ink(0.75))
+                    if let st = sw.status, !st.isEmpty { Text(L("蜂群状态：", "Status: ") + st + (sw.reason.map { " · " + $0 } ?? "")).font(.system(size: 11)).foregroundStyle(palette.ink(0.75)) }
                 }
             }
             section(L("位置", "Where")) {
                 VStack(alignment: .leading, spacing: 2) {
-                    if let p = d?.path ?? d?.cwd { pathLine(p, wsl: lane.host == "wsl") }
-                    if let b = extra?.branch ?? d?.branch, !b.isEmpty { Text(L("分支：", "Branch: ") + b).font(.system(size: 11)).foregroundStyle(MBStyle.ink2) }
-                    if let tag = d?.tag { Text(L("作业标签：", "Job tag: ") + tag).font(.system(size: 11)).foregroundStyle(MBStyle.ink2) }
-                    if let cmd = d?.cmd, !cmd.isEmpty { Text(L("命令：", "Command: ") + cmd).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(MBStyle.ink3).lineLimit(3) }
+                    if let p = d?.path ?? d?.cwd, !p.isEmpty { pathLine(p, wsl: lane.host == "wsl") }
+                    if let b = extra?.branch ?? d?.branch, !b.isEmpty { Text(L("分支：", "Branch: ") + b).font(.system(size: 11)).foregroundStyle(palette.ink(0.75)) }
+                    if let tag = d?.tag { Text(L("作业标签：", "Job tag: ") + tag).font(.system(size: 11)).foregroundStyle(palette.ink(0.75)) }
+                    if let cmd = d?.cmd, !cmd.isEmpty { Text(L("命令：", "Command: ") + cmd).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(palette.ink(0.55)).lineLimit(3) }
                     if let workers = d?.workers, !workers.isEmpty {
                         ForEach(Array(workers.enumerated()), id: \.offset) { _, w in
                             Text(L("Orca 派工：", "Orca dispatch: ") + [w.task, w.agent, w.state].compactMap { $0 }.joined(separator: " · "))
-                                .font(.system(size: 11)).foregroundStyle(MBStyle.ink2)
+                                .font(.system(size: 11)).foregroundStyle(palette.ink(0.75))
                         }
                     }
                     if let wid = d?.worktreeId, !wid.isEmpty {
                         Button { focusWorktree(d) } label: {
                             Text(L("在 Orca 里打开这个工作区", "Open this worktree in Orca")).font(.system(size: 11)).underline()
-                                .foregroundStyle(Color(red: 0.55, green: 0.78, blue: 1.0))
+                                .foregroundStyle(palette.accent)
+                        }
+                        .buttonStyle(.plain)
+                    } else if let pk = d?.paneKey, !pk.isEmpty {
+                        Button { focusWorktree(d) } label: {
+                            Text(L("跳到对应的 Agent 面板", "Focus agent pane")).font(.system(size: 11)).underline()
+                                .foregroundStyle(palette.accent)
+                        }
+                        .buttonStyle(.plain)
+                    } else if let th = d?.terminalHandle, !th.isEmpty {
+                        Button { focusWorktree(d) } label: {
+                            Text(L("跳到对应的终端", "Focus terminal")).font(.system(size: 11)).underline()
+                                .foregroundStyle(palette.accent)
                         }
                         .buttonStyle(.plain)
                     }
@@ -808,16 +869,16 @@ private struct LaneDetailView: View {
             }
             if let commits = extra?.commits, !commits.isEmpty {
                 section(L("最近提交", "Recent commits")) {
-                    Text(commits.joined(separator: "\n")).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(MBStyle.ink2).textSelection(.enabled)
+                    Text(commits.joined(separator: "\n")).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(palette.ink(0.75)).textSelection(.enabled)
                 }
             }
             if let arts = artifactPaths(d), !arts.isEmpty {
                 section(L("相关产物", "Artifacts")) {
                     VStack(alignment: .leading, spacing: 2) {
                         ForEach(arts, id: \.self) { a in
-                            Button { NSWorkspace.shared.open(URL(fileURLWithPath: a)) } label: {
+                            Button { OrcaMonitor.shared.openFilePath(a) } label: {
                                 Text((a as NSString).lastPathComponent).font(.system(size: 11)).underline()
-                                    .foregroundStyle(Color(red: 0.55, green: 0.78, blue: 1.0))
+                                    .foregroundStyle(palette.accent)
                             }
                             .buttonStyle(.plain)
                             .help(a)
@@ -830,20 +891,20 @@ private struct LaneDetailView: View {
             if !log.isEmpty || loading {
                 section(L("最近日志（末尾约 30 行）", "Recent log (last ~30 lines)")) {
                     if loading && log.isEmpty {
-                        Text(L("读取中…", "Loading…")).font(.system(size: 11)).foregroundStyle(MBStyle.ink3)
+                        Text(L("读取中…", "Loading…")).font(.system(size: 11)).foregroundStyle(palette.ink(0.55))
                     } else {
                         ScrollView(.horizontal, showsIndicators: false) {
-                            Text(log).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(MBStyle.ink2).textSelection(.enabled)
+                            Text(log).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(palette.ink(0.82)).textSelection(.enabled)
                                 .fixedSize(horizontal: true, vertical: true)
                         }
                         .padding(6)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.55)))
+                        .background(RoundedRectangle(cornerRadius: 6).fill(palette.isLight ? palette.ink(0.05) : Color.black.opacity(0.55)))
                     }
                 }
             }
         }
         .padding(8)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color(red: 0.08, green: 0.085, blue: 0.10)))
+        .background(RoundedRectangle(cornerRadius: 8).fill(palette.isLight ? palette.ink(0.03) : Color(red: 0.08, green: 0.085, blue: 0.10)))
     }
 
     private func specText(_ d: MBLaneDetail?) -> String? {
@@ -864,10 +925,10 @@ private struct LaneDetailView: View {
 
     private func pathLine(_ p: String, wsl: Bool) -> some View {
         Button {
-            if !wsl { NSWorkspace.shared.open(URL(fileURLWithPath: p)) }
+            if !wsl { OrcaMonitor.shared.openFilePath(p) }
         } label: {
             Text((wsl ? "WSL " : "") + p).font(.system(size: 11)).underline(!wsl)
-                .foregroundStyle(wsl ? MBStyle.ink2 : Color(red: 0.55, green: 0.78, blue: 1.0)).textSelection(.enabled)
+                .foregroundStyle(wsl ? palette.ink(0.72) : palette.accent).textSelection(.enabled)
         }
         .buttonStyle(.plain)
     }
@@ -877,7 +938,7 @@ private struct LaneDetailView: View {
                   "WSL processes (\(wl.procCount ?? 0), CPU \(Int((wl.cpuPct ?? 0).rounded()))%, \(String(format: "%.1f", (wl.rssMb ?? 0) / 1024)) GB)")) {
             VStack(alignment: .leading, spacing: 1) {
                 if let start = wl.startedAt {
-                    Text(L("最久的进程已跑 ", "Oldest process running ") + MBFormat.elapsed(now - start)).font(.system(size: 11)).foregroundStyle(MBStyle.ink2)
+                    Text(L("最久的进程已跑 ", "Oldest process running ") + MBFormat.elapsed(now - start)).font(.system(size: 11)).foregroundStyle(palette.ink(0.72))
                 }
                 ForEach(wl.procs ?? []) { p in
                     HStack(spacing: 6) {
@@ -888,21 +949,25 @@ private struct LaneDetailView: View {
                         Text(p.cmd ?? p.name ?? "").lineLimit(1)
                     }
                     .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(MBStyle.ink2)
+                    .foregroundStyle(palette.ink(0.72))
                 }
             }
         }
     }
 
     private func focusWorktree(_ d: MBLaneDetail?) {
-        guard let wid = d?.worktreeId, !wid.isEmpty else { return }
-        OrcaMonitor.shared.focusWorktreeId(wid, environment: d?.environment == "wsl" ? "wsl" : nil)
+        OrcaMonitor.shared.focusWorktreeFromAlert(
+            worktreeId: d?.worktreeId,
+            paneKey: d?.paneKey,
+            terminalHandle: d?.terminalHandle,
+            environment: d?.environment == "wsl" ? "wsl" : nil
+        )
     }
 
     @ViewBuilder
     private func section<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(title).font(.system(size: 10.5, weight: .bold)).foregroundStyle(MBStyle.ink3)
+            Text(title).font(.system(size: 10.5, weight: .bold)).foregroundStyle(palette.ink(0.55))
             content()
         }
     }
@@ -910,24 +975,36 @@ private struct LaneDetailView: View {
 
 // MARK: - Big window
 
+private struct MainlineWindowRootView: View {
+    @ObservedObject private var config = NotchConfig.shared
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let palette = NotchPalette(config: config, scheme: colorScheme)
+        ScrollView(.vertical) {
+            MainlineBoardView(large: true).padding(14)
+        }
+        .background(palette.baseColor)
+        .preferredColorScheme(palette.isLight ? .light : .dark)
+    }
+}
+
 final class MainlineWindowController {
     static let shared = MainlineWindowController()
     private var window: NSWindow?
     private var closeObserver: NSObjectProtocol?
 
     func show() {
+        let scheme: ColorScheme = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .dark : .light
+        let palette = NotchPalette(config: NotchConfig.shared, scheme: scheme)
         if window == nil {
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 980, height: 760),
                              styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
             w.title = L("项目主线与并行车道", "Projects & lanes")
             w.isReleasedWhenClosed = false
-            w.appearance = NSAppearance(named: .darkAqua)
-            w.backgroundColor = NSColor(red: 0.06, green: 0.065, blue: 0.08, alpha: 1)
-            let root = ScrollView(.vertical) {
-                MainlineBoardView(large: true).padding(14)
-            }
-            .background(Color(red: 0.06, green: 0.065, blue: 0.08))
-            w.contentView = NSHostingView(rootView: root)
+            w.appearance = NSAppearance(named: palette.isLight ? .aqua : .darkAqua)
+            w.backgroundColor = NSColor(palette.baseColor)
+            w.contentView = NSHostingView(rootView: MainlineWindowRootView())
             w.center()
             window = w
             // Drop the SwiftUI tree on close so the board's onDisappear runs and polling slows down again.
@@ -938,6 +1015,9 @@ final class MainlineWindowController {
                 if let o = self.closeObserver { NotificationCenter.default.removeObserver(o) }
                 self.closeObserver = nil
             }
+        } else if let w = window {
+            w.appearance = NSAppearance(named: palette.isLight ? .aqua : .darkAqua)
+            w.backgroundColor = NSColor(palette.baseColor)
         }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)

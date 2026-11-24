@@ -112,9 +112,10 @@ if CommandLine.arguments.contains("--debug-board") {
         MainlineMonitor.shared.inject(root)
         let firstLane = root.projects.first?.laneList.first { $0.status == "running" }?.id
         MainActor.assumeIsolated {
-            let view = MainlineBoardView(large: true, expandAll: true, openLanes: Set([firstLane].compactMap { $0 }))
-                .padding(14).frame(width: 900).background(Color(red: 0.06, green: 0.065, blue: 0.08))
-                .environment(\.colorScheme, .dark)
+            let pal = NotchPalette(config: NotchConfig.shared, scheme: .light)
+            let view = MainlineBoardView(large: true, expandAll: true, openLanes: Set([firstLane].compactMap { $0 }), overridePalette: pal)
+                .padding(14).frame(width: 900).background(pal.baseColor)
+                .environment(\.colorScheme, pal.isLight ? .light : .dark)
             let renderer = ImageRenderer(content: view)
             renderer.scale = 2
             if let img = renderer.nsImage, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
@@ -686,6 +687,140 @@ if CommandLine.arguments.contains("--selftest") {
         let onlyA = try! JSONSerialization.data(withJSONObject: ["version": 1, "items": [
             item("vA", "urgent", created: now - 2, dedup: "k-late")]])
         precondition(OrcaMonitor.parseBotAlerts(alertsData: onlyA, ackData: lateAck, now: now).isEmpty, "the clicked version stays acked")
+
+        // v2 BotAlertInfo metadata (`kind`, `project`, `options`, `sound`, `file_path`, sticky <= 0)
+        let v2Item: [String: Any] = [
+            "id": "v2-d", "dedup_key": "k-v2", "source": "agy", "source_label": "AGY",
+            "priority": "urgent", "kind": "discuss", "project": "DiagRTL",
+            "badge": "需要讨论", "title": "Need decision", "body": "Choose A or B",
+            "options": ["Option A", "Option B"], "sound": "discuss",
+            "file_path": "/Volumes/remote/project/.agy_ops/HANDOFF_DiagRTL.md",
+            "created_at": now - 5, "sticky_pill_sec": 0,
+            "target": ["kind": "terminal_handle", "terminal_handle": "term-9"]
+        ]
+        let v2Data = try! JSONSerialization.data(withJSONObject: ["version": 1, "items": [v2Item]])
+        let v2Parsed = OrcaMonitor.parseBotAlerts(alertsData: v2Data, ackData: nil, now: now)
+        precondition(v2Parsed.count == 1)
+        let v2Info = v2Parsed[0].botAlert!
+        precondition(v2Info.kind == "discuss" && v2Info.project == "DiagRTL" && v2Info.options == ["Option A", "Option B"])
+        precondition(v2Info.sound == "discuss" && v2Info.filePath == "/Volumes/remote/project/.agy_ops/HANDOFF_DiagRTL.md")
+        precondition(v2Info.isSticky(at: now + 99999) == true, "sticky_pill_sec <= 0 stays sticky until handled")
+        precondition(v2Info.target.terminalHandle == "term-9")
+    }
+    // AgentStatusItem (hud-status.json): expiry and dead Mac PID filtering.
+    do {
+        let now: TimeInterval = 1_800_000_000
+        let statusObj: [String: Any] = [
+            "version": 1, "updated_at": now,
+            "items": [
+                ["id": "live-mac", "project": "DSE-RSI", "lane": "fe", "state": "running", "summary": "coding", "host": "mac", "pid": 123, "updated_at": now - 10, "expires_at": now + 300],
+                ["id": "dead-mac", "project": "DSE-RSI", "lane": "old", "state": "running", "summary": "gone", "host": "mac", "pid": 999, "updated_at": now - 10, "expires_at": now + 300],
+                ["id": "exp-wsl", "project": "SpliceKV", "lane": "eval", "state": "running", "summary": "stale", "host": "wsl", "updated_at": now - 500, "expires_at": now - 1],
+                ["id": "live-wsl", "project": "SpliceKV", "lane": "sim", "state": "waiting", "summary": "done", "host": "wsl", "updated_at": now - 5, "expires_at": now + 300],
+            ]
+        ]
+        let data = try! JSONSerialization.data(withJSONObject: statusObj)
+        let parsed = OrcaMonitor.parseAgentStatuses(data: data, now: now, isPIDAlive: { $0 == 123 })
+        precondition(parsed.map(\.id) == ["live-wsl", "live-mac"], "only live mac and non-expired wsl statuses survive sorted newest-first")
+    }
+    // NotchAttentionEngine: initial seed silence, priority cues, mode filtering, >=30s session done/alert, snooze wake, cooldown.
+    do {
+        let engine = NotchAttentionEngine(doneCooldown: 15, urgentCooldown: 3)
+        let t0: TimeInterval = 1_800_000_000
+        func botPending(_ id: String, kind: String, sound: String, urgent: Bool = true, updatedAt: TimeInterval) -> OrcaPendingItem {
+            let info = BotAlertInfo(
+                dedupKey: id, source: "agy", sourceLabel: "AGY", urgent: urgent,
+                badge: id, createdAt: updatedAt, expiresAt: nil, stickyPillSec: 45,
+                target: BotAlertTarget(), kind: kind, project: "DSE-RSI",
+                options: [], sound: sound, filePath: nil
+            )
+            return OrcaPendingItem(id: "bot:\(id)", kind: .botAlert, title: id, subtitle: "", preview: "", updatedAt: updatedAt, botAlert: info)
+        }
+        func makeTask(_ id: String, _ title: String, _ startedAt: TimeInterval) -> MonitoredTask {
+            MonitoredTask(
+                id: id, host: .mac, hostLabel: "Mac", source: .agyJob, status: .running,
+                project: "DSE-RSI", title: title, agentOrModel: "agy", phaseText: "run", logTail: "",
+                startedAt: startedAt, lastActivityAt: t0, pid: nil, rssMB: nil, cwd: nil, logPath: nil,
+                terminalHandle: nil, worktreeId: nil, paneKey: nil, environment: nil, commandPreview: nil
+            )
+        }
+        let seedTask = makeTask("job:long", "long", t0 - 5)
+        let shortTask = makeTask("job:short", "short", t0 - 2)
+        var s0 = OrcaSnapshot()
+        s0.updatedAt = t0
+        s0.tasks = [seedTask, shortTask]
+        s0.pending = [botPending("pre", kind: "discuss", sound: "discuss", updatedAt: t0)]
+        precondition(engine.evaluate(snapshot: s0, now: t0, mode: .all, minSessionSec: 30) == nil, "initial seed never chimes")
+
+        // New discuss alert + snoozed alert ignored
+        let d1 = botPending("d1", kind: "discuss", sound: "discuss", updatedAt: t0 + 5)
+        let snoozedA = botPending("snz", kind: "blocked", sound: "alert", updatedAt: t0 + 5)
+        s0.updatedAt = t0 + 5
+        s0.pending.append(contentsOf: [d1, snoozedA])
+        let ev1 = engine.evaluate(snapshot: s0, now: t0 + 5, mode: .all, minSessionSec: 30, snoozedIDs: ["bot:snz"])
+        precondition(ev1?.cue == .discuss && ev1?.alertID == "bot:d1")
+
+        // Cooldown blocks another discuss within 3s while snz remains snoozed
+        let d2 = botPending("d2", kind: "discuss", sound: "discuss", updatedAt: t0 + 6)
+        s0.pending.append(d2)
+        precondition(engine.evaluate(snapshot: s0, now: t0 + 6, mode: .all, minSessionSec: 30, snoozedIDs: ["bot:snz"]) == nil, "urgent cooldown blocks repeat discuss")
+
+        // Short task (<30s) exiting running does NOT chime
+        s0.tasks = [seedTask]
+        var endedShort = shortTask; endedShort.status = .done
+        s0.recentTasks = [endedShort]
+        precondition(engine.evaluate(snapshot: s0, now: t0 + 10, mode: .all, minSessionSec: 30, snoozedIDs: ["bot:snz"]) == nil, "<30s session exits silently")
+
+        // Long task (>=30s) exiting running -> done chimes in .all, suppressed in .importantOnly
+        s0.tasks = []
+        var endedLong = seedTask; endedLong.status = .done
+        s0.recentTasks = [endedLong]
+        precondition(engine.evaluate(snapshot: s0, now: t0 + 35, mode: .importantOnly, minSessionSec: 30, snoozedIDs: ["bot:snz"]) == nil, "importantOnly suppresses done cue")
+        // Re-test done cue on fresh engine in .all mode
+        let engine2 = NotchAttentionEngine()
+        var sSeed = OrcaSnapshot(); sSeed.updatedAt = t0; sSeed.tasks = [seedTask]
+        _ = engine2.evaluate(snapshot: sSeed, now: t0, mode: .all, minSessionSec: 30)
+        var sEnd = OrcaSnapshot(); sEnd.updatedAt = t0 + 35; sEnd.recentTasks = [endedLong]
+        let evDone = engine2.evaluate(snapshot: sEnd, now: t0 + 35, mode: .all, minSessionSec: 30)
+        precondition(evDone?.cue == .done, ">=30s session exit chimes .done in .all")
+        let evWake = engine2.evaluateSnoozeWake(item: snoozedA, now: t0 + 900, mode: .importantOnly)
+        precondition(evWake?.cue == .alert && engine2.evaluateSnoozeWake(item: snoozedA, now: t0 + 905, mode: .muted) == nil)
+    }
+    // Stale trusted-observation trap + Magpie live quota parser.
+    do {
+        let now: TimeInterval = 1_800_000_000
+        let acct = AccountIdentity(provider: "openai", accountID: "acct-codex-1")!
+        let oldTrusted = AccountQuotaObservation(
+            account: acct, source: "Codex", provider: "openai", pool: "codex", window: "week",
+            startedAt: now - 604800, resetAt: now + 178000, capturedAt: now - 400_000,
+            usedPercent: 5, trusted: true
+        )
+        let freshUntrusted = AccountQuotaObservation(
+            account: acct, source: "Codex", provider: "openai", pool: "codex", window: "week",
+            startedAt: now - 604800, resetAt: now + 488000, capturedAt: now - 1000,
+            usedPercent: 21, trusted: false
+        )
+        precondition(AccountUsage.isPreferredObservation(freshUntrusted, over: oldTrusted), "newer capturedAt beats stale trusted=true")
+        let card = AccountPresentation(id: acct.key, account: acct, usage: nil, quotas: [oldTrusted, freshUntrusted])
+        precondition(card.currentQuotas(at: now).first?.usedPercent == 21, "currentQuotas shows newest 21%, not 5%")
+        // Tie-breaker when capturedAt is equal: trusted=true wins
+        var sameTimeTrusted = freshUntrusted; sameTimeTrusted.trusted = true; sameTimeTrusted.usedPercent = 22
+        precondition(AccountUsage.isPreferredObservation(sameTimeTrusted, over: freshUntrusted), "equal capturedAt still prefers trusted=true")
+
+        let magpieFixture: [String: Any] = [
+            "codex/a": ["at": "2027-01-19T05:14:00Z", "quota": ["provider": "codex", "plan": "pro", "readAt": "2027-01-19T05:14:00Z", "windows": [["name": "7 days", "used": 21.0, "resetsAt": "2027-01-25T05:00:00Z"]]]],
+            "vm2api-quota/bad": ["at": "2027-01-19T05:14:00Z", "quota": ["provider": "vm2api-quota", "windows": [["name": "Codex 7 days", "used": 99.0, "resetsAt": "2027-01-25T05:00:00Z"]]]],
+            "grok/a": ["at": "2027-01-19T05:14:00Z", "quota": ["provider": "grok", "windows": [["name": "7 days", "used": 25.0, "resetsAt": "2027-01-25T05:00:00Z"]]]],
+            "opendesign-plugin/1": ["at": "2027-01-19T05:14:00Z", "quota": ["provider": "opendesign-plugin", "plan": "Design Plan Go", "windows": [["name": "7 days", "used": 10.0, "resetsAt": "2027-01-25T05:00:00Z"], ["name": "5 hours", "used": 6.0, "resetsAt": "2027-01-20T05:00:00Z"]]]],
+            "opendesign-plugin/2": ["at": "2027-01-19T05:14:00Z", "quota": ["provider": "opendesign-plugin", "plan": "Design Plan Go", "windows": [["name": "7 days", "used": 0.0, "resetsAt": "2027-01-25T06:00:00Z"], ["name": "5 hours", "used": 0.0, "resetsAt": "2027-01-20T05:00:00Z"]]]],
+            "zhipu/old": ["at": "2026-11-06T00:00:00Z", "quota": ["provider": "zhipu", "windows": [["name": "7 days", "used": 99.0, "resetsAt": "2026-11-11T00:00:00Z"]]]],
+            "zhipu/live": ["at": "2027-01-19T05:14:00Z", "quota": ["provider": "zhipu", "windows": [["name": "7 days", "used": 48.0, "resetsAt": "2027-01-25T05:00:00Z"]]]],
+        ]
+        let parsedMagpie = ProcessScanner.parseMagpieQuotas(magpieFixture, now: now)
+        precondition(parsedMagpie.codex.weekly?.usedPct == 21 && parsedMagpie.codex.plan == "pro", "Magpie parses codex and excludes vm2api")
+        precondition(parsedMagpie.grok.weekly?.usedPct == 25)
+        precondition(parsedMagpie.openDesign.accountCount == 2 && parsedMagpie.openDesign.weekly?.usedPct == 5 && parsedMagpie.openDesign.fiveHour?.usedPct == 3)
+        precondition(parsedMagpie.glm.weekly?.usedPct == 48, "expired zhipu window ignored")
     }
     OrcaMonitor.runPublishGateSelfTest()
     FanServiceSelfTest.run()

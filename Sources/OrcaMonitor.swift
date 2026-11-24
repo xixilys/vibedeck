@@ -39,6 +39,10 @@ struct BotAlertTarget: Equatable {
     var terminalHandle: String?
     var environment: String?
     var orcaURL: String?
+    var filePath: String?
+    var cwd: String?
+    var appBundleId: String?
+    var conversationId: String?
 }
 
 /// Extra fields carried only by `.botAlert` pending items.
@@ -52,11 +56,38 @@ struct BotAlertInfo: Equatable {
     var expiresAt: TimeInterval?
     var stickyPillSec: TimeInterval
     var target: BotAlertTarget
+    var kind: String = "info"
+    var project: String? = nil
+    var options: [String] = []
+    var sound: String = "auto"
+    var filePath: String? = nil
 
-    /// Whether the menu bar pill should still show the badge text itself (before shrinking back to the bell count).
+    /// Whether the menu bar pill should still show the badge text itself (0 = sticky until resolved).
     func isSticky(at now: TimeInterval) -> Bool {
-        urgent && now < createdAt + stickyPillSec
+        urgent && (stickyPillSec <= 0 || now < createdAt + stickyPillSec)
     }
+}
+
+/// Silent lane status update pushed by `vibe-report status` (`hud-status.json`).
+struct AgentStatusItem: Identifiable, Equatable {
+    var id: String
+    var project: String
+    var lane: String
+    var state: TaskStatus
+    var summary: String
+    var progress: String
+    var source: String
+    var model: String
+    var host: TaskHost
+    var pid: Int?
+    var filePath: String?
+    var cwd: String?
+    var terminalHandle: String?
+    var paneKey: String?
+    var worktreeId: String?
+    var environment: String?
+    var updatedAt: TimeInterval
+    var expiresAt: TimeInterval?
 }
 
 struct OrcaPendingItem: Identifiable, Equatable {
@@ -96,6 +127,7 @@ enum TaskSource: String, Equatable {
     case swarm
     case wslAgent
     case wslSched
+    case agentReport
 
     var badgeLabel: String {
         switch self {
@@ -106,6 +138,7 @@ enum TaskSource: String, Equatable {
         case .swarm: return "Swarm"
         case .wslAgent: return "WSL"
         case .wslSched: return "Sched"
+        case .agentReport: return L("上报", "Agent")
         }
     }
 }
@@ -230,6 +263,7 @@ struct OrcaSnapshot: Equatable {
     var recentTasks: [MonitoredTask] = []
     var collectors: [CollectorHealth] = []
     var wslSummary: WSLHostSummary? = nil
+    var agentStatuses: [AgentStatusItem] = []
 
     var runningCount: Int { running.count }
     var pendingCount: Int { pending.count }
@@ -258,6 +292,7 @@ struct OrcaSnapshot: Equatable {
               pending == other.pending,
               tasks == other.tasks,
               recentTasks == other.recentTasks,
+              agentStatuses == other.agentStatuses,
               collectors.count == other.collectors.count else { return false }
         for (a, b) in zip(collectors, other.collectors) where !a.contentEquals(b) {
             return false
@@ -276,6 +311,7 @@ struct OrcaSnapshot: Equatable {
 final class OrcaMonitor: ObservableObject {
     static let shared = OrcaMonitor()
     private static let dismissedKey = "vg.orca.dismissedPending"
+    private static let snoozedKey = "vg.orca.snoozedPending"
     private static let maxPersistedDismissals = 100
 
     @Published private(set) var snapshot = OrcaSnapshot()
@@ -291,6 +327,8 @@ final class OrcaMonitor: ObservableObject {
     private var nextPollTimer: DispatchSourceTimer?
     private var nextRemotePollTimer: DispatchSourceTimer?
     private var dismissed: [String: TimeInterval]
+    private var snoozedUntil: [String: TimeInterval] = [:]
+    private var snoozedSnapshotCache: [String: OrcaPendingItem] = [:]
     private var openWorktreeInFlight = false
     private var lastLoggedSignature = ""
 
@@ -334,6 +372,11 @@ final class OrcaMonitor: ObservableObject {
     /// Bot-alert parse ordering (under `stateLock`): a parse that started earlier never overwrites a newer one.
     private var botAlertsParseSeq: UInt64 = 0
     private var botAlertsAppliedParseSeq: UInt64 = 0
+    /// Agent status items (`hud-status.json`) + mtime cache.
+    private var agentStatusItems: [AgentStatusItem] = []
+    private var agentStatusMtime: TimeInterval = -1
+    private var agentStatusParseSeq: UInt64 = 0
+    private var agentStatusAppliedParseSeq: UInt64 = 0
     /// Ids acked in this process (under `stateLock`). Filtered out of every publish so an in-flight publish that
     /// read the ack file before our write landed cannot resurrect the item. Alert ids are unique per send.
     private var locallyAckedBotIDs: [String: TimeInterval] = [:]
@@ -366,6 +409,14 @@ final class OrcaMonitor: ObservableObject {
             }
         }
         self.dismissed = loaded
+        if loadDismissed, let savedSnooze = UserDefaults.standard.dictionary(forKey: Self.snoozedKey) {
+            let now = Date().timeIntervalSince1970
+            for (k, v) in savedSnooze {
+                if let num = v as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID(), num.doubleValue.isFinite, num.doubleValue > now {
+                    snoozedUntil[k] = num.doubleValue
+                }
+            }
+        }
     }
 
     func start() {
@@ -438,6 +489,11 @@ final class OrcaMonitor: ObservableObject {
     }
 
     func dismissPending(_ item: OrcaPendingItem) {
+        stateLock.lock()
+        snoozedUntil.removeValue(forKey: item.id)
+        snoozedSnapshotCache.removeValue(forKey: item.id)
+        persistSnoozedLocked()
+        stateLock.unlock()
         if item.kind == .botAlert {
             ackBotAlert(item)
             return
@@ -454,6 +510,99 @@ final class OrcaMonitor: ObservableObject {
             updated.pending.removeAll { $0.id == item.id }
             self.snapshot = updated
         }
+    }
+
+    func dismissAllUnread() {
+        let unread = snapshot.unreadPending
+        guard !unread.isEmpty else { return }
+        let now = Date().timeIntervalSince1970
+        var orcaUnread: [OrcaPendingItem] = []
+        var botUnread: [OrcaPendingItem] = []
+        for item in unread {
+            if item.kind == .botAlert { botUnread.append(item) } else { orcaUnread.append(item) }
+        }
+        stateLock.lock()
+        for item in orcaUnread {
+            dismissed[item.id] = max(dismissed[item.id] ?? 0, item.updatedAt)
+        }
+        for item in botUnread {
+            locallyAckedBotIDs[item.id] = now
+        }
+        if !orcaUnread.isEmpty { persistDismissedLocked() }
+        let barrier = bumpPublishBarrierLocked()
+        stateLock.unlock()
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.appliedPublishSeq = max(self.appliedPublishSeq, barrier)
+            let ids = Set(unread.map(\.id))
+            var updated = self.snapshot
+            updated.pending.removeAll { ids.contains($0.id) }
+            self.snapshot = updated
+        }
+        if !botUnread.isEmpty {
+            ackBotAlertsBatch(botUnread)
+        }
+    }
+
+    /// Hide a pending alert for `duration` seconds (default 15 minutes) and reschedule wake-up.
+    func snoozePending(_ item: OrcaPendingItem, duration: TimeInterval = 900) {
+        let now = Date().timeIntervalSince1970
+        let wakeAt = now + max(10, duration)
+        stateLock.lock()
+        snoozedUntil[item.id] = wakeAt
+        snoozedSnapshotCache[item.id] = item
+        persistSnoozedLocked()
+        let barrier = bumpPublishBarrierLocked()
+        stateLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.appliedPublishSeq = max(self.appliedPublishSeq, barrier)
+            var updated = self.snapshot
+            updated.pending.removeAll { $0.id == item.id }
+            self.snapshot = updated
+            NotificationCenter.default.post(name: Self.snoozeScheduleChangedNotification, object: nil)
+        }
+    }
+
+    static let snoozeScheduleChangedNotification = Notification.Name("io.github.xixilys.vibedeck.snoozeChanged")
+
+    func activeSnoozedIDs(at now: TimeInterval = Date().timeIntervalSince1970) -> Set<String> {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return Set(snoozedUntil.filter { $0.value > now }.keys)
+    }
+
+    func earliestSnoozeWakeTime() -> TimeInterval? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return snoozedUntil.values.min()
+    }
+
+    /// Clears expired snoozes, republishes, and returns the items whose snooze just elapsed.
+    func unsnoozeDueNow(now: TimeInterval = Date().timeIntervalSince1970) -> [OrcaPendingItem] {
+        var woken: [OrcaPendingItem] = []
+        stateLock.lock()
+        let dueKeys = snoozedUntil.filter { $0.value <= now }.map(\.key)
+        for k in dueKeys {
+            snoozedUntil.removeValue(forKey: k)
+            if let cached = snoozedSnapshotCache.removeValue(forKey: k) {
+                woken.append(cached)
+            }
+        }
+        if !dueKeys.isEmpty { persistSnoozedLocked() }
+        stateLock.unlock()
+        if !dueKeys.isEmpty {
+            publishMergedSnapshotForAlerts()
+        }
+        return woken
+    }
+
+    @discardableResult
+    func openFilePath(_ path: String) -> Bool {
+        let expanded = (path as NSString).expandingTildeInPath
+        guard !expanded.isEmpty, FileManager.default.fileExists(atPath: expanded) else { return false }
+        return NSWorkspace.shared.open(URL(fileURLWithPath: expanded))
     }
 
     func focusAgent(_ agent: OrcaAgentItem) {
@@ -541,7 +690,13 @@ final class OrcaMonitor: ObservableObject {
         UserDefaults.standard.set(dismissed, forKey: Self.dismissedKey)
     }
 
-    fileprivate func focusWorktreeFromAlert(worktreeId: String?, paneKey: String?, terminalHandle: String?, environment: String?) {
+    private func persistSnoozedLocked() {
+        let now = Date().timeIntervalSince1970
+        snoozedUntil = snoozedUntil.filter { $0.value > now }
+        UserDefaults.standard.set(snoozedUntil, forKey: Self.snoozedKey)
+    }
+
+    func focusWorktreeFromAlert(worktreeId: String?, paneKey: String?, terminalHandle: String?, environment: String?) {
         focusWorktree(worktreeId: worktreeId, paneKey: paneKey, terminalHandle: terminalHandle, environment: environment)
     }
 
@@ -903,10 +1058,23 @@ final class OrcaMonitor: ObservableObject {
             now: now
         )
         let alerts = currentBotAlerts(now: now)
+        let statuses = currentAgentStatuses(now: now)
         stateLock.lock()
         let locallyAcked = locallyAckedBotIDs
+        let expiredSnoozes = snoozedUntil.filter { $0.value <= now }.map(\.key)
+        for k in expiredSnoozes {
+            snoozedUntil.removeValue(forKey: k)
+            snoozedSnapshotCache.removeValue(forKey: k)
+        }
+        if !expiredSnoozes.isEmpty { persistSnoozedLocked() }
+        let snoozedIDs = Set(snoozedUntil.filter { $0.value > now }.keys)
         stateLock.unlock()
-        let next = Self.withBotAlerts(merged, alerts: alerts.filter { locallyAcked[$0.id] == nil }, now: now)
+        let next = Self.withBotAlertsAndStatuses(
+            merged,
+            alerts: alerts.filter { locallyAcked[$0.id] == nil && !snoozedIDs.contains($0.id) },
+            statuses: statuses,
+            now: now
+        )
 
         let healthSig = next.collectors.map { "\($0.id):\($0.reachable ? "ok" : "off"):\($0.activeCount)" }.joined(separator: ",")
         let logSig = "mac=\(next.macActiveCount) wsl=\(next.wslActiveCount) pending=\(next.pendingCount) recent=\(next.recentTasks.count) collectors=[\(healthSig)]"
@@ -1057,7 +1225,7 @@ final class OrcaMonitor: ObservableObject {
     }
 
     private static let markdownLinkRegex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\([^)]+\)"#)
-    private static let jobStemSuffixRegex = try? NSRegularExpression(pattern: #"(?i)(?:-(?:r|v|retry)\d+|-(?:codex|claude|opus|sonnet))+$"#)
+    private static let jobStemSuffixRegex = try? NSRegularExpression(pattern: #"(?i)(?:-\d{4}(?:\d{4})?|-(?:r|v|retry|fix)\d*|-(?:codex|claude|opus|sonnet))+$"#)
 
     static func compactText(_ raw: String?, limit: Int = 140) -> String {
         guard let raw else { return "" }
@@ -1826,9 +1994,11 @@ final class OrcaMonitor: ObservableObject {
                             commandPreview: cmdPreview
                         ))
                     } else {
-                        let lastLine = jobLogTail.split(separator: "\n").last.map { compactText(String($0), limit: 90) } ?? ""
+                        let rawLastLine = jobLogTail.split(separator: "\n").last.map { compactText(String($0), limit: 90) } ?? ""
+                        let lastLine = rawLastLine.hasPrefix("[bg ") ? "" : rawLastLine
                         let note = compactText(job["note"] as? String, limit: 70)
-                        let phase = lastLine.isEmpty ? (note.isEmpty ? L("后台运行中", "Running in background") : note) : lastLine
+                        let fallback = tag.hasPrefix("handoff-") ? L("交接续跑中", "Handoff running") : L("后台运行中", "Running in background")
+                        let phase = lastLine.isEmpty ? (note.isEmpty ? fallback : note) : lastLine
                         active.append(MonitoredTask(
                             id: "agy-job:\(proj):\(tag)",
                             host: .mac,
@@ -2521,6 +2691,7 @@ extension OrcaMonitor {
     }
     static var botAlertsURL: URL { botSharedDirectory.appendingPathComponent("hud-alerts.json") }
     static var botAlertsAckURL: URL { botSharedDirectory.appendingPathComponent("hud-alerts-ack.json") }
+    static var botStatusURL: URL { botSharedDirectory.appendingPathComponent("hud-status.json") }
 
     /// Unacked, unexpired bot alerts as pending items, urgent first then newest first, at most `maxBotAlerts`.
     static func parseBotAlerts(alertsData: Data?, ackData: Data?, now: TimeInterval) -> [OrcaPendingItem] {
@@ -2558,20 +2729,31 @@ extension OrcaMonitor {
             let target = BotAlertTarget(
                 kind: str(t, "kind"), bot: str(t, "bot"), chatId: str(t, "chat_id"), itemId: str(t, "item_id"),
                 worktreeId: str(t, "worktree_id"), paneKey: str(t, "pane_key"), terminalHandle: str(t, "terminal_handle"),
-                environment: str(t, "environment"), orcaURL: str(t, "orca_url")
+                environment: str(t, "environment"), orcaURL: str(t, "orca_url"),
+                filePath: str(t, "file_path"), cwd: str(t, "cwd"),
+                appBundleId: str(t, "app_bundle_id"), conversationId: str(t, "conversation_id")
             )
             let source = str(raw, "source") ?? "bot"
             let label = str(raw, "source_label") ?? source
             let urgent = (str(raw, "priority") ?? "normal").lowercased() == "urgent"
             let badge = String((str(raw, "badge") ?? (urgent ? L("重要", "Alert") : L("通知", "Note"))).prefix(8))
             let sticky = max(0, min(3600, num(raw, "sticky_pill_sec") ?? 45))
-            let info = BotAlertInfo(dedupKey: dedup, source: source, sourceLabel: label, urgent: urgent, badge: badge,
-                                    createdAt: created, expiresAt: expires, stickyPillSec: sticky, target: target)
+            let kind = str(raw, "kind") ?? (urgent ? "decision" : "info")
+            let project = str(raw, "project")
+            let options = (raw["options"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } ?? []
+            let sound = str(raw, "sound") ?? "auto"
+            let filePath = str(raw, "file_path") ?? target.filePath
+            let info = BotAlertInfo(
+                dedupKey: dedup, source: source, sourceLabel: label, urgent: urgent, badge: badge,
+                createdAt: created, expiresAt: expires, stickyPillSec: sticky, target: target,
+                kind: kind, project: project, options: options, sound: sound, filePath: filePath
+            )
+            let subHead = [project, label, badge].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
             out.append(OrcaPendingItem(
                 id: "bot:\(id)",
                 kind: .botAlert,
                 title: title.isEmpty ? body : title,
-                subtitle: "\(label) · \(badge)",
+                subtitle: subHead,
                 preview: title.isEmpty ? "" : body,
                 worktreeId: target.worktreeId,
                 paneKey: target.paneKey,
@@ -2588,6 +2770,68 @@ extension OrcaMonitor {
             return a.updatedAt > b.updatedAt
         }
         return Array(out.prefix(maxBotAlerts))
+    }
+
+    static func parseAgentStatuses(
+        data: Data?,
+        now: TimeInterval,
+        isPIDAlive: (Int) -> Bool = { pid in pid > 0 && (kill(pid_t(pid), 0) == 0 || errno == EPERM) }
+    ) -> [AgentStatusItem] {
+        guard let data,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawItems = root["items"] as? [[String: Any]] else { return [] }
+        func str(_ d: [String: Any], _ k: String) -> String? {
+            if let s = d[k] as? String { return s.isEmpty ? nil : s }
+            return nil
+        }
+        func num(_ d: [String: Any], _ k: String) -> TimeInterval? {
+            guard let n = d[k] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite else { return nil }
+            return n.doubleValue
+        }
+        var out: [AgentStatusItem] = []
+        var seen = Set<String>()
+        for raw in rawItems {
+            guard let id = str(raw, "id"), !seen.contains(id) else { continue }
+            let expires = num(raw, "expires_at")
+            if let expires, expires <= now { continue }
+            let hostStr = (str(raw, "host") ?? "mac").lowercased()
+            let host: TaskHost = hostStr == "wsl" ? .wsl : (hostStr == "remote" ? .remote : .mac)
+            let pid = (raw["pid"] as? NSNumber).flatMap { CFGetTypeID($0) != CFBooleanGetTypeID() ? $0.intValue : nil }
+            if host == .mac, let pid, pid > 0, !isPIDAlive(pid) { continue }
+            seen.insert(id)
+            let stRaw = (str(raw, "state") ?? "running").lowercased()
+            let state: TaskStatus = {
+                switch stRaw {
+                case "waiting": return .waiting
+                case "blocked": return .blocked
+                case "failed": return .failed
+                case "done": return .done
+                default: return .running
+                }
+            }()
+            let t = raw["target"] as? [String: Any] ?? [:]
+            out.append(AgentStatusItem(
+                id: id,
+                project: str(raw, "project") ?? "General",
+                lane: str(raw, "lane") ?? "main",
+                state: state,
+                summary: str(raw, "summary") ?? "",
+                progress: str(raw, "progress") ?? "",
+                source: str(raw, "source") ?? "Agent",
+                model: str(raw, "model") ?? "",
+                host: host,
+                pid: pid,
+                filePath: str(raw, "file_path") ?? str(t, "file_path"),
+                cwd: str(raw, "cwd") ?? str(t, "cwd"),
+                terminalHandle: str(t, "terminal_handle"),
+                paneKey: str(t, "pane_key"),
+                worktreeId: str(t, "worktree_id"),
+                environment: str(t, "environment"),
+                updatedAt: num(raw, "updated_at") ?? now,
+                expiresAt: expires
+            ))
+        }
+        return out.sorted { $0.updatedAt > $1.updatedAt }
     }
 
     static func parseBotAlertAcks(_ data: Data?) -> (ids: [String: TimeInterval], dedupKeys: [String: TimeInterval]) {
@@ -2612,10 +2856,61 @@ extension OrcaMonitor {
 
     /// Urgent bot alerts go above everything (the 「重要待看」 strip); normal ones after Orca's own items.
     static func withBotAlerts(_ snap: OrcaSnapshot, alerts: [OrcaPendingItem], now: TimeInterval) -> OrcaSnapshot {
-        let live = alerts.filter { ($0.botAlert?.expiresAt ?? .infinity) > now }
-        guard !live.isEmpty else { return snap }
+        withBotAlertsAndStatuses(snap, alerts: alerts, statuses: [], now: now)
+    }
+
+    static func withBotAlertsAndStatuses(
+        _ snap: OrcaSnapshot,
+        alerts: [OrcaPendingItem],
+        statuses: [AgentStatusItem],
+        now: TimeInterval
+    ) -> OrcaSnapshot {
+        let liveAlerts = alerts.filter { ($0.botAlert?.expiresAt ?? .infinity) > now }
+        let liveStatuses = statuses.filter { ($0.expiresAt ?? .infinity) > now }
+        guard !liveAlerts.isEmpty || !liveStatuses.isEmpty else { return snap }
         var out = snap
-        out.pending = live.filter(\.isUrgentBotAlert) + snap.pending + live.filter { !$0.isUrgentBotAlert }
+        if !liveAlerts.isEmpty {
+            out.pending = liveAlerts.filter(\.isUrgentBotAlert) + snap.pending + liveAlerts.filter { !$0.isUrgentBotAlert }
+        }
+        if !liveStatuses.isEmpty {
+            out.agentStatuses = liveStatuses
+            var activeTasks: [MonitoredTask] = []
+            var recentDone: [MonitoredTask] = []
+            for st in liveStatuses {
+                let phase = st.progress.isEmpty ? st.summary : "\(st.summary) · \(st.progress)"
+                let model = st.model.isEmpty ? st.source : st.model
+                let mt = MonitoredTask(
+                    id: "report:\(st.id)",
+                    host: st.host,
+                    hostLabel: st.host == .wsl ? "WSL" : "Mac",
+                    source: .agentReport,
+                    status: st.state,
+                    project: st.project,
+                    title: st.lane,
+                    agentOrModel: model,
+                    phaseText: phase,
+                    logTail: "",
+                    startedAt: nil,
+                    lastActivityAt: st.updatedAt,
+                    pid: st.pid,
+                    rssMB: nil,
+                    cwd: st.cwd,
+                    logPath: st.filePath,
+                    terminalHandle: st.terminalHandle,
+                    worktreeId: st.worktreeId,
+                    paneKey: st.paneKey,
+                    environment: st.environment,
+                    commandPreview: nil
+                )
+                if st.state == .done {
+                    recentDone.append(mt)
+                } else {
+                    activeTasks.append(mt)
+                }
+            }
+            out.tasks = activeTasks + out.tasks
+            out.recentTasks = Array((recentDone + out.recentTasks).prefix(12))
+        }
         return out
     }
 
@@ -2652,11 +2947,32 @@ extension OrcaMonitor {
         return parsed
     }
 
-    /// Distributed-notification path: re-read hud-alerts.json now and republish without waiting for the next poll.
+    fileprivate func currentAgentStatuses(now: TimeInterval, force: Bool = false) -> [AgentStatusItem] {
+        let sm = Self.mtime(Self.botStatusURL)
+        stateLock.lock()
+        let stale = force || sm != agentStatusMtime
+        let cached = agentStatusItems
+        agentStatusParseSeq &+= stale ? 1 : 0
+        let mySeq = agentStatusParseSeq
+        stateLock.unlock()
+        guard stale else { return cached }
+        let parsed = Self.parseAgentStatuses(data: try? Data(contentsOf: Self.botStatusURL), now: now)
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard mySeq > agentStatusAppliedParseSeq else { return agentStatusItems }
+        agentStatusAppliedParseSeq = mySeq
+        agentStatusItems = parsed
+        agentStatusMtime = sm
+        return parsed
+    }
+
+    /// Distributed-notification path: re-read hud-alerts.json & hud-status.json now and republish without waiting for the next poll.
     func reloadBotAlertsNow() {
         queue.async { [weak self] in
             guard let self else { return }
-            _ = self.currentBotAlerts(now: Date().timeIntervalSince1970, force: true)
+            let now = Date().timeIntervalSince1970
+            _ = self.currentBotAlerts(now: now, force: true)
+            _ = self.currentAgentStatuses(now: now, force: true)
             self.publishMergedSnapshotForAlerts()
         }
     }
@@ -2670,9 +2986,6 @@ extension OrcaMonitor {
     /// 「已读」: append to hud-alerts-ack.json (atomic replace) so both bots see the owner has read it.
     func ackBotAlert(_ item: OrcaPendingItem) {
         guard item.kind == .botAlert else { return }
-        let rawID = item.id.hasPrefix("bot:") ? String(item.id.dropFirst(4)) : item.id
-        let dedup = item.botAlert?.dedupKey ?? rawID
-        let version = item.botAlert?.createdAt ?? item.updatedAt
         stateLock.lock()
         let ackedAt = Date().timeIntervalSince1970
         locallyAckedBotIDs[item.id] = ackedAt
@@ -2688,16 +3001,23 @@ extension OrcaMonitor {
             updated.pending.removeAll { $0.id == item.id }
             self.snapshot = updated
         }
-        // Own serial queue (not `queue`, which can sit in a 4 s Orca poll): the ack reaches disk right away, and
-        // whenever it lands it only covers `version`, so a resend stamped in between is never swallowed.
+        ackBotAlertsBatch([item])
+    }
+
+    private func ackBotAlertsBatch(_ batch: [OrcaPendingItem]) {
         ackQueue.async { [weak self] in
             guard let self else { return }
             let now = Date().timeIntervalSince1970
             let url = Self.botAlertsAckURL
             var root = (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
             var items = (root["items"] as? [[String: Any]]) ?? []
-            items.removeAll { ($0["id"] as? String) == rawID }
-            items.append(Self.botAlertAckEntry(rawID: rawID, dedupKey: dedup, alertCreatedAt: version, ackedAt: now))
+            for item in batch where item.kind == .botAlert {
+                let rawID = item.id.hasPrefix("bot:") ? String(item.id.dropFirst(4)) : item.id
+                let dedup = item.botAlert?.dedupKey ?? rawID
+                let version = item.botAlert?.createdAt ?? item.updatedAt
+                items.removeAll { ($0["id"] as? String) == rawID }
+                items.append(Self.botAlertAckEntry(rawID: rawID, dedupKey: dedup, alertCreatedAt: version, ackedAt: now))
+            }
             if items.count > 200 { items = Array(items.suffix(200)) }
             root["version"] = 1
             root["updated_at"] = now
@@ -2717,8 +3037,7 @@ extension OrcaMonitor {
         }
     }
 
-    /// Click on a bot alert: orca_url → terminal/pane/worktree → bring Orca forward. Returns a toast hint when it
-    /// could only activate Orca (so the owner knows which bot / item to look at).
+    /// Click on a bot alert: orca_url → terminal/pane/worktree → source app bundle → file → bring Orca forward.
     @discardableResult
     func focusBotAlert(_ item: OrcaPendingItem) -> String? {
         let t = item.botAlert?.target ?? BotAlertTarget()
@@ -2733,11 +3052,24 @@ extension OrcaMonitor {
             focusWorktreeFromAlert(worktreeId: t.worktreeId, paneKey: t.paneKey, terminalHandle: t.terminalHandle, environment: t.environment)
             return nil
         }
+        if let bundle = t.appBundleId, !bundle.isEmpty, bundle != "com.stablyai.orca" {
+            if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first {
+                running.activate()
+                return nil
+            }
+            if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) {
+                NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration()) { _, _ in }
+                return nil
+            }
+        }
+        if let file = item.botAlert?.filePath ?? t.filePath, openFilePath(file) {
+            return nil
+        }
         let appURL = URL(fileURLWithPath: "/Applications/Orca.app")
         if FileManager.default.fileExists(atPath: appURL.path) {
             NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration()) { _, _ in }
         }
-        var hint: [String] = [item.botAlert?.sourceLabel ?? "bot"]
+        var hint: [String] = [item.botAlert?.project ?? item.botAlert?.sourceLabel ?? "agent"]
         if let bot = t.bot { hint.append(bot) }
         if let n = t.itemId { hint.append("#\(n)") }
         if let chat = t.chatId { hint.append(L("会话 ", "chat ") + chat) }

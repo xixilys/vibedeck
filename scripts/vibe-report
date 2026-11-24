@@ -1,0 +1,756 @@
+#!/usr/bin/env python3
+"""vibe-report — general agent reporting CLI for VibeDeck HUD.
+
+Any agent (AGY / Claude / Codex / scripts) in any Orca pane or shell can report:
+  vibe-report discuss "需要拍板：方案 A 还是 B" --options "A: 保守" "B: 重构" --file ./plan.md
+  vibe-report alert "测试卡住了" --kind blocked --body "verilator 编译报错"
+  vibe-report status "正在跑 R4 全量验证" --lane localize --progress "3/8"
+  vibe-report done "模块改完且单测全过" --lane localize --file ./report.md
+  vibe-report clear --lane localize
+  vibe-report list
+
+State directory: NOTIFY_OWNER_STATE_DIR (default ~/.local/lib/orca-bot-shared).
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+SCHEMA_VERSION = 1
+MAX_ALERTS = 20
+MAX_STATUSES = 40
+NOTIFICATION_NAME = "io.github.xixilys.vibedeck.alertsUpdated"
+
+CANONICAL_PROJECTS = {
+    "dse_harness": "DSE-RSI",
+    "dse-harness": "DSE-RSI",
+    "dse-rsi": "DSE-RSI",
+    "dse": "DSE-RSI",
+    "splicekv": "SpliceKV",
+    "diagrtl": "DiagRTL",
+    "vibedeck": "VibeDeck",
+}
+
+
+def state_dir() -> Path:
+    raw = os.environ.get("NOTIFY_OWNER_STATE_DIR")
+    return Path(raw).expanduser() if raw else Path.home() / ".local/lib/orca-bot-shared"
+
+
+def qq_outbox_dir() -> Path:
+    raw = os.environ.get("NOTIFY_OWNER_QQ_OUTBOX")
+    if raw:
+        return Path(raw).expanduser()
+    if os.environ.get("NOTIFY_OWNER_STATE_DIR"):
+        return state_dir() / "qq-outbox"
+    return Path.home() / ".local/lib/orca-bot-qq-bridge/outbox"
+
+
+def read_json(path: Path, fallback):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, type(fallback)) else fallback
+    except (OSError, ValueError):
+        return fallback
+
+
+def atomic_write_text(path: Path, text: str, tmp_suffix: str = ".tmp") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", suffix=tmp_suffix, dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def atomic_write_json(path: Path, obj) -> None:
+    atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+
+
+@contextlib.contextmanager
+def writer_lock(directory: Path):
+    directory.mkdir(parents=True, exist_ok=True)
+    with open(directory / ".notify.lock", "a+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def post_distributed_notification() -> bool:
+    if os.environ.get("NOTIFY_OWNER_NO_POST") == "1" or sys.platform != "darwin":
+        return False
+    try:
+        import ctypes
+
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cf.CFNotificationCenterGetDistributedCenter.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFNotificationCenterPostNotification.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_bool,
+        ]
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        center = cf.CFNotificationCenterGetDistributedCenter()
+        name = cf.CFStringCreateWithCString(None, NOTIFICATION_NAME.encode(), 0x08000100)
+        cf.CFNotificationCenterPostNotification(center, name, None, None, True)
+        cf.CFRelease(name)
+        return True
+    except Exception:
+        return False
+
+
+def slugify(text: str, fallback: str = "item") -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
+    return s[:32] or fallback
+
+
+def normalize_project(raw: str | None) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return "General"
+    key = val.lower()
+    if key in CANONICAL_PROJECTS:
+        return CANONICAL_PROJECTS[key]
+    return val
+
+
+def infer_project(cwd: str, worktree_id: str | None) -> str:
+    for candidate in (worktree_id or "", cwd):
+        m = re.search(r"/orca/workspaces/([^/]+)/", candidate + "/")
+        if m:
+            return normalize_project(m.group(1))
+    cur = Path(cwd)
+    for parent in [cur, *cur.parents]:
+        if (parent / ".git").exists():
+            return normalize_project(parent.name)
+    return normalize_project(cur.name or "General")
+
+
+def infer_sender() -> str:
+    if os.environ.get("ANTIGRAVITY_AGENTAPI_EXE") or os.environ.get("ANTIGRAVITY_SOURCE_METADATA"):
+        return "AGY"
+    if any(k.startswith("CLAUDE_CODE_") or k == "CLAUDECODE" for k in os.environ):
+        return "Claude"
+    if any(k.startswith("CODEX_") for k in os.environ):
+        return "Codex"
+    return "Agent"
+
+
+def infer_conversation_id() -> str | None:
+    raw = os.environ.get("ANTIGRAVITY_SOURCE_METADATA")
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+        cid = ((data.get("tool") or {}).get("conversationId")) if isinstance(data, dict) else None
+        return str(cid).strip() if cid else None
+    except ValueError:
+        return None
+
+
+def capture_context(args: argparse.Namespace) -> dict:
+    cwd = os.getcwd()
+    term = getattr(args, "terminal", None) or os.environ.get("ORCA_TERMINAL_HANDLE")
+    pane = getattr(args, "pane_key", None) or os.environ.get("ORCA_PANE_KEY") or os.environ.get("ORCA_AGENT_PANE")
+    worktree = getattr(args, "worktree", None) or os.environ.get("ORCA_WORKTREE_ID") or os.environ.get("ORCA_WORKSPACE_ID")
+    env_name = getattr(args, "environment", None) or None
+    orca_url = getattr(args, "orca_url", None) or None
+    app_bundle = os.environ.get("__CFBundleIdentifier") or None
+    conv_id = infer_conversation_id()
+
+    raw_file = getattr(args, "file", None)
+    file_path = str(Path(raw_file).expanduser().resolve()) if raw_file else None
+
+    project = normalize_project(args.project) if getattr(args, "project", None) else infer_project(cwd, worktree)
+    sender = (getattr(args, "sender", None) or "").strip() or infer_sender()
+
+    target = {
+        k: v
+        for k, v in {
+            "kind": "orca_pane" if (term or pane or worktree) else ("file" if file_path else "none"),
+            "terminal_handle": term,
+            "pane_key": pane,
+            "worktree_id": worktree,
+            "environment": env_name,
+            "orca_url": orca_url,
+            "file_path": file_path,
+            "cwd": cwd,
+            "app_bundle_id": app_bundle,
+            "conversation_id": conv_id,
+        }.items()
+        if v not in (None, "")
+    }
+    return {
+        "cwd": cwd,
+        "project": project,
+        "sender": sender,
+        "file_path": file_path,
+        "target": target,
+    }
+
+
+def _finite_float(v) -> float | None:
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+        return float(v)
+    return None
+
+
+def ack_times(directory: Path) -> tuple[dict[str, float], dict[str, float]]:
+    root = read_json(directory / "hud-alerts-ack.json", {})
+    ids: dict[str, float] = {}
+    keys: dict[str, float] = {}
+    for it in root.get("items", []) if isinstance(root.get("items"), list) else []:
+        if not isinstance(it, dict):
+            continue
+        at = _finite_float(it.get("alert_created_at"))
+        if at is None:
+            at = _finite_float(it.get("acked_at"))
+        at = at if at is not None else 0.0
+        if it.get("id"):
+            ids[str(it["id"])] = max(ids.get(str(it["id"]), 0.0), at)
+        if it.get("dedup_key"):
+            keys[str(it["dedup_key"])] = max(keys.get(str(it["dedup_key"]), 0.0), at)
+    return ids, keys
+
+
+def prune_alerts(items: list, now: float) -> list:
+    live = []
+    for it in items:
+        if not isinstance(it, dict) or not it.get("id"):
+            continue
+        exp = _finite_float(it.get("expires_at"))
+        if exp is not None and exp <= now:
+            continue
+        live.append(it)
+    live.sort(key=lambda it: float(it.get("created_at") or 0), reverse=True)
+    if len(live) > MAX_ALERTS:
+        urgent = [it for it in live if it.get("priority") == "urgent"]
+        normal = [it for it in live if it.get("priority") != "urgent"]
+        keep_ids = {id(it) for it in (urgent + normal)[:MAX_ALERTS]}
+        live = [it for it in live if id(it) in keep_ids]
+    return live
+
+
+def prune_statuses(items: list, now: float) -> list:
+    live = []
+    for it in items:
+        if not isinstance(it, dict) or not it.get("id"):
+            continue
+        exp = _finite_float(it.get("expires_at"))
+        if exp is not None and exp <= now:
+            continue
+        live.append(it)
+    live.sort(key=lambda it: float(it.get("updated_at") or 0), reverse=True)
+    return live[:MAX_STATUSES]
+
+
+def upsert_status_unlocked(
+    sdir: Path,
+    now: float,
+    project: str,
+    lane: str,
+    state_val: str,
+    summary: str,
+    progress: str = "",
+    model: str = "",
+    host: str = "",
+    pid: int | None = None,
+    file_path: str | None = None,
+    cwd: str = "",
+    sender: str = "",
+    target: dict | None = None,
+    ttl: float = 7200,
+) -> dict:
+    status_path = sdir / "hud-status.json"
+    root = read_json(status_path, {})
+    items = root.get("items") if isinstance(root.get("items"), list) else []
+    status_id = f"{slugify(project, 'proj')}:{slugify(lane, 'main')}"
+    prev = next((it for it in items if isinstance(it, dict) and it.get("id") == status_id), None)
+    created_at = round(float(prev.get("created_at")), 3) if isinstance(prev, dict) and _finite_float(prev.get("created_at")) else round(now, 3)
+
+    entry = {
+        "id": status_id,
+        "project": project,
+        "lane": lane,
+        "state": state_val,
+        "summary": summary.strip()[:220],
+        "progress": progress.strip()[:80],
+        "source": sender,
+        "model": model.strip()[:60],
+        "host": host.strip()[:16] or "mac",
+        "cwd": cwd,
+        "created_at": created_at,
+        "updated_at": round(now, 3),
+        "expires_at": round(now + ttl, 3),
+        "target": target or {},
+    }
+    if pid is not None and pid > 0:
+        entry["pid"] = pid
+    if file_path:
+        entry["file_path"] = file_path
+
+    rest = [it for it in items if not (isinstance(it, dict) and it.get("id") == status_id)]
+    pruned = prune_statuses(rest + [entry], now)
+    atomic_write_json(status_path, {"version": SCHEMA_VERSION, "updated_at": round(now, 3), "items": pruned})
+    return entry
+
+
+def emit(obj: dict, rc: int = 0) -> int:
+    print(json.dumps(obj, ensure_ascii=False, sort_keys=True))
+    return rc
+
+
+def default_badge(project: str, suffix: str) -> str:
+    short = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff]+", "", project)
+    if not short:
+        return suffix[:8]
+    keep = max(1, 8 - len(suffix) - 1)
+    return f"{short[:keep]}·{suffix}"[:8]
+
+
+def send_alert(
+    *,
+    ctx: dict,
+    kind: str,
+    priority: str,
+    sound: str,
+    title: str,
+    body: str,
+    badge: str,
+    dedup_key: str,
+    options: list[str],
+    sticky_sec: float,
+    cooldown: float,
+    ttl: float,
+    qq: bool,
+    dry_run: bool,
+    lane_done: str | None = None,
+) -> int:
+    sdir = state_dir()
+    dedup_path = sdir / ".notify_dedup.json"
+    now = time.time()
+    sender = ctx["sender"]
+    slug = slugify(sender, "agent")
+    clean_badge = badge.strip()[:8]
+    clean_opts = [o.strip()[:80] for o in options if o and o.strip()][:4]
+
+    def dedup_entry() -> dict:
+        st = read_json(dedup_path, {})
+        entry = (st.get("keys") or {}).get(dedup_key) if isinstance(st.get("keys"), dict) else None
+        return entry if isinstance(entry, dict) else {}
+
+    def as_time(v) -> float:
+        return _finite_float(v) or 0.0
+
+    def dedup_hit() -> dict | None:
+        if cooldown <= 0:
+            return None
+        entry = dedup_entry()
+        last = as_time(entry.get("last_sent_at"))
+        if last <= 0:
+            return None
+        ack_ids, ack_keys = ack_times(sdir)
+        acked_at = max(ack_keys.get(dedup_key, 0.0), ack_ids.get(str(entry.get("alert_id") or ""), 0.0))
+        if acked_at >= last:
+            return None
+        if now - last < cooldown:
+            return {"last_sent_at": last, "retry_after_sec": round(cooldown - (now - last), 1)}
+        return None
+
+    hit = dedup_hit()
+    if hit:
+        return emit({"status": "dedup_skipped", "dedup_key": dedup_key, **hit})
+
+    alert_id = f"{slug}-{int(now * 1000)}-{uuid.uuid4().hex[:6]}"
+    alert = {
+        "id": alert_id,
+        "dedup_key": dedup_key,
+        "source": slug,
+        "source_label": sender,
+        "priority": priority,
+        "kind": kind,
+        "project": ctx["project"],
+        "badge": clean_badge,
+        "title": title.strip(),
+        "body": body.strip(),
+        "options": clean_opts,
+        "sound": sound,
+        "created_at": round(now, 3),
+        "expires_at": round(now + ttl, 3),
+        "sticky_pill_sec": sticky_sec,
+        "target": ctx["target"],
+    }
+    if ctx["file_path"]:
+        alert["file_path"] = ctx["file_path"]
+
+    qq_text = f"【{sender}·{ctx['project']}】" + (f"{clean_badge} · " if clean_badge else "") + title.strip() + (f"\n{body.strip()}" if body.strip() else "")
+    qq_name = f"{int(now * 1000)}-{slug}-{uuid.uuid4().hex[:6]}.txt"
+    channels = ["hud"] + (["qq"] if qq else [])
+
+    if dry_run:
+        plan = {"status": "dry_run", "id": alert_id, "channels": channels, "alert": alert}
+        if qq:
+            plan["qq"] = {"outbox": str(qq_outbox_dir()), "file": qq_name, "text": qq_text}
+        return emit(plan)
+
+    result: dict = {"status": "sent", "id": alert_id, "dedup_key": dedup_key, "channels": channels, "project": ctx["project"]}
+    failures: list[str] = []
+
+    with writer_lock(sdir):
+        hit = dedup_hit()
+        if hit:
+            return emit({"status": "dedup_skipped", "dedup_key": dedup_key, **hit})
+        prev = dedup_entry()
+        ack_ids, ack_keys = ack_times(sdir)
+        floor = max(
+            ack_keys.get(dedup_key, 0.0),
+            ack_ids.get(str(prev.get("alert_id") or ""), 0.0),
+            as_time(prev.get("last_sent_at")),
+            as_time(prev.get("last_created_at")),
+        )
+        created_at = round(now, 3)
+        if created_at <= floor:
+            created_at = round(floor + 0.001, 3)
+            while created_at <= floor:
+                created_at = round(created_at + 0.001, 3)
+        alert["created_at"] = created_at
+        alert["expires_at"] = round(max(now, created_at) + ttl, 3)
+        result["created_at"] = created_at
+
+        try:
+            root = read_json(sdir / "hud-alerts.json", {})
+            items = root.get("items") if isinstance(root.get("items"), list) else []
+            items = [it for it in items if not (isinstance(it, dict) and it.get("dedup_key") == dedup_key)]
+            items = prune_alerts(items + [alert], now)
+            atomic_write_json(sdir / "hud-alerts.json", {"version": SCHEMA_VERSION, "updated_at": round(now, 3), "items": items})
+            if lane_done:
+                upsert_status_unlocked(
+                    sdir,
+                    now,
+                    project=ctx["project"],
+                    lane=lane_done,
+                    state_val="done",
+                    summary=title.strip(),
+                    file_path=ctx["file_path"],
+                    cwd=ctx["cwd"],
+                    sender=sender,
+                    target=ctx["target"],
+                    ttl=1800,
+                )
+            result["hud_items"] = len(items)
+            result["posted"] = post_distributed_notification()
+        except OSError as exc:
+            failures.append(f"hud: {exc}")
+
+        if qq:
+            try:
+                atomic_write_text(qq_outbox_dir() / qq_name, qq_text + "\n")
+                result["qq_file"] = str(qq_outbox_dir() / qq_name)
+            except OSError as exc:
+                failures.append(f"qq: {exc}")
+
+        st = read_json(dedup_path, {})
+        keys = st.get("keys") if isinstance(st.get("keys"), dict) else {}
+        if failures:
+            entry = dict(prev)
+            entry.update(
+                {
+                    "last_failed_at": round(now, 3),
+                    "last_created_at": created_at,
+                    "last_errors": [f[:200] for f in failures],
+                    "source": slug,
+                    "title": title[:120],
+                }
+            )
+        else:
+            entry = {
+                "last_sent_at": created_at,
+                "last_created_at": created_at,
+                "alert_id": alert_id,
+                "source": slug,
+                "count": int(as_time(prev.get("count"))) + 1,
+                "title": title[:120],
+            }
+        keys[dedup_key] = entry
+        keys = {
+            k: v
+            for k, v in keys.items()
+            if isinstance(v, dict) and now - max(as_time(v.get("last_sent_at")), as_time(v.get("last_failed_at"))) < 7 * 86400
+        }
+        try:
+            atomic_write_json(dedup_path, {"version": SCHEMA_VERSION, "updated_at": round(now, 3), "keys": keys})
+        except OSError as exc:
+            failures.append(f"dedup_state: {exc}")
+
+    if failures:
+        result["status"] = "partial"
+        result["errors"] = failures
+        return emit(result, 1)
+    return emit(result)
+
+
+def add_common_target_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--project", default=None, help="project name (auto-inferred if omitted)")
+    p.add_argument("--from", dest="sender", default=None, help="sender name (auto-inferred if omitted)")
+    p.add_argument("--file", default=None, help="related file or report path")
+    p.add_argument("--terminal", default=None, help="Orca terminal handle")
+    p.add_argument("--pane-key", default=None, help="Orca pane key")
+    p.add_argument("--worktree", default=None, help="Orca worktree id")
+    p.add_argument("--environment", default=None, help="Orca environment (e.g. wsl)")
+    p.add_argument("--orca-url", default=None)
+    p.add_argument("--dry-run", action="store_true")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="vibe-report", description="Report agent status, discussions, alerts, and completions to VibeDeck HUD.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_dis = sub.add_parser("discuss", help="Ask owner to discuss or make a decision (plays discuss chime)")
+    p_dis.add_argument("title")
+    p_dis.add_argument("--body", default="")
+    p_dis.add_argument("--badge", default=None)
+    p_dis.add_argument("--options", nargs="+", default=[])
+    p_dis.add_argument("--key", default=None)
+    p_dis.add_argument("--sticky", type=float, default=0.0)
+    p_dis.add_argument("--cooldown", type=float, default=1800.0)
+    p_dis.add_argument("--ttl", type=float, default=86400.0)
+    p_dis.add_argument("--qq", action="store_true")
+    add_common_target_args(p_dis)
+
+    p_al = sub.add_parser("alert", help="Report blocker, error, or decision alert (plays alert chime)")
+    p_al.add_argument("title")
+    p_al.add_argument("--kind", choices=["blocked", "error", "decision"], default="blocked")
+    p_al.add_argument("--body", default="")
+    p_al.add_argument("--badge", default=None)
+    p_al.add_argument("--options", nargs="+", default=[])
+    p_al.add_argument("--key", default=None)
+    p_al.add_argument("--sticky", type=float, default=0.0)
+    p_al.add_argument("--cooldown", type=float, default=1800.0)
+    p_al.add_argument("--ttl", type=float, default=86400.0)
+    p_al.add_argument("--qq", action="store_true")
+    add_common_target_args(p_al)
+
+    p_dn = sub.add_parser("done", help="Report task completion (plays gentle chime unless --silent)")
+    p_dn.add_argument("title")
+    p_dn.add_argument("--body", default="")
+    p_dn.add_argument("--lane", default=None)
+    p_dn.add_argument("--badge", default=None)
+    p_dn.add_argument("--key", default=None)
+    p_dn.add_argument("--silent", action="store_true")
+    p_dn.add_argument("--cooldown", type=float, default=60.0)
+    p_dn.add_argument("--ttl", type=float, default=43200.0)
+    p_dn.add_argument("--qq", action="store_true")
+    add_common_target_args(p_dn)
+
+    p_st = sub.add_parser("status", help="Silent progress update for a project lane")
+    p_st.add_argument("summary")
+    p_st.add_argument("--lane", default="main")
+    p_st.add_argument("--state", choices=["running", "waiting", "blocked", "done"], default="running")
+    p_st.add_argument("--progress", default="")
+    p_st.add_argument("--model", default="")
+    p_st.add_argument("--host", default="mac")
+    p_st.add_argument("--pid", type=int, default=None)
+    p_st.add_argument("--ttl", type=float, default=7200.0)
+    add_common_target_args(p_st)
+
+    p_cl = sub.add_parser("clear", help="Remove status or alert entries")
+    p_cl.add_argument("--project", default=None)
+    p_cl.add_argument("--lane", default=None)
+    p_cl.add_argument("--key", default=None)
+    p_cl.add_argument("--all-status", action="store_true")
+
+    sub.add_parser("list", help="Print active alerts and statuses")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code or 0) if exc.code in (0, None) else 2
+
+    sdir = state_dir()
+    now = time.time()
+
+    if args.cmd == "list":
+        alerts_root = read_json(sdir / "hud-alerts.json", {})
+        ack_ids, ack_keys = ack_times(sdir)
+        raw_alerts = prune_alerts(alerts_root.get("items") or [], now)
+        live_alerts = []
+        for it in raw_alerts:
+            created = _finite_float(it.get("created_at")) or 0.0
+            aid = str(it.get("id") or "")
+            dk = str(it.get("dedup_key") or aid)
+            if ack_ids.get(aid, -1.0) >= created or ack_keys.get(dk, -1.0) >= created:
+                continue
+            live_alerts.append(it)
+        status_root = read_json(sdir / "hud-status.json", {})
+        live_statuses = prune_statuses(status_root.get("items") or [], now)
+        return emit({"status": "ok", "alerts": live_alerts, "statuses": live_statuses})
+
+    if args.cmd == "clear":
+        removed_status = 0
+        removed_alerts = 0
+        proj_slug = slugify(normalize_project(args.project), "proj") if args.project else None
+        lane_slug = slugify(args.lane, "main") if args.lane else None
+        with writer_lock(sdir):
+            status_path = sdir / "hud-status.json"
+            s_root = read_json(status_path, {})
+            s_items = s_root.get("items") if isinstance(s_root.get("items"), list) else []
+            kept_status = []
+            for it in s_items:
+                if not isinstance(it, dict):
+                    continue
+                drop = False
+                if args.all_status and (it.get("state") == "done"):
+                    drop = True
+                if proj_slug and lane_slug and it.get("id") == f"{proj_slug}:{lane_slug}":
+                    drop = True
+                elif proj_slug and not lane_slug and str(it.get("id") or "").startswith(f"{proj_slug}:"):
+                    drop = True
+                elif not proj_slug and lane_slug and str(it.get("id") or "").endswith(f":{lane_slug}"):
+                    drop = True
+                if drop:
+                    removed_status += 1
+                else:
+                    kept_status.append(it)
+            if removed_status > 0:
+                atomic_write_json(status_path, {"version": SCHEMA_VERSION, "updated_at": round(now, 3), "items": kept_status})
+
+            if args.key:
+                alerts_path = sdir / "hud-alerts.json"
+                a_root = read_json(alerts_path, {})
+                a_items = a_root.get("items") if isinstance(a_root.get("items"), list) else []
+                kept_alerts = [it for it in a_items if not (isinstance(it, dict) and it.get("dedup_key") == args.key)]
+                removed_alerts = len(a_items) - len(kept_alerts)
+                if removed_alerts > 0:
+                    atomic_write_json(alerts_path, {"version": SCHEMA_VERSION, "updated_at": round(now, 3), "items": kept_alerts})
+            posted = post_distributed_notification() if (removed_status > 0 or removed_alerts > 0) else False
+        return emit({"status": "cleared", "removed_status": removed_status, "removed_alerts": removed_alerts, "posted": posted})
+
+    ctx = capture_context(args)
+    proj_slug = slugify(ctx["project"], "proj")
+
+    if args.cmd == "status":
+        if not args.summary.strip():
+            return emit({"status": "error", "error": "summary must be non-empty"}, 2)
+        if args.ttl <= 0:
+            return emit({"status": "error", "error": "--ttl must be > 0"}, 2)
+        if args.dry_run:
+            return emit({"status": "dry_run", "project": ctx["project"], "lane": args.lane, "state": args.state, "summary": args.summary.strip()})
+        with writer_lock(sdir):
+            entry = upsert_status_unlocked(
+                sdir,
+                now,
+                project=ctx["project"],
+                lane=args.lane,
+                state_val=args.state,
+                summary=args.summary,
+                progress=args.progress,
+                model=args.model,
+                host=args.host,
+                pid=args.pid,
+                file_path=ctx["file_path"],
+                cwd=ctx["cwd"],
+                sender=ctx["sender"],
+                target=ctx["target"],
+                ttl=args.ttl,
+            )
+            posted = post_distributed_notification()
+        return emit({"status": "ok", "id": entry["id"], "project": ctx["project"], "lane": args.lane, "posted": posted})
+
+    if not args.title.strip():
+        return emit({"status": "error", "error": "title must be non-empty"}, 2)
+    if args.ttl <= 0 or args.cooldown < 0 or getattr(args, "sticky", 0.0) < 0:
+        return emit({"status": "error", "error": "--ttl must be > 0 and --cooldown/--sticky >= 0"}, 2)
+
+    title_hash = hashlib.sha1(args.title.strip().encode("utf-8")).hexdigest()[:8]
+
+    if args.cmd == "discuss":
+        return send_alert(
+            ctx=ctx,
+            kind="discuss",
+            priority="urgent",
+            sound="discuss",
+            title=args.title,
+            body=args.body,
+            badge=args.badge or default_badge(ctx["project"], "讨论"),
+            dedup_key=args.key or f"discuss:{proj_slug}:{title_hash}",
+            options=args.options,
+            sticky_sec=args.sticky,
+            cooldown=args.cooldown,
+            ttl=args.ttl,
+            qq=args.qq,
+            dry_run=args.dry_run,
+        )
+
+    if args.cmd == "alert":
+        suffix = {"decision": "拍板", "blocked": "卡住", "error": "报错"}[args.kind]
+        return send_alert(
+            ctx=ctx,
+            kind=args.kind,
+            priority="urgent",
+            sound="discuss" if args.kind == "decision" else "alert",
+            title=args.title,
+            body=args.body,
+            badge=args.badge or default_badge(ctx["project"], suffix),
+            dedup_key=args.key or f"alert:{args.kind}:{proj_slug}:{title_hash}",
+            options=args.options,
+            sticky_sec=args.sticky,
+            cooldown=args.cooldown,
+            ttl=args.ttl,
+            qq=args.qq,
+            dry_run=args.dry_run,
+        )
+
+    if args.cmd == "done":
+        done_hash = hashlib.sha1((args.title.strip() + "|" + (args.lane or "")).encode("utf-8")).hexdigest()[:8]
+        return send_alert(
+            ctx=ctx,
+            kind="done",
+            priority="normal",
+            sound="none" if args.silent else "done",
+            title=args.title,
+            body=args.body,
+            badge=args.badge or default_badge(ctx["project"], "完成"),
+            dedup_key=args.key or f"done:{proj_slug}:{done_hash}",
+            options=[],
+            sticky_sec=0.0,
+            cooldown=args.cooldown,
+            ttl=args.ttl,
+            qq=args.qq,
+            dry_run=args.dry_run,
+            lane_done=args.lane,
+        )
+
+    return emit({"status": "error", "error": f"unknown command {args.cmd}"}, 2)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

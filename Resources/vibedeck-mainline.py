@@ -22,8 +22,21 @@ import time
 
 HOME = os.path.expanduser("~")
 DEFAULT_TOOLS = os.path.join(HOME, ".orca", "bots", "xixi", "tools")
+DEFAULT_OPS = "/Volumes/remote/project/.agy_ops"
+DEFAULT_SHARED = os.path.expanduser(os.environ.get("NOTIFY_OWNER_STATE_DIR") or os.path.join(HOME, ".local", "lib", "orca-bot-shared"))
 DEFAULT_QQ = os.path.join(HOME, ".local", "lib", "orca-bot-qq-bridge")
 DEFAULT_CACHE = os.path.join(HOME, "Library", "Caches", "VibeDeck", "mainline-cache.json")
+
+OPS_CANONICAL = {
+    "dse": "DSE-RSI",
+    "dse-rsi": "DSE-RSI",
+    "dse_rsi": "DSE-RSI",
+    "dse_harness": "DSE-RSI",
+    "splicekv": "SpliceKV",
+    "diagrtl": "DiagRTL",
+}
+OPS_IGNORE_STEMS = {"workflow", "readme", "agents", "claude"}
+OPS_NO_PENDING_RE = re.compile(r"当前待拍板事项[：:]\s*(?:无|暂无|已清空|none)", re.I)
 
 BOARD_HEADER = "主线看板"
 BOARD_KEYS = {
@@ -219,8 +232,9 @@ JOB_RECENT_S = 12 * 3600
 
 
 def job_stem(tag):
-    """'wave85-rs1-1-fix-r2' -> 'wave85-rs1-1-fix' so a retry supersedes the failed original."""
-    return re.sub(r"(-r\d+|-v\d+|-retry\d*|-fix\d*)+$", "", tag or "")
+    """'wave85-rs1-1-fix-r2' / 'skv-hw-ceil-r2-1339' -> base stem so a retry supersedes the failed original."""
+    s = re.sub(r"-\d{4}(?:\d{4})?$", "", tag or "")
+    return re.sub(r"(-r\d+|-v\d+|-retry\d*|-fix\d*)+$", "", s)
 
 
 def read_jobs(jobs_dir, now):
@@ -270,29 +284,233 @@ def read_jobs(jobs_dir, now):
     return out
 
 
-def collect_project(name, tools, cache, seen, now):
+def canonical_project_name(raw):
+    stem = (raw or "").strip()
+    return OPS_CANONICAL.get(stem.lower(), stem)
+
+
+def normalized_sections(md):
+    out, cur = {}, None
+    for line in (md or "").splitlines():
+        if line.startswith("## "):
+            raw = line[3:].strip()
+            cur = re.sub(r"^\d+[.、]\s*", "", raw).strip()
+            out.setdefault(cur, [])
+        elif cur is not None:
+            out[cur].append(line)
+    return out
+
+
+def find_section_prefix(secs, prefixes):
+    if isinstance(prefixes, str):
+        prefixes = (prefixes,)
+    for pref in prefixes:
+        for title, body in secs.items():
+            if title.startswith(pref):
+                return body
+    return None
+
+
+def _bullets_summary(lines, limit=220, max_items=2, skip_prefixes=()):
+    """Extract top bullets; if a parent bullet ends with ':'/'：' (a group header), expand its indented sub-bullets."""
+    raw_lines = list(lines or [])
+    expanded = []
+    i = 0
+    while i < len(raw_lines):
+        line = raw_lines[i]
+        m = ITEM_RE.match(line)
+        if m and not line[:1].isspace():
+            body = m.group(1).strip()
+            plain_body = _plain(body, limit)
+            if plain_body.endswith((":", "：")) and len(plain_body) < 40:
+                subs = []
+                j = i + 1
+                while j < len(raw_lines):
+                    nxt = raw_lines[j]
+                    if nxt.strip() and not nxt[:1].isspace() and ITEM_RE.match(nxt):
+                        break
+                    sm = ITEM_RE.match(nxt.strip())
+                    if sm and nxt[:1].isspace():
+                        subs.append(sm.group(1).strip())
+                    j += 1
+                if subs:
+                    expanded.extend(subs)
+                    i = j
+                    continue
+            expanded.append(body)
+        i += 1
+
+    items = []
+    for it in expanded or top_items(lines):
+        plain = _plain(it, limit)
+        if not plain or EMPTY_RE.match(plain) or any(plain.startswith(sp) for sp in skip_prefixes):
+            continue
+        items.append(plain)
+        if len(items) >= max_items:
+            break
+    joined = "；".join(items)
+    return joined if len(joined) <= limit else joined[: limit - 1] + "…"
+
+
+def discover_ops_anchors(ops_dir):
+    """Map canonical project name -> best .agy_ops anchor markdown path."""
+    if not ops_dir or not os.path.isdir(ops_dir):
+        return {}
+    candidates = {}
+    try:
+        names = sorted(os.listdir(ops_dir))
+    except OSError:
+        return {}
+    for fn in names:
+        if not fn.endswith(".md") or fn.startswith(".") or ".bak" in fn or "-dryrun" in fn or "-archive" in fn:
+            continue
+        stem = fn[:-3]
+        is_handoff = False
+        if stem.startswith("HANDOFF_"):
+            stem = stem[len("HANDOFF_"):]
+            is_handoff = True
+        if stem.lower() in OPS_IGNORE_STEMS or not stem:
+            continue
+        path = os.path.join(ops_dir, fn)
+        head = _read(path, 300)
+        is_stub = ("已合并" in head)
+        rank = 0 if is_stub else (2 if is_handoff else 1)
+        mtime = _mtime(path) or 0.0
+        cname = canonical_project_name(stem)
+        score = (0 if is_stub else 1, round(mtime, 3), rank)
+        prev = candidates.get(cname)
+        if prev is None or score > prev[0]:
+            candidates[cname] = (score, path)
+    return {k: v[1] for k, v in candidates.items()}
+
+
+def parse_ops_anchor(path, now):
+    """Extract board fields and genuine pending owner decisions from a .agy_ops/*.md anchor."""
+    md = _read(path)
+    if not md.strip():
+        return None, []
+    secs = normalized_sections(md)
+    goal = _bullets_summary(find_section_prefix(secs, ("系统罗盘", "目标与基线", "目标与判定", "当前主线")), limit=220, max_items=2)
+    now_text = _bullets_summary(
+        find_section_prefix(secs, ("正在跑", "在途作业")),
+        limit=220,
+        max_items=2,
+        skip_prefixes=("待满足依赖", "当前无在跑", "无在跑"),
+    )
+    result = _bullets_summary(find_section_prefix(secs, ("已证实", "冻结")), limit=220, max_items=2)
+    blocker = _bullets_summary(find_section_prefix(secs, ("头号瓶颈",)), limit=220, max_items=1)
+    next_text = _bullets_summary(find_section_prefix(secs, ("下一步", "下一批任务")), limit=220, max_items=2)
+
+    pend_items = []
+    pend_lines = find_section_prefix(secs, ("待主人拍板", "需要主人", "待主人决定"))
+    if pend_lines is not None:
+        raw_pend = "\n".join(pend_lines)
+        if not OPS_NO_PENDING_RE.search(raw_pend):
+            for it in top_items(pend_lines):
+                plain = _plain(it, 140)
+                if not plain or EMPTY_RE.match(plain):
+                    continue
+                if plain.startswith(("红线：", "自主：", "找主人拍板：", "等主人：", "暂停与停线：")):
+                    continue
+                pend_items.append(plain)
+    if not pend_items:
+        policy_lines = find_section_prefix(secs, ("红线与拍板条件", "权限"))
+        if policy_lines is not None:
+            raw_pol = "\n".join(policy_lines)
+            if not OPS_NO_PENDING_RE.search(raw_pol):
+                for it in top_items(policy_lines):
+                    plain = _plain(it, 140)
+                    if plain.startswith(("待拍板", "选项 ", "需要主人：")) and not EMPTY_RE.match(plain.split("：", 1)[-1]):
+                        pend_items.append(plain)
+
+    mtime = _mtime(path)
+    board = {
+        "goal": goal,
+        "now": now_text or next_text,
+        "result": result,
+        "next": next_text,
+        "blocker": blocker,
+        "owner": pend_items[0] if pend_items else "",
+        "status": "等主人" if pend_items else ("推进中" if now_text else ""),
+        "status_kind": "owner" if pend_items else ("active" if now_text else ""),
+        "progress": _plain(result or now_text, 120),
+        "progress_at": mtime,
+    }
+    if not any((goal, now_text, result, next_text, blocker, pend_items)):
+        return None, []
+    return board, pend_items
+
+
+def latest_repo_commit(repo_paths, cache, now):
+    """Best-effort latest non-merge commit epoch across local (and cached WSL) project repos."""
+    git_cache = cache.setdefault("git", {})
+    best_ts = None
+    for raw in repo_paths or []:
+        p = (raw or "").strip()
+        if not p:
+            continue
+        is_wsl = p.startswith("wsl:")
+        path = p[4:] if is_wsl else p
+        if not is_wsl and not os.path.isdir(path):
+            continue
+        ttl = 120 if is_wsl else 45
+        hit = git_cache.get(p)
+        if isinstance(hit, dict) and (now - (hit.get("checked_at") or 0)) < ttl:
+            ts = hit.get("commit_at")
+        else:
+            ts = None
+            cmd = ["git", "-C", path, "log", "-1", "--no-merges", "--format=%ct"]
+            if is_wsl:
+                q = " ".join("'%s'" % x.replace("'", "'\\''") for x in cmd)
+                cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=2", "wsl", q]
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=2.5)
+                if res.returncode == 0 and res.stdout.strip().isdigit():
+                    ts = float(res.stdout.strip())
+            except (OSError, subprocess.SubprocessError):
+                ts = hit.get("commit_at") if isinstance(hit, dict) else None
+            git_cache[p] = {"checked_at": now, "commit_at": ts}
+        if isinstance(ts, (int, float)) and ts > 0:
+            best_ts = ts if best_ts is None else max(best_ts, ts)
+    return best_ts
+
+
+def read_hud_statuses(shared_dir, now):
+    path = os.path.join(shared_dir, "hud-status.json")
+    try:
+        root = json.loads(_read(path) or "{}")
+    except ValueError:
+        return []
+    raw_items = root.get("items") if isinstance(root, dict) else None
+    if not isinstance(raw_items, list):
+        return []
+    live = []
+    for it in raw_items:
+        if not isinstance(it, dict) or not it.get("id"):
+            continue
+        exp = it.get("expires_at")
+        if isinstance(exp, (int, float)) and not isinstance(exp, bool) and exp <= now:
+            continue
+        pid = it.get("pid")
+        if (it.get("host") or "mac") == "mac" and isinstance(pid, int) and pid > 0 and not _pid_alive(pid):
+            continue
+        live.append(it)
+    return live
+
+
+def collect_project(name, tools, cache, seen, now, ops_anchor_path=None):
     rounds_dir = os.path.join(tools, "agy-rounds")
-    state_path = os.path.join(rounds_dir, "state", name + ".md")
+    legacy_state_path = os.path.join(rounds_dir, "state", name + ".md")
     run_dir = os.path.join(rounds_dir, "run", name)
-    md = _read(state_path)
+    md = _read(legacy_state_path)
     secs = sections(md)
-    board = parse_board(find_section(secs, BOARD_HEADER), now)
+    legacy_board = parse_board(find_section(secs, BOARD_HEADER), now)
+    legacy_mtime = _mtime(legacy_state_path) or 0.0
 
     m = re.search(r"最后更新[：:]\s*(.+)", md)
     updated_text = _plain(m.group(1), 60) if m else ""
 
-    pend_items = top_items(find_section(secs, "待主人决定"))
-    oldest = None
-    pend_out = []
-    for item in pend_items:
-        key = pending_key(name, item)
-        first = seen.get(key, {}).get("first")
-        if not isinstance(first, (int, float)):
-            first = now
-        seen[key] = {"first": first, "last": now}
-        oldest = first if oldest is None else min(oldest, first)
-        pend_out.append(_plain(item, 120))
-
+    legacy_pend_items = top_items(find_section(secs, "待主人决定"))
     next_items = top_items(find_section(secs, "下一步"))
     wait_items = top_items(find_section(secs, "在等什么"))
 
@@ -313,12 +531,52 @@ def collect_project(name, tools, cache, seen, now):
         pass
     project_dir = (cfg.get("project_dir") or "") if isinstance(cfg, dict) else ""
     shell_model = (cfg.get("model") or "") if isinstance(cfg, dict) else ""
+    repos = cfg.get("repo") if isinstance(cfg.get("repo"), list) else []
+
+    board = legacy_board
+    pend_items = legacy_pend_items
+    state_path = legacy_state_path
+    state_mtime = legacy_mtime or None
+    source_kind = "agy_rounds"
+    shell_retired = False
+    last_commit_at = last_commit.get("at")
+
+    if ops_anchor_path and os.path.isfile(ops_anchor_path):
+        ops_mtime = _mtime(ops_anchor_path) or 0.0
+        if ops_mtime >= legacy_mtime or legacy_board is None:
+            ops_board, ops_pend = parse_ops_anchor(ops_anchor_path, now)
+            if ops_board is not None:
+                board = ops_board
+                pend_items = ops_pend
+                state_path = ops_anchor_path
+                state_mtime = ops_mtime
+                source_kind = "agy_ops"
+                shell_retired = True
+                updated_text = time.strftime("%m-%d %H:%M", time.localtime(ops_mtime)) if ops_mtime else updated_text
+                git_ts = latest_repo_commit(repos + ([project_dir] if project_dir else []), cache, now)
+                if git_ts:
+                    last_commit_at = max(last_commit_at or 0, git_ts)
+                    if board.get("progress_at") is None or git_ts > board["progress_at"]:
+                        board["progress_at"] = git_ts
+
+    oldest = None
+    pend_out = []
+    for item in pend_items:
+        key = pending_key(name, item)
+        first = seen.get(key, {}).get("first")
+        if not isinstance(first, (int, float)):
+            first = now
+        seen[key] = {"first": first, "last": now}
+        oldest = first if oldest is None else min(oldest, first)
+        pend_out.append(_plain(item, 120))
 
     return {
         "name": name,
         "state_path": state_path,
-        "state_mtime": _mtime(state_path),
+        "state_mtime": state_mtime,
         "updated_text": updated_text,
+        "source_kind": source_kind,
+        "shell_retired": shell_retired,
         "board": board,
         "board_missing": board is None,
         "fallback_next": _plain(next_items[0], 200) if next_items else "",
@@ -329,7 +587,7 @@ def collect_project(name, tools, cache, seen, now):
         "cost_today_usd": rounds.get("cost_today_usd", 0.0),
         "rounds_today": rounds.get("rounds_today", 0),
         "latest_round": rounds.get("latest"),
-        "last_commit_at": last_commit.get("at"),
+        "last_commit_at": last_commit_at,
         "last_commit_round": last_commit.get("round"),
         "rounds_without_commit": rounds.get("rounds_without_commit", 0),
         "shell_alive": _pid_alive(shell_pid),
@@ -359,8 +617,12 @@ def repo_of(path):
     return m.group(1) if m else ""
 
 
+KEY_ALIASES = {"dsersi": "dseharness", "dse": "dseharness"}
+
+
 def pkey(name):
-    return re.sub(r"[^a-z0-9]", "", (name or "").lower())
+    raw = re.sub(r"[^a-z0-9]", "", (name or "").lower())
+    return KEY_ALIASES.get(raw, raw)
 
 
 def model_label(agent="", model=""):
@@ -731,8 +993,45 @@ def build_board(agy_projects, inputs, now):
                                         doing=_plain(run.get("child_step") or "", 160), started_at=run.get("started_at"),
                                         status="running", status_text="跑着", detail={"sched": run}))
 
+    # Agent-reported live lanes from hud-status.json (vibe-report status / done --lane)
+    status_labels = {"running": "跑着", "waiting": "等输入", "blocked": "卡住", "done": "已完成"}
+    for rep in inputs.get("agent_statuses") or []:
+        if not isinstance(rep, dict) or not rep.get("id"):
+            continue
+        rproj = canonical_project_name(rep.get("project") or "General")
+        target = proj(rproj, rproj)
+        st = (rep.get("state") or "running").lower()
+        if st not in status_labels:
+            st = "running"
+        tinfo = rep.get("target") if isinstance(rep.get("target"), dict) else {}
+        agents = [x for x in (rep.get("model") or rep.get("source") or "",) if x]
+        arts = [rep["file_path"]] if rep.get("file_path") else []
+        target["lanes"].append(new_lane(
+            id="report:" + str(rep["id"]),
+            kind="agent_report",
+            host=(rep.get("host") or "mac").lower(),
+            name=_plain(rep.get("lane") or "main", 80),
+            subtitle=_plain(rep.get("progress") or "", 60),
+            agents=agents,
+            doing=_plain(rep.get("summary") or "", 160),
+            started_at=rep.get("created_at"),
+            last_activity_at=rep.get("updated_at"),
+            status=st,
+            status_text=status_labels.get(st, st),
+            detail={
+                "path": tinfo.get("cwd") or rep.get("cwd") or "",
+                "cwd": rep.get("cwd") or "",
+                "worktree_id": tinfo.get("worktree_id") or "",
+                "pane_key": tinfo.get("pane_key") or "",
+                "terminal_handle": tinfo.get("terminal_handle") or "",
+                "environment": tinfo.get("environment") or "",
+                "artifacts": arts,
+                "note": rep.get("summary") or "",
+            },
+        ))
+
     out = []
-    rank = {"running": 0, "waiting": 1, "review": 2, "failed": 3, "idle": 4}
+    rank = {"running": 0, "waiting": 1, "review": 2, "failed": 3, "done": 3, "idle": 4}
     for k in order:
         p = projects[k]
         lanes = p["lanes"]
@@ -747,19 +1046,32 @@ def build_board(agy_projects, inputs, now):
                 active_agents += 1
         shell = p["shell"] or {}
         board = shell.get("board") or {}
-        counts = {s: sum(1 for l in lanes if l["status"] == s) for s in rank}
-        kind = board.get("status_kind") or ""
-        if not kind:
+        counts = {s: sum(1 for l in lanes if l["status"] == s) for s in ("running", "waiting", "review", "failed", "idle")}
+        # Combine anchor status with live lane reality when sourced from .agy_ops
+        if shell.get("source_kind") == "agy_ops":
             if shell.get("pending_count"):
                 kind = "owner"
+            elif counts["running"] or board.get("status_kind") == "active":
+                kind = "active"
             elif counts["failed"]:
                 kind = "blocked"
-            elif counts["running"]:
-                kind = "active"
             elif counts["review"] or counts["waiting"]:
                 kind = "waiting"
             else:
                 kind = "idle"
+        else:
+            kind = board.get("status_kind") or ""
+            if not kind:
+                if shell.get("pending_count"):
+                    kind = "owner"
+                elif counts["failed"]:
+                    kind = "blocked"
+                elif counts["running"]:
+                    kind = "active"
+                elif counts["review"] or counts["waiting"]:
+                    kind = "waiting"
+                else:
+                    kind = "idle"
         if not lanes and not shell:
             continue
         out.append({
@@ -906,19 +1218,25 @@ def save_cache(path, data):
         pass
 
 
-def collect(tools=DEFAULT_TOOLS, qq_dir=DEFAULT_QQ, cache_path=DEFAULT_CACHE, now=None, ps_text=None, inputs=None):
+def collect(tools=DEFAULT_TOOLS, qq_dir=DEFAULT_QQ, cache_path=DEFAULT_CACHE, now=None, ps_text=None, inputs=None, ops_dir=DEFAULT_OPS, shared_dir=DEFAULT_SHARED):
     now = time.time() if now is None else now
     cache = load_cache(cache_path)
     seen = cache.get("seen") if isinstance(cache.get("seen"), dict) else {}
-    projects = [collect_project(n, tools, cache, seen, now) for n in project_names(tools)]
+    ops_anchors = discover_ops_anchors(ops_dir) if ops_dir else {}
+    legacy_names = project_names(tools)
+    all_names = sorted(set(legacy_names) | set(ops_anchors.keys()))
+    projects = [collect_project(n, tools, cache, seen, now, ops_anchor_path=ops_anchors.get(n)) for n in all_names]
     cache["seen"] = {k: v for k, v in seen.items() if isinstance(v, dict) and now - v.get("last", 0) <= PRUNE_SEEN_S}
     save_cache(cache_path, cache)
-    board = build_board(projects, inputs or {}, now)
+    merged_inputs = dict(inputs or {})
+    if shared_dir and "agent_statuses" not in merged_inputs:
+        merged_inputs["agent_statuses"] = read_hud_statuses(shared_dir, now)
+    board = build_board(projects, merged_inputs, now)
     for p in projects:
         p.pop("jobs", None)  # summarised as lanes; keep the payload small
     return {
         "generated_at": now,
-        "tools_present": os.path.isdir(os.path.join(tools, "agy-rounds")),
+        "tools_present": os.path.isdir(os.path.join(tools, "agy-rounds")) or bool(ops_anchors),
         "projects": projects,
         "board": board,
         "qq": qq_bridge(qq_dir, now, ps_text),
@@ -977,7 +1295,7 @@ def selftest():
         ps = "  1 01:00 /sbin/launchd\n 4242 02:25:47 /opt/homebrew/bin/node %s/bridge.mjs --notify-ready\n" % qq
         cache = os.path.join(tmp, "cache", "c.json")
 
-        out = collect(tools, qq, cache, now=now, ps_text=ps)
+        out = collect(tools, qq, cache, now=now, ps_text=ps, ops_dir=None, shared_dir=None)
         names = [p["name"] for p in out["projects"]]
         assert names == ["Alpha", "Beta", "Gamma"], names
         a, b, g = out["projects"]
@@ -1004,14 +1322,65 @@ def selftest():
         assert abs(q["outbox_oldest_age_s"] - 400) < 1
 
         # Second pass an hour later: pending age persists, rounds come from cache, gone items are pruned later.
-        out2 = collect(tools, qq, cache, now=now + 3600, ps_text="")
+        out2 = collect(tools, qq, cache, now=now + 3600, ps_text="", ops_dir=None, shared_dir=None)
         b2 = out2["projects"][1]
         assert b2["pending_since"] == now, b2["pending_since"]
         assert out2["qq"]["alive"] is False
         c = load_cache(cache)
         assert len(c["seen"]) == 2 and len(c["rounds"]) == 1
-        out3 = collect(tools, qq, cache, now=now + PRUNE_SEEN_S + 7200, ps_text="")
+        out3 = collect(tools, qq, cache, now=now + PRUNE_SEEN_S + 7200, ps_text="", ops_dir=None, shared_dir=None)
         assert out3["projects"][1]["pending_since"] == now  # still listed -> still the first-seen time
+
+        # .agy_ops anchor override + hud-status.json + job_stem timestamp retry matching
+        ops_dir = os.path.join(tmp, "ops")
+        shared_dir = os.path.join(tmp, "shared")
+        os.makedirs(ops_dir)
+        os.makedirs(shared_dir)
+        with open(os.path.join(ops_dir, "Alpha.md"), "w", encoding="utf-8") as f:
+            f.write("# Alpha 已合并\n\n本文件已合并至唯一项目锚点。\n")
+        with open(os.path.join(ops_dir, "HANDOFF_Alpha.md"), "w", encoding="utf-8") as f:
+            f.write(
+                "# Alpha 锚点\n\n## 1. 系统罗盘\n- **总目标**：新主线目标\n\n## 2. 已证实\n- 定向 100 passed\n\n"
+                "## 5. 正在跑\n- 4 路并行验证中\n\n## 6. 红线与拍板条件\n- 红线：不碰 main\n- 找主人拍板：仅限改目标。当前待拍板事项：无。\n"
+            )
+        future_t = time.time() + 10
+        os.utime(os.path.join(ops_dir, "HANDOFF_Alpha.md"), (future_t, future_t))
+        with open(os.path.join(shared_dir, "hud-status.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "version": 1,
+                "items": [
+                    {
+                        "id": "alpha:fe-graph",
+                        "project": "Alpha",
+                        "lane": "fe-graph",
+                        "state": "running",
+                        "summary": "构建依赖图",
+                        "progress": "2/3",
+                        "model": "Opus",
+                        "host": "mac",
+                        "created_at": now - 60,
+                        "updated_at": now,
+                        "expires_at": now + 3600,
+                    },
+                    {
+                        "id": "alpha:expired",
+                        "project": "Alpha",
+                        "lane": "expired",
+                        "state": "running",
+                        "summary": "should expire",
+                        "expires_at": now - 10,
+                    },
+                ],
+            }, f)
+        out_ops = collect(tools, qq, cache, now=now, ps_text="", ops_dir=ops_dir, shared_dir=shared_dir)
+        a_ops = next(p for p in out_ops["projects"] if p["name"] == "Alpha")
+        assert a_ops["source_kind"] == "agy_ops" and a_ops["shell_retired"] is True
+        assert a_ops["pending_count"] == 0, a_ops["pending_items"]
+        assert "4 路并行验证中" in a_ops["board"]["now"]
+        a_board = next(p for p in out_ops["board"] if p["name"] == "Alpha")
+        assert any(l["kind"] == "agent_report" and l["name"] == "fe-graph" for l in a_board["lanes"])
+        assert not any(l["name"] == "expired" for l in a_board["lanes"])
+        assert job_stem("skv-hw-ceil-r2-1339") == job_stem("skv-hw-ceil-1315") == "skv-hw-ceil"
 
         assert parse_progress_time("11-23 16:54 合入", now) == time.mktime((2026, 11, 23, 16, 54, 0, 0, 0, -1))
         assert parse_progress_time("12月30日 09:00", now) < now  # future date -> last year
@@ -1040,7 +1409,8 @@ def main(argv):
             inputs = {}
     now = opt("--now", None)
     out = collect(opt("--tools", DEFAULT_TOOLS), opt("--qq", DEFAULT_QQ), opt("--cache", DEFAULT_CACHE),
-                  now=float(now) if now else None, inputs=inputs if isinstance(inputs, dict) else {})
+                  now=float(now) if now else None, inputs=inputs if isinstance(inputs, dict) else {},
+                  ops_dir=opt("--ops", DEFAULT_OPS), shared_dir=opt("--shared", DEFAULT_SHARED))
     if "--pretty" in argv:
         json.dump(out, sys.stdout, ensure_ascii=False, indent=1)
     else:

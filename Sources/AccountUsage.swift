@@ -710,10 +710,10 @@ public enum AccountUsage {
         }
         var result: [String: QuotaWindowValue] = [:]
         for (key, group) in grouped {
-            // Newest trusted reading speaks for the tile; older readings still contribute their own baselines.
+            // Newest reading speaks for the tile; trusted breaks ties at equal timestamps.
             guard let head = group.sorted(by: { a, b in
-                if a.trusted != b.trusted { return !a.trusted }
-                return a.capturedAt < b.capturedAt
+                if a.capturedAt != b.capturedAt { return a.capturedAt < b.capturedAt }
+                return !a.trusted && b.trusted
             }).last else { continue }
             var value = QuotaWindowValue(pool: head.pool, window: head.window, usedPercent: head.usedPercent,
                                          capturedAt: head.capturedAt, startedAt: head.startedAt, resetAt: head.resetAt)
@@ -865,15 +865,21 @@ public enum AccountUsage {
         }
     }
 
+    /// Newer `capturedAt` ALWAYS beats older `capturedAt` so a days-old `trusted=true` snapshot
+    /// never hides a fresh reading; `trusted` only breaks ties when `capturedAt` is equal.
+    public static func isPreferredObservation(_ candidate: AccountQuotaObservation, over current: AccountQuotaObservation) -> Bool {
+        if candidate.capturedAt != current.capturedAt {
+            return candidate.capturedAt > current.capturedAt
+        }
+        return candidate.trusted && !current.trusted
+    }
+
     public static func mergedQuotas(_ observations: [AccountQuotaObservation]) -> [AccountQuotaObservation] {
         var unique: [String: AccountQuotaObservation] = [:]
         var associated: [String: Set<String>] = [:]
         for q in observations where q.capturedAt.isFinite && q.capturedAt > 0 && q.usedPercent.isFinite && q.usedPercent >= 0 && q.usedPercent <= 100 {
             associated[q.id, default: []].formUnion(((q.associatedSources ?? []) + [q.source]).filter { !$0.isEmpty })
-            if let old = unique[q.id] {
-                if old.trusted && !q.trusted { continue }
-                if old.trusted == q.trusted && old.capturedAt >= q.capturedAt { continue }
-            }
+            if let old = unique[q.id], !isPreferredObservation(q, over: old) { continue }
             unique[q.id] = q
         }
         return unique.values.map { quota in
