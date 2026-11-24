@@ -48,6 +48,31 @@ struct AccountPresentation: Identifiable {
             observation.sampledAt <= now + 60 && now - observation.sampledAt <= 600
     }
 
+    static func isConfirmedLogin(_ obs: AccountPresence, now: TimeInterval) -> Bool {
+        isCurrent(obs, now: now) && obs.state == .loggedIn
+            && (obs.isIdentifiedLogin || obs.method == "apiKey" || obs.method == "external" || obs.method == "token")
+    }
+
+    static func monitoredLoginDevices(taskHosts: [String] = RemoteCollector.taskHosts()) -> Set<String> {
+        Set(["local"] + taskHosts)
+    }
+
+    /// Cloud-only remote hosts remain connected through `report.accountPresence` (interface preserved),
+    /// but only active workstations (`local` + `taskHosts`) fire unconfirmed-login warnings.
+    static func unconfirmedLogins(
+        from observations: [AccountPresence],
+        monitoredDevices: Set<String>? = nil,
+        now: TimeInterval
+    ) -> [AccountPresence] {
+        let activeDevices = monitoredDevices ?? monitoredLoginDevices()
+        return latestPresence(observations).filter { obs in
+            guard activeDevices.contains(obs.deviceID) else { return false }
+            if !isCurrent(obs, now: now) { return true }
+            if obs.state == .unknown { return true }
+            return obs.state == .loggedIn && !isConfirmedLogin(obs, now: now)
+        }
+    }
+
     /// A quota or historical request never establishes a current login.
     static func currentCards(usage: AccountUsageSnapshot, quotas: [AccountQuotaObservation],
                              presence: [AccountPresence], now: TimeInterval) -> [Self] {
@@ -161,6 +186,22 @@ struct AccountPresentation: Identifiable {
         precondition(sameCycle(1000, 1003) && !sameCycle(1000, 5000))
         var undated = q; undated.resetAt = nil
         precondition(cards(usage: AccountUsageSnapshot(), quotas: [undated], now: 200)[0].currentQuotas(at: 200).count == 1)
+
+        let localToken = AccountPresence(deviceID: "local", tool: "Claude", state: .loggedIn, account: nil,
+                                         sampledAt: 190, basis: .identityUnavailable, method: "token")
+        let idleCloudUnknown = AccountPresenceCollector.unknown(tool: "Claude", deviceID: "jp-agent", now: 190)
+        let wslUnknown = AccountPresenceCollector.unknown(tool: "Claude", deviceID: "wsl", now: 190)
+        let wslStale = AccountPresence(deviceID: "wsl", tool: "Codex", state: .loggedIn, account: a,
+                                       sampledAt: 10, basis: .cliStatus, method: "chatgpt")
+        precondition(isConfirmedLogin(localToken, now: 200))
+        let unconfirmed = unconfirmedLogins(
+            from: [localToken, idleCloudUnknown, wslUnknown, wslStale],
+            monitoredDevices: Set(["local", "wsl"]),
+            now: 700
+        )
+        // At now=700, localToken (sampled 190 -> age 510 <= 600) is still current & confirmed;
+        // jp-agent is filtered out as cloud-idle; wslUnknown (.unknown) and wslStale (age 690 > 600) remain flagged.
+        precondition(unconfirmed.count == 2 && !unconfirmed.contains(where: { $0.deviceID == "local" || $0.deviceID == "jp-agent" }))
     }
     /// Same dedup as `currentQuotas`, but plan cards can opt into showing an expired window as 0%.
     func displayQuotas(at now: TimeInterval) -> [AccountQuotaObservation] {

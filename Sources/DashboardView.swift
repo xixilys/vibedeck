@@ -532,11 +532,7 @@ public struct DashboardView: View {
         monitoredSubsRaw = monitoredSubs.union(fresh).sorted().joined(separator: ",")
     }
     private var unconfirmedLogins: [AccountPresence] {
-        AccountPresentation.latestPresence(report.accountPresence).filter {
-            if !AccountPresentation.isCurrent($0, now: nowTS) { return true }
-            if $0.state == .unknown { return true }
-            return $0.state == .loggedIn && !$0.isIdentifiedLogin && $0.method != "apiKey" && $0.method != "external"
-        }
+        AccountPresentation.unconfirmedLogins(from: report.accountPresence, now: nowTS)
     }
     private func moneyText(_ values: [String: Double]) -> String {
         MoneyDisplay.format(values, mode: displayCurrency, quote: exchangeRates.quote).text

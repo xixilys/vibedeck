@@ -16,16 +16,30 @@ SCRIPT = Path(__file__).resolve().parent / "vibe-report"
 @pytest.fixture()
 def env(tmp_path):
     state = tmp_path / "shared"
+    reg = tmp_path / "projects.json"
+    reg.write_text(json.dumps({
+        "version": 1,
+        "projects": [
+            {"key": "dse-rsi", "name": "DSE-RSI", "aliases": ["dse", "dse_harness", "dse-harness"], "prefixes": ["dse-", "be-w", "fe-w"]},
+            {"key": "splicekv", "name": "SpliceKV", "aliases": ["splicekv", "splice"], "prefixes": ["skv-"]},
+            {"key": "diagrtl", "name": "DiagRTL", "aliases": ["diagrtl"], "prefixes": ["diagrtl-"]},
+        ],
+    }, ensure_ascii=False), encoding="utf-8")
     e = dict(os.environ)
     for k in list(e):
-        if k.startswith(("ORCA_", "ANTIGRAVITY_", "CLAUDE_", "CODEX_")):
+        if k.startswith(("ORCA_", "ANTIGRAVITY_", "CLAUDE_", "CODEX_", "VIBEDECK_", "WSL_")):
             e.pop(k, None)
     e.update({
         "NOTIFY_OWNER_STATE_DIR": str(state),
         "NOTIFY_OWNER_NO_POST": "1",
+        "VIBEDECK_PROJECTS_CONFIG": str(reg),
         "PYTHONDONTWRITEBYTECODE": "1",
     })
-    return {"env": e, "state": state, "tmp": tmp_path}
+    return {"env": e, "state": state, "tmp": tmp_path, "reg": reg}
+
+
+def read_projects(env):
+    return json.loads((env["state"] / "hud-projects.json").read_text(encoding="utf-8"))
 
 
 def run(env, *args, extra_env=None, cwd=None, check_rc=0):
@@ -183,3 +197,52 @@ def test_corrupt_json_and_qq_isolated_outbox(env):
     qq_files = list((env["state"] / "qq-outbox").glob("*.txt"))
     assert len(qq_files) == 1
     assert "VibeDeck" in qq_files[0].read_text(encoding="utf-8")
+
+
+def test_project_card_zero_config_marker_and_wsl_host(env):
+    # 1) Brand-new project via repo-local .vibedeck.json (no entry in projects.json)
+    proj_dir = env["tmp"] / "custom_photon_dir"
+    sub_dir = proj_dir / "sim"
+    sub_dir.mkdir(parents=True)
+    (proj_dir / ".vibedeck.json").write_text(json.dumps({"name": "PhotonSim"}), encoding="utf-8")
+
+    r_pr, _ = run(
+        env,
+        "project",
+        "--doing",
+        "正在并行对比 3 组光学链路仿真",
+        "--result",
+        "基线延迟已收敛到 12.4 ns",
+        "--blocker",
+        "暂无",
+        "--status",
+        "active",
+        extra_env={"WSL_DISTRO_NAME": "Ubuntu-24.04"},
+        cwd=str(sub_dir),
+    )
+    assert r_pr["status"] == "ok" and r_pr["project"] == "PhotonSim"
+    items = read_projects(env)["items"]
+    assert len(items) == 1
+    assert items[0]["project"] == "PhotonSim"
+    assert items[0]["host"] == "wsl"
+    assert items[0]["status"] == "active"
+    assert items[0]["doing"] == "正在并行对比 3 组光学链路仿真"
+    assert items[0]["result"] == "基线延迟已收敛到 12.4 ns"
+
+    # 2) VIBEDECK_PROJECT env override + explicit --project
+    r_env, _ = run(
+        env,
+        "project",
+        "等待确认权重",
+        "--status",
+        "waiting",
+        extra_env={"VIBEDECK_PROJECT": "ZeroCfgAI"},
+    )
+    assert r_env["status"] == "ok" and r_env["project"] == "ZeroCfgAI"
+    listed, _ = run(env, "list")
+    assert {p["project"] for p in listed["projects"]} == {"PhotonSim", "ZeroCfgAI"}
+
+    # 3) clear --project-card removes only target project card
+    cl, _ = run(env, "clear", "--project", "PhotonSim", "--project-card")
+    assert cl["removed_projects"] == 1
+    assert [p["project"] for p in read_projects(env)["items"]] == ["ZeroCfgAI"]

@@ -1236,6 +1236,7 @@ def _presence_claude(status, account, profile_matches, now):
     oauth = auth in ("claude.ai", "oauth", "claudeAi") and provider == "firstParty"
     if oauth: method = "claudeAi"
     elif provider == "firstParty" and auth in ("api_key", "apiKey", "api-key"): method = "apiKey"
+    elif provider == "firstParty" and auth in ("oauth_token", "oauthToken"): method = "token"
     elif provider is not None and provider != "firstParty": method = "external"
     elif provider == "firstParty" and auth not in (None, "", "none"):
         # Keep the explicit sign-in fact, without guessing the new method or
@@ -2083,11 +2084,43 @@ def _collect_sched_summary(home, now, cache_path="/tmp/vibedeck-sched-summary-ca
             pass
     return summary
 
+def _collect_agent_reports(home, now, proc_root="/proc"):
+    shared_dir = os.environ.get("NOTIFY_OWNER_STATE_DIR") or os.path.join(home, ".local", "lib", "orca-bot-shared")
+    def load_items(filename):
+        path = os.path.join(shared_dir, filename)
+        try:
+            root = json.loads(open(path, "r", encoding="utf-8").read() or "{}")
+        except (OSError, ValueError):
+            return []
+        raw_items = root.get("items") if isinstance(root, dict) else None
+        if not isinstance(raw_items, list):
+            return []
+        live = []
+        seen = set()
+        for it in raw_items:
+            if not isinstance(it, dict):
+                continue
+            iid = it.get("id")
+            if not isinstance(iid, str) or not iid or iid in seen:
+                continue
+            exp = it.get("expires_at")
+            if isinstance(exp, (int, float)) and not isinstance(exp, bool) and exp <= now:
+                continue
+            pid = it.get("pid")
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                if not os.path.isdir(os.path.join(proc_root, str(pid))):
+                    continue
+            seen.add(iid)
+            live.append(it)
+        return live
+    return load_items("hud-status.json"), load_items("hud-projects.json")
+
 def collect_tasks(home, now=None, proc_root="/proc", scratch_root="/mnt/wsl/wsl-scratch", cache_path="/tmp/vibedeck-sched-summary-cache.json"):
     ts_now = time.time() if now is None else float(now)
     vitals = _collect_host_vitals(home, proc_root=proc_root, scratch_root=scratch_root)
     tasks, recent_tasks, hub_info, lanes = _collect_wsl_proc_tasks(ts_now, proc_root=proc_root, scratch_root=scratch_root)
     sched = _collect_sched_summary(home, ts_now, cache_path=cache_path, hub_info=hub_info)
+    agent_statuses, agent_projects = _collect_agent_reports(home, ts_now, proc_root=proc_root)
     return {
         "sampled_at": round(ts_now, 1),
         "host_vitals": vitals,
@@ -2095,6 +2128,8 @@ def collect_tasks(home, now=None, proc_root="/proc", scratch_root="/mnt/wsl/wsl-
         "recent_tasks": recent_tasks,
         "lanes": lanes,
         "sched": sched,
+        "agent_statuses": agent_statuses,
+        "agent_projects": agent_projects,
     }
 
 def run_tasks():
@@ -2847,6 +2882,8 @@ def _presence_selftest(tmp):
     assert _presence_claude((1, b'{"loggedIn":true,"authMethod":"future-method","apiProvider":"firstParty"}'), None, True, 100)["state"] == "unknown"
     external = _presence_claude((0, b'{"loggedIn":true,"authMethod":"api_key","apiProvider":"thirdParty"}'), {"accountID": "stale"}, True, 100)
     assert external["method"] == "external" and external["account"] is None
+    proxy_token = _presence_claude((0, b'{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}'), {"accountID": "stale"}, True, 100)
+    assert proxy_token["state"] == "loggedIn" and proxy_token["method"] == "token" and proxy_token["account"] is None and proxy_token["basis"] == "identityUnavailable"
     assert _presence_fields(b'{"tokens":{"account_id":"a"],"auth_mode":"chatgpt"}', (b'"tokens"',)) is None
     assert _presence_fields(b'{"tokens":{"account_id":"a"},"tokens":{}}', (b'"tokens"',)) is None
     saved_status, saved_executable, saved_loads = _presence_status, _presence_executable, json.loads
@@ -3403,6 +3440,21 @@ def _tasks_selftest(tmp):
     os.utime(rc_done, (now_ts - 120, now_ts - 120))
     os.utime(out_active, (now_ts - 15, now_ts - 15))
 
+    shared_dir = os.path.join(home_dir, ".local", "lib", "orca-bot-shared")
+    os.makedirs(shared_dir, exist_ok=True)
+    with open(os.path.join(shared_dir, "hud-status.json"), "w") as fh:
+        json.dump({"version": 1, "items": [
+            {"id": "psim:live", "project": "PhotonSim", "lane": "sim", "state": "running", "summary": "ok", "pid": 105, "expires_at": now_ts + 600},
+            {"id": "psim:dead", "project": "PhotonSim", "lane": "dead", "state": "running", "summary": "dead", "pid": 999999, "expires_at": now_ts + 600},
+            {"id": "psim:exp", "project": "PhotonSim", "lane": "exp", "state": "running", "summary": "exp", "expires_at": now_ts - 10},
+        ]}, fh)
+    with open(os.path.join(shared_dir, "hud-projects.json"), "w") as fh:
+        json.dump({"version": 1, "items": [
+            {"id": "photonsim", "project": "PhotonSim", "status": "active", "doing": "正在仿真光学链路", "result": "误差 0.8%", "pid": 105, "expires_at": now_ts + 600},
+            {"id": "deadproj", "project": "DeadProj", "status": "active", "doing": "zombie", "pid": 999999, "expires_at": now_ts + 600},
+            {"id": "expproj", "project": "ExpProj", "status": "active", "doing": "old", "expires_at": now_ts - 10},
+        ]}, fh)
+
     global _LANE_CPU_CACHE
     saved_lane_cache, _LANE_CPU_CACHE = _LANE_CPU_CACHE, os.path.join(troot, "lane-cpu.json")
     try:
@@ -3440,6 +3492,8 @@ def _tasks_selftest(tmp):
     assert os.path.exists(cache_path)
     res2 = collect_tasks(home_dir, now=now_ts + 5, proc_root=proc_root, scratch_root=scratch_root, cache_path=cache_path)
     assert res2["sched"]["open_asks"] == sched["open_asks"] and res2["sched"]["hub_alive"]
+    assert [it["id"] for it in res2["agent_statuses"]] == ["psim:live"], res2["agent_statuses"]
+    assert [it["id"] for it in res2["agent_projects"]] == ["photonsim"], res2["agent_projects"]
     captured_out = io.StringIO()
     old_expand = os.path.expanduser
     old_collect_tasks = globals()["collect_tasks"]

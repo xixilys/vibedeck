@@ -27,22 +27,59 @@ DEFAULT_SHARED = os.path.expanduser(os.environ.get("NOTIFY_OWNER_STATE_DIR") or 
 DEFAULT_QQ = os.path.join(HOME, ".local", "lib", "orca-bot-qq-bridge")
 DEFAULT_CACHE = os.path.join(HOME, "Library", "Caches", "VibeDeck", "mainline-cache.json")
 
-OPS_CANONICAL = {
-    "dse": "DSE-RSI",
-    "dse-rsi": "DSE-RSI",
-    "dse_rsi": "DSE-RSI",
-    "dse_harness": "DSE-RSI",
-    "splicekv": "SpliceKV",
-    "diagrtl": "DiagRTL",
-}
+DEFAULT_CONFIG_PATH = os.path.join(HOME, ".config", "vibedeck", "projects.json")
 OPS_IGNORE_STEMS = {"workflow", "readme", "agents", "claude"}
 OPS_NO_PENDING_RE = re.compile(r"当前待拍板事项[：:]\s*(?:无|暂无|已清空|none)", re.I)
 
 BOARD_HEADER = "主线看板"
 BOARD_KEYS = {
-    "主线目标": "goal", "现在在推": "now", "最近结果": "result", "下一步": "next",
-    "卡点": "blocker", "需要主人": "owner", "状态": "status", "最后实质进展": "progress",
+    "主线目标": "goal", "现在在推": "now", "在做什么": "now",
+    "最近结果": "result", "最新结果": "result", "下一步": "next",
+    "卡点": "blocker", "需要主人": "owner", "待主人拍板": "owner",
+    "状态": "status", "最后实质进展": "progress",
 }
+_REGISTRY_CACHE = {"key": None, "projects": []}
+
+
+def _compact_token(text):
+    return re.sub(r"[\s\-_·/]+", "", (text or "").strip().lower())
+
+
+def load_project_registry():
+    path = os.path.expanduser(os.environ.get("VIBEDECK_PROJECTS_CONFIG") or DEFAULT_CONFIG_PATH)
+    try:
+        st = os.stat(path)
+        sig = (path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = (path, None, None)
+    if _REGISTRY_CACHE["key"] == sig:
+        return _REGISTRY_CACHE["projects"]
+    projects = []
+    if sig[1] is not None:
+        try:
+            root = json.loads(_read(path) or "{}")
+            for it in (root.get("projects") or []):
+                if not isinstance(it, dict):
+                    continue
+                name = str(it.get("name") or it.get("key") or "").strip()
+                if not name:
+                    continue
+                key = str(it.get("key") or name).strip().lower()
+                aliases = [str(a).strip() for a in (it.get("aliases") or []) if str(a).strip()]
+                prefixes = [str(p).lower() for p in (it.get("prefixes") or []) if str(p)]
+                anchor = str(it.get("anchor") or "").strip()
+                projects.append({
+                    "key": key,
+                    "name": name,
+                    "tokens": {_compact_token(key), _compact_token(name), *(_compact_token(a) for a in aliases)},
+                    "prefixes": prefixes,
+                    "anchor": os.path.expanduser(anchor) if anchor else "",
+                })
+        except ValueError:
+            projects = []
+    _REGISTRY_CACHE["key"] = sig
+    _REGISTRY_CACHE["projects"] = projects
+    return projects
 STATUS_KINDS = (("等主人", "owner"), ("卡住", "blocked"), ("等结果", "waiting"), ("推进中", "active"))
 EMPTY_RE = re.compile(r"^\s*[（(]?\s*(暂无|无|没有|已清空|none|n/a)", re.I)
 ITEM_RE = re.compile(r"^(?:[-*]|\d+[.、)])\s+(.*)$")
@@ -286,7 +323,14 @@ def read_jobs(jobs_dir, now):
 
 def canonical_project_name(raw):
     stem = (raw or "").strip()
-    return OPS_CANONICAL.get(stem.lower(), stem)
+    if not stem:
+        return ""
+    tok = _compact_token(stem)
+    low = stem.lower()
+    for proj in load_project_registry():
+        if tok in proj["tokens"] or any(low.startswith(pref) for pref in proj["prefixes"]):
+            return proj["name"]
+    return stem
 
 
 def normalized_sections(md):
@@ -353,53 +397,71 @@ def _bullets_summary(lines, limit=220, max_items=2, skip_prefixes=()):
 
 
 def discover_ops_anchors(ops_dir):
-    """Map canonical project name -> best .agy_ops anchor markdown path."""
-    if not ops_dir or not os.path.isdir(ops_dir):
-        return {}
+    """Map canonical project name -> best anchor markdown path (.agy_ops/*.md + registry anchors)."""
     candidates = {}
-    try:
-        names = sorted(os.listdir(ops_dir))
-    except OSError:
-        return {}
-    for fn in names:
-        if not fn.endswith(".md") or fn.startswith(".") or ".bak" in fn or "-dryrun" in fn or "-archive" in fn:
-            continue
-        stem = fn[:-3]
-        is_handoff = False
-        if stem.startswith("HANDOFF_"):
-            stem = stem[len("HANDOFF_"):]
-            is_handoff = True
-        if stem.lower() in OPS_IGNORE_STEMS or not stem:
-            continue
-        path = os.path.join(ops_dir, fn)
-        head = _read(path, 300)
-        is_stub = ("已合并" in head)
-        rank = 0 if is_stub else (2 if is_handoff else 1)
-        mtime = _mtime(path) or 0.0
-        cname = canonical_project_name(stem)
-        score = (0 if is_stub else 1, round(mtime, 3), rank)
-        prev = candidates.get(cname)
-        if prev is None or score > prev[0]:
-            candidates[cname] = (score, path)
+    if ops_dir and os.path.isdir(ops_dir):
+        try:
+            names = sorted(os.listdir(ops_dir))
+        except OSError:
+            names = []
+        for fn in names:
+            if not fn.endswith(".md") or fn.startswith(".") or ".bak" in fn or "-dryrun" in fn or "-archive" in fn:
+                continue
+            stem = fn[:-3]
+            is_handoff = False
+            if stem.startswith("HANDOFF_"):
+                stem = stem[len("HANDOFF_"):]
+                is_handoff = True
+            if stem.lower() in OPS_IGNORE_STEMS or not stem:
+                continue
+            path = os.path.join(ops_dir, fn)
+            head = _read(path, 300)
+            is_stub = ("已合并" in head)
+            rank = 0 if is_stub else (2 if is_handoff else 1)
+            mtime = _mtime(path) or 0.0
+            cname = canonical_project_name(stem)
+            score = (0 if is_stub else 1, round(mtime, 3), rank)
+            prev = candidates.get(cname)
+            if prev is None or score > prev[0]:
+                candidates[cname] = (score, path)
+    for proj in load_project_registry():
+        anchor = proj.get("anchor") or ""
+        if anchor and os.path.isfile(anchor):
+            cname = proj["name"]
+            mtime = _mtime(anchor) or 0.0
+            score = (1, round(mtime, 3), 2)
+            prev = candidates.get(cname)
+            if prev is None or score > prev[0]:
+                candidates[cname] = (score, anchor)
     return {k: v[1] for k, v in candidates.items()}
 
 
 def parse_ops_anchor(path, now):
-    """Extract board fields and genuine pending owner decisions from a .agy_ops/*.md anchor."""
+    """Extract board fields and genuine pending owner decisions from an anchor markdown file."""
     md = _read(path)
     if not md.strip():
         return None, []
     secs = normalized_sections(md)
-    goal = _bullets_summary(find_section_prefix(secs, ("系统罗盘", "目标与基线", "目标与判定", "当前主线")), limit=220, max_items=2)
-    now_text = _bullets_summary(
+    explicit_board = parse_board(find_section_prefix(secs, (BOARD_HEADER, "给主人看")), now) or {}
+
+    def _board_val(field, filter_empty=False):
+        val = (explicit_board.get(field) or "").strip()
+        if not val:
+            return ""
+        if filter_empty and EMPTY_RE.match(val):
+            return ""
+        return val
+
+    goal = _board_val("goal") or _bullets_summary(find_section_prefix(secs, ("系统罗盘", "目标与基线", "目标与判定", "当前主线")), limit=220, max_items=2)
+    now_text = _board_val("now") or _bullets_summary(
         find_section_prefix(secs, ("正在跑", "在途作业")),
         limit=220,
         max_items=2,
         skip_prefixes=("待满足依赖", "当前无在跑", "无在跑"),
     )
-    result = _bullets_summary(find_section_prefix(secs, ("已证实", "冻结")), limit=220, max_items=2)
-    blocker = _bullets_summary(find_section_prefix(secs, ("头号瓶颈",)), limit=220, max_items=1)
-    next_text = _bullets_summary(find_section_prefix(secs, ("下一步", "下一批任务")), limit=220, max_items=2)
+    result = _board_val("result") or _bullets_summary(find_section_prefix(secs, ("最新实测", "实测突破", "实测进展", "核心结果", "已证实", "冻结")), limit=220, max_items=2)
+    blocker = _board_val("blocker", filter_empty=True) or _bullets_summary(find_section_prefix(secs, ("头号瓶颈",)), limit=220, max_items=1)
+    next_text = _board_val("next", filter_empty=True) or _bullets_summary(find_section_prefix(secs, ("下一步", "下一批任务")), limit=220, max_items=2)
 
     pend_items = []
     pend_lines = find_section_prefix(secs, ("待主人拍板", "需要主人", "待主人决定"))
@@ -414,6 +476,10 @@ def parse_ops_anchor(path, now):
                     continue
                 pend_items.append(plain)
     if not pend_items:
+        explicit_owner = _board_val("owner", filter_empty=True)
+        if explicit_owner:
+            pend_items.append(_plain(explicit_owner, 140))
+    if not pend_items:
         policy_lines = find_section_prefix(secs, ("红线与拍板条件", "权限"))
         if policy_lines is not None:
             raw_pol = "\n".join(policy_lines)
@@ -424,6 +490,8 @@ def parse_ops_anchor(path, now):
                         pend_items.append(plain)
 
     mtime = _mtime(path)
+    board_status = _board_val("status")
+    board_sk = status_kind(board_status)
     board = {
         "goal": goal,
         "now": now_text or next_text,
@@ -431,10 +499,10 @@ def parse_ops_anchor(path, now):
         "next": next_text,
         "blocker": blocker,
         "owner": pend_items[0] if pend_items else "",
-        "status": "等主人" if pend_items else ("推进中" if now_text else ""),
-        "status_kind": "owner" if pend_items else ("active" if now_text else ""),
+        "status": board_status or ("等主人" if pend_items else ("推进中" if now_text else "")),
+        "status_kind": "owner" if pend_items else (board_sk or ("active" if now_text else "")),
         "progress": _plain(result or now_text, 120),
-        "progress_at": mtime,
+        "progress_at": explicit_board.get("progress_at") or mtime,
     }
     if not any((goal, now_text, result, next_text, blocker, pend_items)):
         return None, []
@@ -617,12 +685,13 @@ def repo_of(path):
     return m.group(1) if m else ""
 
 
-KEY_ALIASES = {"dsersi": "dseharness", "dse": "dseharness"}
-
-
 def pkey(name):
-    raw = re.sub(r"[^a-z0-9]", "", (name or "").lower())
-    return KEY_ALIASES.get(raw, raw)
+    canon = canonical_project_name(name)
+    tok = _compact_token(canon)
+    for proj in load_project_registry():
+        if tok in proj["tokens"]:
+            return re.sub(r"[^a-z0-9]", "", proj["key"].lower()) or tok
+    return re.sub(r"[^a-z0-9]", "", canon.lower())
 
 
 def model_label(agent="", model=""):
@@ -1249,7 +1318,9 @@ def selftest():
     import tempfile
     now = time.mktime((2026, 11, 23, 18, 0, 0, 0, 0, -1))
     iso = lambda h, m, d=23: time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.mktime((2026, 11, d, h, m, 0, 0, 0, -1)))) + "+09:00"
+    saved_cfg_env = os.environ.get("VIBEDECK_PROJECTS_CONFIG")
     with tempfile.TemporaryDirectory() as tmp:
+        os.environ["VIBEDECK_PROJECTS_CONFIG"] = os.path.join(tmp, "missing-projects.json")
         tools = os.path.join(tmp, "tools")
         st = os.path.join(tools, "agy-rounds", "state")
         os.makedirs(st)
@@ -1387,6 +1458,42 @@ def selftest():
         assert parse_progress_time("无", now) is None
         assert status_kind("卡住（等 GPU）") == "blocked" and status_kind("等主人") == "owner"
         assert top_items(["- 暂无", "- 无。"]) == []
+
+        # External registry (VIBEDECK_PROJECTS_CONFIG) + ## 给主人看 owner-board priority
+        ext_anchor = os.path.join(tmp, "external_PhotonSim.md")
+        with open(ext_anchor, "w", encoding="utf-8") as f:
+            f.write(
+                "# PhotonSim\n\n## 给主人看\n"
+                "- 在做什么：正在重跑光学延迟基准对比\n"
+                "- 最新结果：新架构带宽提升 1.4×\n"
+                "- 卡点：无\n- 待主人拍板：无\n\n"
+                "## 5. 正在跑\n- internal script xyz_foo_bar\n"
+            )
+        ext_cfg = os.path.join(tmp, "projects.json")
+        with open(ext_cfg, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "projects": [
+                {"key": "photonsim", "name": "PhotonSim", "aliases": ["psim"], "prefixes": ["psim-"], "anchor": ext_anchor}
+            ]}, f)
+        old_cfg = os.environ.get("VIBEDECK_PROJECTS_CONFIG")
+        os.environ["VIBEDECK_PROJECTS_CONFIG"] = ext_cfg
+        try:
+            assert canonical_project_name("psim") == "PhotonSim"
+            assert canonical_project_name("psim-w12") == "PhotonSim"
+            assert pkey("psim") == "photonsim"
+            out_ext = collect(tools, qq, cache, now=now, ps_text="", ops_dir=ops_dir, shared_dir=shared_dir)
+            psim_proj = next(p for p in out_ext["projects"] if p["name"] == "PhotonSim")
+            assert psim_proj["board"]["now"] == "正在重跑光学延迟基准对比", psim_proj["board"]
+            assert psim_proj["board"]["result"] == "新架构带宽提升 1.4×", psim_proj["board"]
+            assert psim_proj["pending_count"] == 0
+        finally:
+            if old_cfg is None:
+                os.environ.pop("VIBEDECK_PROJECTS_CONFIG", None)
+            else:
+                os.environ["VIBEDECK_PROJECTS_CONFIG"] = old_cfg
+    if saved_cfg_env is None:
+        os.environ.pop("VIBEDECK_PROJECTS_CONFIG", None)
+    else:
+        os.environ["VIBEDECK_PROJECTS_CONFIG"] = saved_cfg_env
     print("mainline selftest ok")
 
 

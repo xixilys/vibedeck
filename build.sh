@@ -72,7 +72,7 @@ for ARCH in ${ARCHS}; do
         Sources/PricingViews.swift \
         Sources/DashboardView.swift \
         Sources/DevicePicker.swift Sources/MenuBarPet.swift \
-        Sources/NotchAudio.swift Sources/OrcaMonitor.swift Sources/NotchHUD.swift Sources/MainlineBoard.swift \
+        Sources/NotchAudio.swift Sources/ProjectRegistry.swift Sources/OrcaMonitor.swift Sources/NotchHUD.swift Sources/MainlineBoard.swift \
         Sources/AppDelegate.swift \
         Sources/main.swift \
         "${OUTPUT_DIR}/FanSMC-${ARCH}.o" \

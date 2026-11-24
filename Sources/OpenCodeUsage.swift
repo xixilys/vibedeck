@@ -242,6 +242,102 @@ enum DSHUsage {
         }
         return (records, balance)
     }
+
+    /// Reads recent local DSH session logs (`session.*.jsonl[.zstd]`) for days missing from `ledger.json`.
+    static func sessionRecords(
+        home: String,
+        excludedDays: Set<String>,
+        since: TimeInterval,
+        calendar: Calendar = .current
+    ) -> [String: UsageHistory.Record] {
+        let root = "\(home)/.dsh/sessions"
+        let fm = FileManager.default
+        guard let projDirs = try? fm.contentsOfDirectory(atPath: root) else { return [:] }
+        let zstdPath = ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd", "/usr/bin/zstd"].first { fm.isExecutableFile(atPath: $0) }
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+
+        func mtime(_ path: String) -> TimeInterval? {
+            ((try? fm.attributesOfItem(atPath: path))?[.modificationDate] as? Date)?.timeIntervalSince1970
+        }
+        func int64Val(_ raw: Any?) -> Int64 {
+            max(0, (raw as? NSNumber)?.int64Value ?? 0)
+        }
+        func loadLines(_ path: String) -> [String] {
+            if path.hasSuffix(".zstd") {
+                guard let zstdPath else { return [] }
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: zstdPath)
+                proc.arguments = ["-dcq", path]
+                let pipe = Pipe()
+                proc.standardOutput = pipe
+                proc.standardError = FileHandle.nullDevice
+                do { try proc.run() } catch { return [] }
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                guard proc.terminationStatus == 0 else { return [] }
+                return String(decoding: data, as: UTF8.self).components(separatedBy: .newlines)
+            }
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return [] }
+            return String(decoding: data, as: UTF8.self).components(separatedBy: .newlines)
+        }
+
+        var out: [String: UsageHistory.Record] = [:]
+        for proj in projDirs {
+            let projPath = "\(root)/\(proj)"
+            guard let pMtime = mtime(projPath), pMtime > since,
+                  let sessions = try? fm.contentsOfDirectory(atPath: projPath) else { continue }
+            for session in sessions {
+                let sessPath = "\(projPath)/\(session)"
+                guard let sMtime = mtime(sessPath), sMtime > since,
+                      let files = try? fm.contentsOfDirectory(atPath: sessPath) else { continue }
+                for name in files where name.hasPrefix("session.") && (name.hasSuffix(".jsonl") || name.hasSuffix(".jsonl.zstd")) {
+                    let fPath = "\(sessPath)/\(name)"
+                    guard let fMtime = mtime(fPath), fMtime > since else { continue }
+                    for line in loadLines(fPath) {
+                        guard line.contains("\"assistant/message\""), line.contains("\"usage\""),
+                              let data = line.data(using: .utf8),
+                              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                              let dataObj = obj["data"] as? [String: Any],
+                              let usage = dataObj["usage"] as? [String: Any],
+                              let msg = dataObj["message"] as? [String: Any],
+                              let rid = msg["id"] as? String, !rid.isEmpty,
+                              let ms = (obj["time"] as? NSNumber)?.doubleValue, ms.isFinite else { continue }
+                        let ts = ms / 1000.0
+                        guard ts >= since else { continue }
+                        let dayKey = formatter.string(from: Date(timeIntervalSince1970: ts))
+                        if excludedDays.contains(dayKey) { continue }
+                        let fresh = int64Val(usage["inputTokens"])
+                        let cr = int64Val(usage["cacheReadTokens"])
+                        let cw = int64Val(usage["cacheWriteTokens"])
+                        let outp = int64Val(usage["outputTokens"])
+                        let th = int64Val(usage["reasoningTokens"])
+                        guard fresh + cr + cw + outp > 0 else { continue }
+                        let srcObj = msg["source"] as? [String: Any]
+                        let rawModel = (srcObj?["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "?"
+                        let model = rawModel.lowercased().hasPrefix("deepseek/") ? String(rawModel.dropFirst("deepseek/".count)) : rawModel
+                        var rec = UsageHistory.Record(
+                            id: "dsh:" + rid,
+                            source: "DSH",
+                            timestamp: ts,
+                            model: model,
+                            usage: UsageHistory.ModelTotals(ctx: fresh + cr + cw, cacheRead: cr, cacheWrite: cw, out: outp + th, think: th),
+                            session: session
+                        )
+                        let lowerM = rawModel.lowercased()
+                        if lowerM.hasSuffix("-free") || lowerM.contains(":free") || lowerM.contains("-free/") || lowerM.contains("zen-free") {
+                            rec.billed = UsageHistory.BilledCost(value: 0, currency: "USD")
+                        }
+                        out[rec.id] = rec
+                    }
+                }
+            }
+        }
+        return out
+    }
 }
 
 /// Grok CLI (≥1.0.6x) writes per-turn usage, with xAI's own cost in USD ticks (1 USD = 1e10), to each

@@ -177,6 +177,7 @@ final class AccountPresenceCollector {
         let method: String?
         if oauth { method = "claudeAi" }
         else if firstParty && ["api_key", "apiKey", "api-key"].contains(raw.authMethod ?? "") { method = "apiKey" }
+        else if firstParty && ["oauth_token", "oauthToken"].contains(raw.authMethod ?? "") { method = "token" }
         else if let provider = raw.apiProvider, provider != "firstParty" { method = "external" }
         else { method = nil }
         guard let method else {
@@ -314,6 +315,9 @@ final class AccountPresenceCollector {
         precondition(claudePresence(nil, account: claude, now: 100).state == .unknown)
         let external = Status(exitCode: 0, output: Data(#"{"loggedIn":true,"authMethod":"api_key","apiProvider":"thirdParty"}"#.utf8))
         precondition(claudePresence(external, account: claude, now: 100).account == nil)
+        let proxyToken = Status(exitCode: 0, output: Data(#"{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}"#.utf8))
+        let proxyRes = claudePresence(proxyToken, account: claude, now: 100)
+        precondition(proxyRes.state == .loggedIn && proxyRes.method == "token" && proxyRes.account == nil && proxyRes.basis == .identityUnavailable)
         let newMethod = Status(exitCode: 0, output: Data(#"{"loggedIn":true,"authMethod":"future-method","apiProvider":"firstParty"}"#.utf8))
         precondition(claudePresence(newMethod, account: claude, now: 100).method == nil)
         precondition(claudePresence(newMethod, account: claude, now: 100).state == .loggedIn)

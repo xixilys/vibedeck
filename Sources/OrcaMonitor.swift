@@ -18,6 +18,9 @@ struct OrcaAgentItem: Identifiable, Equatable {
     var lastAssistantMessage: String?
     var updatedAt: TimeInterval
     var environment: String? = nil
+    var toolName: String? = nil
+    var toolInput: String? = nil
+    var workingMode: String? = nil
 }
 
 enum OrcaPendingKind: String, Equatable {
@@ -78,6 +81,29 @@ struct AgentStatusItem: Identifiable, Equatable {
     var progress: String
     var source: String
     var model: String
+    var host: TaskHost
+    var pid: Int?
+    var filePath: String?
+    var cwd: String?
+    var terminalHandle: String?
+    var paneKey: String?
+    var worktreeId: String?
+    var environment: String?
+    var updatedAt: TimeInterval
+    var expiresAt: TimeInterval?
+}
+
+/// Plain-Chinese per-project summary pushed by `vibe-report project` (`hud-projects.json`).
+struct AgentProjectSummary: Identifiable, Equatable {
+    var id: String
+    var project: String
+    var status: TaskStatus
+    var statusKind: String
+    var doing: String
+    var result: String
+    var blocker: String
+    var nextStep: String
+    var source: String
     var host: TaskHost
     var pid: Int?
     var filePath: String?
@@ -264,6 +290,7 @@ struct OrcaSnapshot: Equatable {
     var collectors: [CollectorHealth] = []
     var wslSummary: WSLHostSummary? = nil
     var agentStatuses: [AgentStatusItem] = []
+    var agentProjects: [AgentProjectSummary] = []
 
     var runningCount: Int { running.count }
     var pendingCount: Int { pending.count }
@@ -293,6 +320,7 @@ struct OrcaSnapshot: Equatable {
               tasks == other.tasks,
               recentTasks == other.recentTasks,
               agentStatuses == other.agentStatuses,
+              agentProjects == other.agentProjects,
               collectors.count == other.collectors.count else { return false }
         for (a, b) in zip(collectors, other.collectors) where !a.contentEquals(b) {
             return false
@@ -377,6 +405,11 @@ final class OrcaMonitor: ObservableObject {
     private var agentStatusMtime: TimeInterval = -1
     private var agentStatusParseSeq: UInt64 = 0
     private var agentStatusAppliedParseSeq: UInt64 = 0
+    /// Agent project summaries (`hud-projects.json`) + mtime cache.
+    private var agentProjectItems: [AgentProjectSummary] = []
+    private var agentProjectMtime: TimeInterval = -1
+    private var agentProjectParseSeq: UInt64 = 0
+    private var agentProjectAppliedParseSeq: UInt64 = 0
     /// Ids acked in this process (under `stateLock`). Filtered out of every publish so an in-flight publish that
     /// read the ack file before our write landed cannot resurrect the item. Alert ids are unique per send.
     private var locallyAckedBotIDs: [String: TimeInterval] = [:]
@@ -1059,6 +1092,7 @@ final class OrcaMonitor: ObservableObject {
         )
         let alerts = currentBotAlerts(now: now)
         let statuses = currentAgentStatuses(now: now)
+        let projectSummaries = currentAgentProjects(now: now)
         stateLock.lock()
         let locallyAcked = locallyAckedBotIDs
         let expiredSnoozes = snoozedUntil.filter { $0.value <= now }.map(\.key)
@@ -1073,6 +1107,7 @@ final class OrcaMonitor: ObservableObject {
             merged,
             alerts: alerts.filter { locallyAcked[$0.id] == nil && !snoozedIDs.contains($0.id) },
             statuses: statuses,
+            projectSummaries: projectSummaries,
             now: now
         )
 
@@ -1263,102 +1298,153 @@ final class OrcaMonitor: ObservableObject {
     }
 
     private static func compactProjectToken(_ raw: String) -> String {
-        raw.lowercased().filter { $0 != " " && $0 != "\t" && $0 != "-" && $0 != "_" && $0 != "·" && $0 != "/" }
+        ProjectRegistry.compactToken(raw)
     }
 
-    private static func canonicalProjectInfo(_ raw: String, repo: String? = nil, hint: String? = nil) -> (key: String, name: String) {
-        var candidates: [String] = []
-        if let r = repo?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty, r != "." {
-            candidates.append(r)
-            candidates.append(stripProjectPrefix(r))
-        }
-        let strippedRaw = stripProjectPrefix(raw)
-        if !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            candidates.append(raw)
-            candidates.append(strippedRaw)
-        }
-        for c in candidates {
-            let tok = compactProjectToken(c)
-            let low = c.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if tok == "dsersi" || tok == "dseharness" || tok == "dse" || tok == "dsebe" || tok == "dsefe"
-                || tok == "dse前端" || tok == "dse后端" || tok == "dse总控" || tok == "dserouter"
-                || low.hasPrefix("dse-") || low.hasPrefix("dse ") || low.hasPrefix("dse_") || low.hasPrefix("dse/") {
-                return ("dse-rsi", "DSE-RSI")
-            }
-            if tok == "splicekv" || tok == "splice" || tok == "splic" {
-                return ("splicekv", "SpliceKV")
-            }
-            if tok == "diagrtl" || tok == "diag" {
-                return ("diagrtl", "DiagRTL")
-            }
-            if tok == "vibedeck" || tok == "vibe" {
-                return ("vibedeck", "VibeDeck")
-            }
-        }
-        let genericRaw = Set(["", "xixilys", "wsl", "remote", "localhost", "mac", "其他", "other", "general"])
-        if let hint, !hint.isEmpty, genericRaw.contains(strippedRaw.lowercased()) {
-            let lowHint = hint.lowercased()
-            if lowHint.contains("dse-tmp") || lowHint.contains("dse_harness") || lowHint.contains("dse-rsi") || lowHint.contains("/dse/") {
-                return ("dse-rsi", "DSE-RSI")
-            }
-            if lowHint.contains("splicekv") || lowHint.contains("splice-tmp") || lowHint.contains("skv-") {
-                return ("splicekv", "SpliceKV")
-            }
-            if lowHint.contains("diagrtl") || lowHint.contains("diagrtl-tmp") {
-                return ("diagrtl", "DiagRTL")
-            }
-            if lowHint.contains("vibedeck") {
-                return ("vibedeck", "VibeDeck")
-            }
-        }
-        if !strippedRaw.isEmpty {
-            return (strippedRaw.lowercased(), strippedRaw)
-        }
-        if let r = repo?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty, r != "." {
-            let sr = stripProjectPrefix(r)
-            return (sr.lowercased(), sr)
-        }
-        return ("", "")
+    private static func canonicalProjectInfo(_ raw: String, repo: String? = nil, hint: String? = nil, cwd: String? = nil) -> (key: String, name: String) {
+        ProjectRegistry.shared.resolve(raw, repo: repo, hint: hint, cwd: cwd, stripPrefix: stripProjectPrefix)
     }
 
-    static func canonicalProjectKey(_ raw: String, repo: String? = nil, hint: String? = nil) -> String {
-        canonicalProjectInfo(raw, repo: repo, hint: hint).key
+    static func canonicalProjectKey(_ raw: String, repo: String? = nil, hint: String? = nil, cwd: String? = nil) -> String {
+        canonicalProjectInfo(raw, repo: repo, hint: hint, cwd: cwd).key
     }
 
-    static func canonicalProjectName(_ raw: String, repo: String? = nil, hint: String? = nil) -> String {
-        canonicalProjectInfo(raw, repo: repo, hint: hint).name
+    static func canonicalProjectName(_ raw: String, repo: String? = nil, hint: String? = nil, cwd: String? = nil) -> String {
+        canonicalProjectInfo(raw, repo: repo, hint: hint, cwd: cwd).name
     }
 
     static func isResidentBotProject(_ raw: String) -> Bool {
-        let stripped = stripProjectPrefix(raw).trimmingCharacters(in: .whitespacesAndNewlines)
-        let compact = compactProjectToken(stripped)
-        let fullCompact = compactProjectToken(raw)
-        let botTokens: Set<String> = [
-            "orca机器人", "常驻助手", "xixi", "小雪", "hajimi", "哈吉米",
-            "其他", "other", "general", "wsl其他", "bot", "bots", "orca", "xixilys", "wsl"
-        ]
-        return botTokens.contains(compact) || botTokens.contains(fullCompact)
+        ProjectRegistry.shared.isResidentBot(raw, stripPrefix: stripProjectPrefix)
     }
 
-    private static func agentPhaseText(lastMessage: String?, termTitle: String?, agentTitle: String?, projectName: String) -> String {
+    private static let trailingDurationRegex = try? NSRegularExpression(pattern: #"\s*\(\s*((?:\d+\s*[hms])+(?:\s*\d+\s*[hms])*|刚刚)\s*\)\s*$"#)
+
+    static func friendlySubprocessPhase(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return L("后台任务运行中", "Background task running") }
+        var body = trimmed
+        var duration = ""
+        if let regex = trailingDurationRegex,
+           let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)),
+           let durRange = Range(match.range(at: 1), in: trimmed),
+           let fullRange = Range(match.range(at: 0), in: trimmed) {
+            duration = " (" + String(trimmed[durRange]).trimmingCharacters(in: .whitespacesAndNewlines) + ")"
+            body = String(trimmed[..<fullRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let low = body.lowercased()
+        let summary: String
+        if low.contains("pytest") || low.contains("unittest") || low.contains("vitest")
+            || low.contains("jest") || low.contains("cargo test") || low.contains("go test") {
+            summary = L("正在运行自动化测试", "Running automated tests")
+        } else if low.contains("verilator") || low.contains("swiftc") || low.contains("build.sh")
+            || low.contains("cmake") || low.contains("ninja") || low.contains("cargo build")
+            || low.hasPrefix("make ") || low == "make" || low.contains("gcc") || low.contains("clang") {
+            summary = L("正在编译构建", "Compiling and building")
+        } else if low.hasPrefix("git ") || low.contains("/git ") {
+            summary = L("正在执行代码版本操作", "Running git operation")
+        } else if low.contains("codex") || low.contains("claude") || low.contains("dsh")
+            || low.contains("agy") || low.contains("opencode") {
+            summary = L("后台代理子进程运行中", "Agent subprocess running")
+        } else if low.contains("python") || low.hasPrefix("uv ") || low.contains("/uv ")
+            || low.contains("node") || low.contains("ruby") || low.hasPrefix("bash ")
+            || low.hasPrefix("sh ") || low.hasPrefix("zsh ") {
+            summary = L("正在运行后台脚本", "Running background script")
+        } else {
+            summary = L("后台任务运行中", "Background task running")
+        }
+        return summary + duration
+    }
+
+    static func isRawUserQuestion(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return false }
+        if s.hasPrefix("正在") { return false }
+        if s.hasPrefix(">") || s.hasPrefix("❯") || s.hasPrefix("➜") { return true }
+        if s.contains("？") || s.contains("?") { return true }
+        for marker in ["为什么", "吗", "呀", "喵", "没有", "意义是什么", "怎么回事", "不用管"] {
+            if s.contains(marker) { return true }
+        }
+        for prefix in ["你", "我", "帮我", "这个是", "那这个", "请帮我"] {
+            if s.hasPrefix(prefix) { return true }
+        }
+        return false
+    }
+
+    static func agentPhaseText(
+        lastMessage: String?,
+        toolName: String? = nil,
+        toolInput: String? = nil,
+        workingMode: String? = nil,
+        termPreview: String? = nil,
+        termTitle: String?,
+        agentTitle: String?,
+        projectName: String
+    ) -> String {
+        if workingMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "monitoring" {
+            return L("正在盯后台任务，等待阶段结果", "Monitoring background tasks")
+        }
+        if let rawTool = toolName?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTool.isEmpty {
+            let tool = rawTool.lowercased()
+            let input = (toolInput ?? "").lowercased()
+            switch tool {
+            case "run_command", "bash", "shell", "exec_command":
+                if input.contains("pytest") || input.contains("--selftest") {
+                    return L("正在运行测试核验", "Running verification tests")
+                }
+                if input.contains("build.sh") || input.contains("swiftc") {
+                    return L("正在编译构建", "Building project")
+                }
+                return L("正在执行命令与状态检查", "Running shell commands")
+            case "edit_file", "write_file", "edit", "write", "replace_file_content", "multi_replace_file_content":
+                return L("正在修改代码与配置", "Editing code and config")
+            case "read_file", "read", "grep", "glob", "list_dir", "find_by_name", "grep_search":
+                return L("正在查阅代码与日志", "Reading code and logs")
+            case "invoke_subagent", "agent", "run_workflow", "swarm":
+                return L("正在调度子代理并行推进", "Coordinating subagents")
+            case "search_web", "websearch", "read_url_content":
+                return L("正在检索外部资料", "Searching web references")
+            default:
+                return L("正在调用工具处理任务", "Running tool action")
+            }
+        }
         let msg = compactText(lastMessage, limit: 120)
-        if !msg.isEmpty { return msg }
-        let shells: Set<String> = ["zsh", "-zsh", "bash", "-bash", "sh", "-sh", "fish", "login", "tmux"]
+        if !msg.isEmpty && !isRawUserQuestion(msg) { return msg }
+
+        if let preview = termPreview, !preview.isEmpty {
+            let lines = preview
+                .replacingOccurrences(of: "\r", with: "\n")
+                .split(separator: "\n", omittingEmptySubsequences: true)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            for line in lines.reversed() {
+                if line.count < 6 { continue }
+                if line.hasPrefix(">") || line.hasPrefix("#") || line.hasPrefix("$") { continue }
+                if ["➜", "❯", "┃", "─", "━", "▸", "$(", "http://", "https://", "```"].contains(where: { line.contains($0) }) { continue }
+                if ["/Users/", "/Volumes/", "/home/", "/mnt/"].contains(where: { line.contains($0) }) { continue }
+                let cleanedLine = line.hasPrefix("• ") ? String(line.dropFirst(2)) : (line.hasPrefix("- ") ? String(line.dropFirst(2)) : line)
+                let clean = compactText(cleanedLine, limit: 80)
+                if clean.count >= 6, !isRawUserQuestion(clean) {
+                    return clean
+                }
+            }
+        }
+
+        let shells: Set<String> = ["zsh", "-zsh", "bash", "-bash", "sh", "-sh", "fish", "login", "tmux", "agy", "claude", "codex"]
         if let t = termTitle {
             let clean = compactText(t, limit: 120)
             let low = clean.lowercased()
-            let isGenericTerminal = low == "terminal" || low.hasPrefix("terminal ")
-            if !clean.isEmpty, !shells.contains(low), !isGenericTerminal, clean != projectName {
+            let isGenericTerminal = low == "terminal" || low.hasPrefix("terminal ") || low.hasPrefix("..")
+            if !clean.isEmpty, !shells.contains(low), !isGenericTerminal, clean != projectName, !isRawUserQuestion(clean) {
                 return clean
             }
         }
         if let a = agentTitle {
             let clean = compactText(a, limit: 120)
-            if !clean.isEmpty, clean != projectName, canonicalProjectName(clean) != projectName {
+            let low = clean.lowercased()
+            if !clean.isEmpty, !shells.contains(low), clean != projectName, canonicalProjectName(clean) != projectName, !isRawUserQuestion(clean) {
                 return clean
             }
         }
-        return ""
+        return L("正在推进当前会话任务", "Working on active session")
     }
 
     static func parseSnapshot(
@@ -1388,6 +1474,10 @@ final class OrcaMonitor: ObservableObject {
             var activityStatus: String?
             var title: String?
             var prompt: String?
+            var toolName: String?
+            var toolInput: String?
+            var workingMode: String?
+            var lastMessage: String?
         }
         var wtMetaByKey: [String: WTAgentMeta] = [:]
         for wt in rawWorktrees {
@@ -1403,7 +1493,11 @@ final class OrcaMonitor: ObservableObject {
                     hasRunningChild: hasChild,
                     activityStatus: actStatus,
                     title: wa["taskTitle"] as? String,
-                    prompt: wa["prompt"] as? String
+                    prompt: wa["prompt"] as? String,
+                    toolName: wa["toolName"] as? String,
+                    toolInput: wa["toolInput"] as? String,
+                    workingMode: wa["workingMode"] as? String,
+                    lastMessage: wa["lastAssistantMessage"] as? String
                 )
                 if let pk = wa["paneKey"] as? String, !pk.isEmpty { wtMetaByKey[pk] = meta }
                 if let sid = wa["orcaSessionId"] as? String, !sid.isEmpty { wtMetaByKey[sid] = meta }
@@ -1431,7 +1525,7 @@ final class OrcaMonitor: ObservableObject {
                 let wtTitle = meta?.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let wtPrompt = meta?.prompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let title = !wtTitle.isEmpty ? wtTitle : ((!wtPrompt.isEmpty && (rawTitle.isEmpty || rawTitle == workspace)) ? wtPrompt : rawTitle)
-                let lastMsg = row["lastAssistantMessage"] as? String
+                let lastMsg = (row["lastAssistantMessage"] as? String) ?? meta?.lastMessage
                 let updatedAt = normalizeEpoch(row["updatedAt"]) ?? now
 
                 let item = OrcaAgentItem(
@@ -1444,7 +1538,10 @@ final class OrcaMonitor: ObservableObject {
                     paneKey: paneKey,
                     title: title,
                     lastAssistantMessage: lastMsg,
-                    updatedAt: updatedAt
+                    updatedAt: updatedAt,
+                    toolName: meta?.toolName,
+                    toolInput: meta?.toolInput,
+                    workingMode: meta?.workingMode
                 )
                 agents.append(item)
                 if runningStates.contains(state) {
@@ -2393,7 +2490,8 @@ final class OrcaMonitor: ObservableObject {
             }
             let term = termByPane[agent.paneKey]
             let tailLines = (term?.preview ?? "").split(separator: "\n", omittingEmptySubsequences: true).suffix(5).joined(separator: "\n")
-            let projName = Self.canonicalProjectName(agent.workspace, repo: agent.repo)
+            let termCwd = (term?.worktreePath.isEmpty == false) ? term?.worktreePath : nil
+            let projName = Self.canonicalProjectName(agent.workspace, repo: agent.repo, cwd: termCwd)
             let cleanTitle = agent.title.isEmpty ? (agent.repo.isEmpty ? projName : agent.repo) : agent.title
             tasks.append(MonitoredTask(
                 id: "orca-mac:\(agent.id)",
@@ -2404,7 +2502,16 @@ final class OrcaMonitor: ObservableObject {
                 project: projName.isEmpty ? agent.workspace : projName,
                 title: cleanTitle,
                 agentOrModel: agent.agentType,
-                phaseText: Self.agentPhaseText(lastMessage: agent.lastAssistantMessage, termTitle: term?.title, agentTitle: agent.title, projectName: projName),
+                phaseText: Self.agentPhaseText(
+                    lastMessage: agent.lastAssistantMessage,
+                    toolName: agent.toolName,
+                    toolInput: agent.toolInput,
+                    workingMode: agent.workingMode,
+                    termPreview: term?.preview,
+                    termTitle: term?.title,
+                    agentTitle: agent.title,
+                    projectName: projName
+                ),
                 logTail: tailLines,
                 startedAt: nil,
                 lastActivityAt: term?.lastOutputAt ?? agent.updatedAt,
@@ -2441,7 +2548,16 @@ final class OrcaMonitor: ObservableObject {
                     project: wslProj.isEmpty ? agent.workspace : wslProj,
                     title: agent.title.isEmpty ? agent.repo : agent.title,
                     agentOrModel: agent.agentType,
-                    phaseText: Self.agentPhaseText(lastMessage: agent.lastAssistantMessage, termTitle: nil, agentTitle: agent.title, projectName: wslProj),
+                    phaseText: Self.agentPhaseText(
+                        lastMessage: agent.lastAssistantMessage,
+                        toolName: agent.toolName,
+                        toolInput: agent.toolInput,
+                        workingMode: agent.workingMode,
+                        termPreview: nil,
+                        termTitle: nil,
+                        agentTitle: agent.title,
+                        projectName: wslProj
+                    ),
                     logTail: "",
                     startedAt: nil,
                     lastActivityAt: agent.updatedAt,
@@ -2472,7 +2588,7 @@ final class OrcaMonitor: ObservableObject {
                 let modelStr = [item.agent, item.model, item.effort].filter { !$0.isEmpty }.joined(separator: " · ")
                 let phase: String = {
                     if !item.childStep.isEmpty {
-                        return L("子进程: ", "child: ") + item.childStep
+                        return Self.friendlySubprocessPhase(item.childStep)
                     }
                     if let lastLine = item.logTail.split(separator: "\n").last {
                         return compactText(String(lastLine), limit: 90)
@@ -2482,7 +2598,7 @@ final class OrcaMonitor: ObservableObject {
                         : L("等待首段输出", "Awaiting output")
                 }()
                 let hintStr = [item.cwd, item.childStep, item.command].joined(separator: " ")
-                let projName = Self.canonicalProjectName(item.project.isEmpty ? hLabel : item.project, hint: hintStr)
+                let projName = Self.canonicalProjectName(item.project.isEmpty ? hLabel : item.project, hint: hintStr, cwd: item.cwd)
                 tasks.append(MonitoredTask(
                     id: "ssh:\(host):\(item.id)",
                     host: tHost,
@@ -2713,11 +2829,32 @@ final class OrcaMonitor: ObservableObject {
             case .unread, .botAlert: return 2
             }
         }
+        var remoteStatuses: [AgentStatusItem] = []
+        var remoteProjects: [AgentProjectSummary] = []
+        for host in remoteProbes.keys.sorted() {
+            guard let probe = remoteProbes[host] else { continue }
+            let tHost: TaskHost = host.lowercased() == "wsl" ? .wsl : .remote
+            if let sData = probe.agentStatusesJSON {
+                remoteStatuses.append(contentsOf: Self.parseAgentStatuses(
+                    data: sData, now: now, hostOverride: tHost, checkLocalPID: false
+                ))
+            }
+            if let pData = probe.agentProjectsJSON {
+                remoteProjects.append(contentsOf: Self.parseAgentProjects(
+                    data: pData, now: now, hostOverride: tHost, checkLocalPID: false
+                ))
+            }
+        }
         snap.running.sort { $0.updatedAt > $1.updatedAt }
         snap.pending = snap.pending.sorted { a, b in
             let ra = pendingRank(a.kind), rb = pendingRank(b.kind)
             if ra != rb { return ra < rb }
             return a.updatedAt > b.updatedAt
+        }
+        if !remoteStatuses.isEmpty || !remoteProjects.isEmpty {
+            return Self.withBotAlertsAndStatuses(
+                snap, alerts: [], statuses: remoteStatuses, projectSummaries: remoteProjects, now: now
+            )
         }
         return snap
     }
@@ -2812,7 +2949,7 @@ final class OrcaMonitor: ObservableObject {
 
         let now = Date().timeIntervalSince1970
         let remoteMs = Int((DispatchTime.now().uptimeNanoseconds - tRemoteStart) / 1_000_000)
-        return mergeSnapshot(
+        let merged = mergeSnapshot(
             localAgentsJSON: localAgents,
             localWorktreesJSON: localWorktrees,
             localInboxJSON: localInbox,
@@ -2835,6 +2972,16 @@ final class OrcaMonitor: ObservableObject {
             dismissed: [:],
             now: now
         )
+        let localAlerts = Self.parseBotAlerts(
+            alertsData: try? Data(contentsOf: Self.botAlertsURL),
+            ackData: try? Data(contentsOf: Self.botAlertsAckURL),
+            now: now
+        )
+        let localStatuses = Self.parseAgentStatuses(data: try? Data(contentsOf: Self.botStatusURL), now: now)
+        let localProjects = Self.parseAgentProjects(data: try? Data(contentsOf: Self.botProjectsURL), now: now)
+        return withBotAlertsAndStatuses(
+            merged, alerts: localAlerts, statuses: localStatuses, projectSummaries: localProjects, now: now
+        )
     }
 }
 
@@ -2856,6 +3003,7 @@ extension OrcaMonitor {
     static var botAlertsURL: URL { botSharedDirectory.appendingPathComponent("hud-alerts.json") }
     static var botAlertsAckURL: URL { botSharedDirectory.appendingPathComponent("hud-alerts-ack.json") }
     static var botStatusURL: URL { botSharedDirectory.appendingPathComponent("hud-status.json") }
+    static var botProjectsURL: URL { botSharedDirectory.appendingPathComponent("hud-projects.json") }
 
     /// Unacked, unexpired bot alerts as pending items, urgent first then newest first, at most `maxBotAlerts`.
     static func parseBotAlerts(alertsData: Data?, ackData: Data?, now: TimeInterval) -> [OrcaPendingItem] {
@@ -2979,6 +3127,8 @@ extension OrcaMonitor {
     static func parseAgentStatuses(
         data: Data?,
         now: TimeInterval,
+        hostOverride: TaskHost? = nil,
+        checkLocalPID: Bool = true,
         isPIDAlive: (Int) -> Bool = { pid in pid > 0 && (kill(pid_t(pid), 0) == 0 || errno == EPERM) }
     ) -> [AgentStatusItem] {
         guard let data,
@@ -2999,9 +3149,10 @@ extension OrcaMonitor {
             let expires = num(raw, "expires_at")
             if let expires, expires <= now { continue }
             let hostStr = (str(raw, "host") ?? "mac").lowercased()
-            let host: TaskHost = hostStr == "wsl" ? .wsl : (hostStr == "remote" ? .remote : .mac)
+            let parsedHost: TaskHost = hostStr == "wsl" ? .wsl : (hostStr == "remote" ? .remote : .mac)
+            let host: TaskHost = hostOverride ?? parsedHost
             let pid = (raw["pid"] as? NSNumber).flatMap { CFGetTypeID($0) != CFBooleanGetTypeID() ? $0.intValue : nil }
-            if host == .mac, let pid, pid > 0, !isPIDAlive(pid) { continue }
+            if checkLocalPID, host == .mac, let pid, pid > 0, !isPIDAlive(pid) { continue }
             seen.insert(id)
             let stRaw = (str(raw, "state") ?? "running").lowercased()
             let state: TaskStatus = {
@@ -3014,9 +3165,10 @@ extension OrcaMonitor {
                 }
             }()
             let t = raw["target"] as? [String: Any] ?? [:]
+            let cwd = str(raw, "cwd") ?? str(t, "cwd")
             out.append(AgentStatusItem(
                 id: id,
-                project: Self.canonicalProjectName(str(raw, "project") ?? "General"),
+                project: Self.canonicalProjectName(str(raw, "project") ?? "General", cwd: checkLocalPID ? cwd : nil),
                 lane: str(raw, "lane") ?? "main",
                 state: state,
                 summary: str(raw, "summary") ?? "",
@@ -3026,7 +3178,73 @@ extension OrcaMonitor {
                 host: host,
                 pid: pid,
                 filePath: str(raw, "file_path") ?? str(t, "file_path"),
-                cwd: str(raw, "cwd") ?? str(t, "cwd"),
+                cwd: cwd,
+                terminalHandle: str(t, "terminal_handle"),
+                paneKey: str(t, "pane_key"),
+                worktreeId: str(t, "worktree_id"),
+                environment: str(t, "environment"),
+                updatedAt: num(raw, "updated_at") ?? now,
+                expiresAt: expires
+            ))
+        }
+        return out.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    static func parseAgentProjects(
+        data: Data?,
+        now: TimeInterval,
+        hostOverride: TaskHost? = nil,
+        checkLocalPID: Bool = true,
+        isPIDAlive: (Int) -> Bool = { pid in pid > 0 && (kill(pid_t(pid), 0) == 0 || errno == EPERM) }
+    ) -> [AgentProjectSummary] {
+        guard let data,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawItems = root["items"] as? [[String: Any]] else { return [] }
+        func str(_ d: [String: Any], _ k: String) -> String? {
+            if let s = d[k] as? String { return s.isEmpty ? nil : s }
+            return nil
+        }
+        func num(_ d: [String: Any], _ k: String) -> TimeInterval? {
+            guard let n = d[k] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite else { return nil }
+            return n.doubleValue
+        }
+        var out: [AgentProjectSummary] = []
+        var seen = Set<String>()
+        for raw in rawItems {
+            guard let id = str(raw, "id"), !seen.contains(id) else { continue }
+            let expires = num(raw, "expires_at")
+            if let expires, expires <= now { continue }
+            let hostStr = (str(raw, "host") ?? "mac").lowercased()
+            let parsedHost: TaskHost = hostStr == "wsl" ? .wsl : (hostStr == "remote" ? .remote : .mac)
+            let host: TaskHost = hostOverride ?? parsedHost
+            let pid = (raw["pid"] as? NSNumber).flatMap { CFGetTypeID($0) != CFBooleanGetTypeID() ? $0.intValue : nil }
+            if checkLocalPID, host == .mac, let pid, pid > 0, !isPIDAlive(pid) { continue }
+            seen.insert(id)
+            let stKind = (str(raw, "status") ?? "active").lowercased()
+            let mappedStatus: TaskStatus = {
+                switch stKind {
+                case "blocked": return .blocked
+                case "waiting", "paused", "idle": return .waiting
+                default: return .running
+                }
+            }()
+            let t = raw["target"] as? [String: Any] ?? [:]
+            let cwd = str(raw, "cwd") ?? str(t, "cwd")
+            let rawProject = str(raw, "project") ?? id
+            out.append(AgentProjectSummary(
+                id: id,
+                project: Self.canonicalProjectName(rawProject, cwd: checkLocalPID ? cwd : nil),
+                status: mappedStatus,
+                statusKind: stKind,
+                doing: str(raw, "doing") ?? "",
+                result: str(raw, "result") ?? "",
+                blocker: str(raw, "blocker") ?? "",
+                nextStep: str(raw, "next") ?? "",
+                source: str(raw, "source") ?? "Agent",
+                host: host,
+                pid: pid,
+                filePath: str(raw, "file_path") ?? str(t, "file_path"),
+                cwd: cwd,
                 terminalHandle: str(t, "terminal_handle"),
                 paneKey: str(t, "pane_key"),
                 worktreeId: str(t, "worktree_id"),
@@ -3067,17 +3285,24 @@ extension OrcaMonitor {
         _ snap: OrcaSnapshot,
         alerts: [OrcaPendingItem],
         statuses: [AgentStatusItem],
+        projectSummaries: [AgentProjectSummary] = [],
         now: TimeInterval
     ) -> OrcaSnapshot {
         let liveAlerts = alerts.filter { ($0.botAlert?.expiresAt ?? .infinity) > now }
         let liveStatuses = statuses.filter { ($0.expiresAt ?? .infinity) > now }
-        guard !liveAlerts.isEmpty || !liveStatuses.isEmpty else { return snap }
+        let liveProjects = projectSummaries.filter { ($0.expiresAt ?? .infinity) > now }
+        guard !liveAlerts.isEmpty || !liveStatuses.isEmpty || !liveProjects.isEmpty else { return snap }
         var out = snap
         if !liveAlerts.isEmpty {
             out.pending = liveAlerts.filter(\.isUrgentBotAlert) + snap.pending + liveAlerts.filter { !$0.isUrgentBotAlert }
         }
         if !liveStatuses.isEmpty {
-            out.agentStatuses = liveStatuses
+            var mergedStatusesByID: [String: AgentStatusItem] = [:]
+            for s in out.agentStatuses + liveStatuses {
+                if let prev = mergedStatusesByID[s.id], prev.updatedAt >= s.updatedAt { continue }
+                mergedStatusesByID[s.id] = s
+            }
+            out.agentStatuses = mergedStatusesByID.values.sorted { $0.updatedAt > $1.updatedAt }
             var activeTasks: [MonitoredTask] = []
             var recentDone: [MonitoredTask] = []
             for st in liveStatuses {
@@ -3088,6 +3313,7 @@ extension OrcaMonitor {
                     let stLane = st.lane.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                     let stStem = Self.jobStem(st.lane).lowercased()
                     if let idx = out.tasks.firstIndex(where: { t in
+                        if t.id == "report:\(st.id)" { return true }
                         guard t.status == .running || t.status == .blocked else { return false }
                         if let spid = st.pid, let tpid = t.pid, spid == tpid { return true }
                         guard !stKey.isEmpty, Self.canonicalProjectKey(t.project) == stKey, !stLane.isEmpty else { return false }
@@ -3103,8 +3329,9 @@ extension OrcaMonitor {
                         continue
                     }
                 }
+                let reportID = "report:\(st.id)"
                 let mt = MonitoredTask(
-                    id: "report:\(st.id)",
+                    id: reportID,
                     host: st.host,
                     hostLabel: st.host == .wsl ? "WSL" : "Mac",
                     source: .agentReport,
@@ -3127,13 +3354,25 @@ extension OrcaMonitor {
                     commandPreview: nil
                 )
                 if st.state == .done {
-                    recentDone.append(mt)
+                    if !out.recentTasks.contains(where: { $0.id == reportID }) {
+                        recentDone.append(mt)
+                    }
                 } else {
                     activeTasks.append(mt)
                 }
             }
             out.tasks = activeTasks + out.tasks
             out.recentTasks = Array((recentDone + out.recentTasks).prefix(12))
+        }
+        if !liveProjects.isEmpty {
+            var mergedByProjKey: [String: AgentProjectSummary] = [:]
+            for p in out.agentProjects + liveProjects {
+                let k = Self.canonicalProjectKey(p.project)
+                let dedupKey = k.isEmpty ? p.id : k
+                if let prev = mergedByProjKey[dedupKey], prev.updatedAt >= p.updatedAt { continue }
+                mergedByProjKey[dedupKey] = p
+            }
+            out.agentProjects = mergedByProjKey.values.sorted { $0.updatedAt > $1.updatedAt }
         }
         return out
     }
@@ -3190,13 +3429,33 @@ extension OrcaMonitor {
         return parsed
     }
 
-    /// Distributed-notification path: re-read hud-alerts.json & hud-status.json now and republish without waiting for the next poll.
+    fileprivate func currentAgentProjects(now: TimeInterval, force: Bool = false) -> [AgentProjectSummary] {
+        let pm = Self.mtime(Self.botProjectsURL)
+        stateLock.lock()
+        let stale = force || pm != agentProjectMtime
+        let cached = agentProjectItems
+        agentProjectParseSeq &+= stale ? 1 : 0
+        let mySeq = agentProjectParseSeq
+        stateLock.unlock()
+        guard stale else { return cached }
+        let parsed = Self.parseAgentProjects(data: try? Data(contentsOf: Self.botProjectsURL), now: now)
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard mySeq > agentProjectAppliedParseSeq else { return agentProjectItems }
+        agentProjectAppliedParseSeq = mySeq
+        agentProjectItems = parsed
+        agentProjectMtime = pm
+        return parsed
+    }
+
+    /// Distributed-notification path: re-read hud-alerts.json, hud-status.json & hud-projects.json now and republish without waiting for the next poll.
     func reloadBotAlertsNow() {
         queue.async { [weak self] in
             guard let self else { return }
             let now = Date().timeIntervalSince1970
             _ = self.currentBotAlerts(now: now, force: true)
             _ = self.currentAgentStatuses(now: now, force: true)
+            _ = self.currentAgentProjects(now: now, force: true)
             self.publishMergedSnapshotForAlerts()
         }
     }

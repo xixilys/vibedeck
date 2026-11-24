@@ -1915,6 +1915,18 @@ public final class UsageHistory {
             return
         }
         Self.setDSHBalance(result.balance)
+        let ledgerDays = Set(result.records.values.map { Self.dayKey(timestamp: $0.timestamp) })
+        let excludedDays = openCodeDays.union(ledgerDays)
+        let sessionSince = Date().timeIntervalSince1970 - 7 * 86_400
+        let sessionKey = "\(home)/.dsh/sessions"
+        var sState = cache.files[sessionKey] ?? FileState(source: "DSH")
+        let recentCutoff = max(sState.frozenBefore ?? 0, sessionSince)
+        let sessionRecs = DSHUsage.sessionRecords(home: home, excludedDays: excludedDays, since: recentCutoff)
+        if !sessionRecs.isEmpty || sState.records != sessionRecs {
+            sState.source = "DSH"
+            sState.records = sessionRecs
+            updateFile(sessionKey, sState)
+        }
         guard !result.records.isEmpty else {
             lastDSHProbe = (ledger: ledgerProbe, openCodeDays: openCodeDays, frozenBefore: frozenBefore)
             return

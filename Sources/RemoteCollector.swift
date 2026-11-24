@@ -13,7 +13,8 @@ enum RemoteCollector {
     /// UI reads only cached labels; discovery never starts a subprocess on the caller's thread.
     static func displayName(for target: String) -> String {
         discoveryLock.lock(); defer { discoveryLock.unlock() }
-        return discovered.first { $0.target == target }?.label ?? target
+        if let hit = discovered.first(where: { $0.target == target })?.label { return hit }
+        return target.lowercased() == "wsl" ? "WSL" : target
     }
 
     static func parseHerdrMachines(_ text: String) -> [(target: String, label: String)]? {
@@ -549,7 +550,7 @@ enum RemoteCollector {
             case .unknown:
                 guard row.account == nil, row.method == nil, row.basis == .statusUnavailable else { return nil }
             case .loggedIn:
-                let methods = row.tool == "Codex" ? ["chatgpt", "apiKey"] : ["claudeAi", "apiKey", "external"]
+                let methods = row.tool == "Codex" ? ["chatgpt", "apiKey"] : ["claudeAi", "apiKey", "external", "token"]
                 if let method = row.method {
                     guard methods.contains(method) else { return nil }
                     if row.account == nil {
@@ -587,6 +588,9 @@ enum RemoteCollector {
         let newMethod: [String: Any] = ["device_id": "old", "tool": "Claude", "state": "loggedIn", "sampled_at": 100, "basis": "identityUnavailable"]
         let unbound = parseAccountPresence([newMethod], host: "wsl")![0]
         precondition(unbound.state == .loggedIn && unbound.method == nil && unbound.account == nil && !unbound.isIdentifiedLogin)
+        let proxyToken: [String: Any] = ["device_id": "old", "tool": "Claude", "state": "loggedIn", "sampled_at": 100, "basis": "identityUnavailable", "method": "token"]
+        let parsedToken = parseAccountPresence([proxyToken], host: "wsl")![0]
+        precondition(parsedToken.state == .loggedIn && parsedToken.method == "token" && parsedToken.account == nil)
         for (key, value) in [("account", ["provider": "anthropic", "accountID": "stale-id"] as Any),
                              ("basis", "cliStatus"), ("basis", "profileMismatch"), ("basis", "statusUnavailable"),
                              ("method", "future-method"), ("tool", "Codex")] {
@@ -665,6 +669,8 @@ enum RemoteCollector {
         /// Raw `lanes` (processes grouped by work directory) and sched `active_runs`, forwarded as-is to the lane board.
         var lanesJSON: Data? = nil
         var schedRunsJSON: Data? = nil
+        var agentStatusesJSON: Data? = nil
+        var agentProjectsJSON: Data? = nil
         var laneCount: Int = 0
         var laneProcCount: Int = 0
     }
@@ -789,6 +795,8 @@ enum RemoteCollector {
 
         let rawLanes = (tasksPayload["lanes"] as? [[String: Any]]) ?? []
         let rawRuns = (rawSched["active_runs"] as? [[String: Any]]) ?? []
+        let rawStatuses = (tasksPayload["agent_statuses"] as? [[String: Any]]) ?? []
+        let rawProjects = (tasksPayload["agent_projects"] as? [[String: Any]]) ?? []
         return RemoteTaskProbe(
             host: host,
             sampledAt: sampledAt,
@@ -799,6 +807,8 @@ enum RemoteCollector {
             sched: sched,
             lanesJSON: try? JSONSerialization.data(withJSONObject: rawLanes),
             schedRunsJSON: try? JSONSerialization.data(withJSONObject: rawRuns),
+            agentStatusesJSON: rawStatuses.isEmpty ? nil : (try? JSONSerialization.data(withJSONObject: ["items": rawStatuses])),
+            agentProjectsJSON: rawProjects.isEmpty ? nil : (try? JSONSerialization.data(withJSONObject: ["items": rawProjects])),
             laneCount: rawLanes.count,
             laneProcCount: rawLanes.reduce(0) { $0 + ((($1["proc_count"] as? NSNumber)?.intValue) ?? 0) }
         )
@@ -806,13 +816,14 @@ enum RemoteCollector {
 
     static func remoteTasksCollectorSelfTest() {
         let validWire = """
-        {"__tasks__":{"sampled_at":1795418800,"host_vitals":{"mem_total_gb":47.0,"mem_free_gb":39.1,"root_disk_free_gb":66.3,"scratch_disk_free_gb":30.6,"load_1m":16.4},"tasks":[{"id":"agydisp:abc","kind":"agydisp","agent":"claude","model":"claude-opus-5-5","effort":"high","project":"dse-harness/eval-int","title":"claude · dse-harness/eval-int","cwd":"/home/xixilys/orca/workspaces/dse-harness/eval-int","status":"running","started_at":1795418600,"last_output_at":1795418780,"pid":66113,"rss_mb":420.5,"out_bytes":1024,"child_step":"pytest tests/unit (1m10s)","log_path":"/mnt/wsl/wsl-scratch/dse-tmp/agydisp/abc.out","log_tail":"2 passed","command":"claude -p"}],"recent_tasks":[{"id":"agydisp:old","kind":"agydisp","agent":"codex","model":"gpt-6.2-sol","effort":"","project":"dse-harness","title":"codex · dse-harness (rc=1)","cwd":"","status":"failed","started_at":1795418000,"last_output_at":1795418120,"out_bytes":50,"child_step":"耗时 2m00s · rc=1","log_tail":"FAIL","command":"old.sh","exit_code":1}],"sched":{"present":true,"hub_alive":true,"state_age_s":12,"budget_text":"¥4.0/50 peak","resources":{"cores_free":15.5},"active_runs":[{"id":"sched:r1","kind":"sched","agent":"codex","model":"gpt-6.2-astra","effort":"high","project":"dse-be","title":"BE · s1","cwd":"","status":"running","started_at":1795418700,"last_output_at":1795418700,"out_bytes":0,"child_step":"dev","log_tail":"","command":"gpt-6.2-astra"}],"recent_runs":[],"open_asks":[{"id":"ask-1","project":"dse-be","line":"BE","category":"goal_change","question":"Need decision"}],"warnings":["dse-be quota_gate[snapshot]: stale"]}}}
+        {"__tasks__":{"sampled_at":1795418800,"host_vitals":{"mem_total_gb":47.0,"mem_free_gb":39.1,"root_disk_free_gb":66.3,"scratch_disk_free_gb":30.6,"load_1m":16.4},"tasks":[{"id":"agydisp:abc","kind":"agydisp","agent":"claude","model":"claude-opus-5-5","effort":"high","project":"dse-harness/eval-int","title":"claude · dse-harness/eval-int","cwd":"/home/xixilys/orca/workspaces/dse-harness/eval-int","status":"running","started_at":1795418600,"last_output_at":1795418780,"pid":66113,"rss_mb":420.5,"out_bytes":1024,"child_step":"pytest tests/unit (1m10s)","log_path":"/mnt/wsl/wsl-scratch/dse-tmp/agydisp/abc.out","log_tail":"2 passed","command":"claude -p"}],"recent_tasks":[{"id":"agydisp:old","kind":"agydisp","agent":"codex","model":"gpt-6.2-sol","effort":"","project":"dse-harness","title":"codex · dse-harness (rc=1)","cwd":"","status":"failed","started_at":1795418000,"last_output_at":1795418120,"out_bytes":50,"child_step":"耗时 2m00s · rc=1","log_tail":"FAIL","command":"old.sh","exit_code":1}],"agent_statuses":[{"id":"psim:sim","project":"PhotonSim","lane":"sim","state":"running","summary":"正在仿真波形","host":"wsl","updated_at":1795418790,"expires_at":1795422390}],"agent_projects":[{"id":"photonsim","project":"PhotonSim","status":"active","doing":"正在仿真光学链路","host":"wsl","updated_at":1795418795,"expires_at":1795422395}],"sched":{"present":true,"hub_alive":true,"state_age_s":12,"budget_text":"¥4.0/50 peak","resources":{"cores_free":15.5},"active_runs":[{"id":"sched:r1","kind":"sched","agent":"codex","model":"gpt-6.2-astra","effort":"high","project":"dse-be","title":"BE · s1","cwd":"","status":"running","started_at":1795418700,"last_output_at":1795418700,"out_bytes":0,"child_step":"dev","log_tail":"","command":"gpt-6.2-astra"}],"recent_runs":[],"open_asks":[{"id":"ask-1","project":"dse-be","line":"BE","category":"goal_change","question":"Need decision"}],"warnings":["dse-be quota_gate[snapshot]: stale"]}}}
         {"__ok__":true,"count":1}
         """
         let probe = parseTasks(validWire, host: "wsl", latencyMs: 420)!
         precondition(probe.host == "wsl" && probe.latencyMs == 420)
         precondition(probe.tasks.count == 1 && probe.tasks[0].agent == "claude" && probe.tasks[0].pid == 66113)
         precondition(probe.recentTasks.count == 1 && probe.recentTasks[0].exitCode == 1)
+        precondition(probe.agentStatusesJSON != nil && probe.agentProjectsJSON != nil)
         precondition(probe.vitals.memFreeGB == 39.1 && probe.vitals.scratchDiskFreeGB == 30.6 && probe.vitals.coresFree == 15.5)
         precondition(probe.sched.present && probe.sched.hubAlive && probe.sched.stateAgeSec == 12)
         precondition(probe.sched.activeRuns.count == 1 && probe.sched.openAsks.count == 1 && probe.sched.warnings.count == 1)

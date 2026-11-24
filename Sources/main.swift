@@ -181,11 +181,7 @@ if CommandLine.arguments.contains("--debug-hud") {
             accountCards: accountCards, plans: plans, vmAccounts: vmAccounts,
             history: history, monitoredSubsRaw: monitored, currencyMode: mode, quote: quote, now: now
         )
-        let unconfirmed = AccountPresentation.latestPresence(report.accountPresence).filter {
-            if !AccountPresentation.isCurrent($0, now: now) { return true }
-            if $0.state == .unknown { return true }
-            return $0.state == .loggedIn && !$0.isIdentifiedLogin && $0.method != "apiKey" && $0.method != "external"
-        }
+        let unconfirmed = AccountPresentation.unconfirmedLogins(from: report.accountPresence, now: now)
         let grouped = NotchIssue.collectGrouped(
             orca: liveOrca, quota: quotaSummary, mainline: mbRoot, health: health,
             unconfirmedLogins: unconfirmed, pausedProjects: paused, dismissedIDs: [], now: now
@@ -235,6 +231,8 @@ if CommandLine.arguments.contains("--debug-hud") {
                 print("  \(NotchPlainText.poolDisplayName(p)): 7d=\(p.remaining7d.map(String.init) ?? "-")% 5h=\(p.remaining5h.map(String.init) ?? "-")% reset=\(p.resetText)")
             }
             print("LIVE SPEND: cost=\(quotaSummary.todayCostText) tokens=\(quotaSummary.todayTokensText) turns=\(quotaSummary.todayTurns)")
+            print("LIVE TOKEN SHARES: " + quotaSummary.todayTokenShares.map { "\($0.tool)=\($0.tokensText)" }.joined(separator: ", "))
+            print("LIVE DEVICE ROWS: " + quotaSummary.deviceRows.map { "\($0.label)=\($0.tokensText)" }.joined(separator: ", "))
 
             @MainActor func writePNG<V: View>(_ view: V, name: String) {
                 let renderer = ImageRenderer(content: view.environment(\.colorScheme, .light))
@@ -284,20 +282,23 @@ if CommandLine.arguments.contains("--debug-hud") {
                 diskFreeGB: report.diskFreeGB
             )
 
+            @MainActor func renderLiveTab(_ tab: NotchHubTab, name: String) {
+                liveState.activeTab = tab
+                let h = NotchHUDController.expandedHeight(for: liveState)
+                var p = placement
+                p.frame.size.height = h
+                p.expandedHeight = h
+                liveState.placements[1] = p
+                writePNG(NotchHUDController.makePreviewHubView(state: liveState, vitals: vitals, config: cfg), name: name)
+            }
+
             liveState.activeTab = NotchHUDController.defaultTab(decisionsCount: grouped.decisions.count, problemsCount: grouped.problems.count)
             writePNG(NotchHUDController.makePreviewCapsuleView(state: liveState, config: cfg), name: "live_capsule.png")
 
-            liveState.activeTab = .decisions
-            writePNG(NotchHUDController.makePreviewHubView(state: liveState, vitals: vitals, config: cfg), name: "live_panel_decisions.png")
-
-            liveState.activeTab = .projects
-            writePNG(NotchHUDController.makePreviewHubView(state: liveState, vitals: vitals, config: cfg), name: "live_panel_running.png")
-
-            liveState.activeTab = .issues
-            writePNG(NotchHUDController.makePreviewHubView(state: liveState, vitals: vitals, config: cfg), name: "live_panel_issues.png")
-
-            liveState.activeTab = .quotas
-            writePNG(NotchHUDController.makePreviewHubView(state: liveState, vitals: vitals, config: cfg), name: "live_panel_quotas.png")
+            renderLiveTab(.decisions, name: "live_panel_decisions.png")
+            renderLiveTab(.projects, name: "live_panel_running.png")
+            renderLiveTab(.issues, name: "live_panel_issues.png")
+            renderLiveTab(.quotas, name: "live_panel_quotas.png")
         }
         exit(0)
     }
@@ -3022,8 +3023,37 @@ if CommandLine.arguments.contains("--selftest") {
         precondition(!NotchHotkey.isValidCustom(keyCode: UInt32(kVK_ANSI_S), modifiers: UInt32(shiftKey)))
     }
 
-    // 5) Canonical project merging, stem-based alert superseding, plain-Chinese capsule & issue aggregator
-    do {
+    // 5) External project registry, stem-based alert superseding, plain-Chinese format cleanup & unified agent project interface
+    let testRegistrySnapshot = ProjectRegistry.Snapshot(
+        projects: [
+            ProjectRegistry.ProjectDefinition(
+                key: "dse-rsi", name: "DSE-RSI",
+                aliases: ["dse", "dse_harness", "dse-harness", "dse-rsi", "dse前端"],
+                prefixes: ["dse-", "be-w", "fe-w"],
+                pathHints: ["dse-tmp", "dse_harness"], anchor: nil
+            ),
+            ProjectRegistry.ProjectDefinition(
+                key: "splicekv", name: "SpliceKV",
+                aliases: ["splicekv", "splice", "splic"],
+                prefixes: ["skv-"],
+                pathHints: ["splicekv", "splice-tmp"], anchor: nil
+            ),
+            ProjectRegistry.ProjectDefinition(
+                key: "diagrtl", name: "DiagRTL",
+                aliases: ["diagrtl", "diag"],
+                prefixes: ["diagrtl-"],
+                pathHints: ["diagrtl"], anchor: nil
+            ),
+            ProjectRegistry.ProjectDefinition(
+                key: "vibedeck", name: "VibeDeck",
+                aliases: ["vibedeck", "vibe"],
+                prefixes: ["vibedeck-"],
+                pathHints: ["vibedeck"], anchor: nil
+            ),
+        ],
+        ignoredBots: Set(["Orca 机器人", "常驻助手", "xixi", "小雪"].map(ProjectRegistry.compactToken))
+    )
+    ProjectRegistry.shared.withTemporaryRegistry(testRegistrySnapshot) {
         precondition(OrcaMonitor.canonicalProjectKey("科研｜DSE RSI", repo: nil) == "dse-rsi")
         precondition(OrcaMonitor.canonicalProjectName("科研｜DSE RSI", repo: "dse_harness") == "DSE-RSI")
         precondition(OrcaMonitor.canonicalProjectName("DSE-RSI") == "DSE-RSI")
@@ -3261,6 +3291,150 @@ if CommandLine.arguments.contains("--selftest") {
         precondition(mergedReportSnap.tasks.count == 2 && mergedReportSnap.tasks[0].phaseText.contains("首轮门禁全绿通过"), "matching status must enrich existing job instead of duplicating")
         let filteredLive = NotchHUDController.liveRunningTasks(from: mergedReportSnap)
         precondition(filteredLive.count == 1 && filteredLive[0].project == "SpliceKV", "liveRunningTasks excludes resident bots")
+
+        // 5d) Generic format cleanup, friendly subprocess labels, zero-config multi-project registry, AgentProjectSummary, 1:1 count
+        let dirtyGeneric = "[报告](file:///tmp/a.md) VERDICT: NEEDS_FIX 7002f279 --fp32 rc=1 wave2-r4-dag-v2 `run_all.py` 已收敛到 1100+/1600 步；最新结果：带宽 7.0×。"
+        let cleanGeneric = NotchPlainText.plainProjectSummary(now: dirtyGeneric, result: nil, fallback: "", maxLen: 120)
+        for badTok in ["file://", "VERDICT", "NEEDS_FIX", "7002f279", "--fp32", "rc=1", "wave2", "run_all.py", "`"] {
+            precondition(!cleanGeneric.contains(badTok), "generic sanitizer leaked '\(badTok)': \(cleanGeneric)")
+        }
+        precondition(cleanGeneric.contains("1100+/1600") && cleanGeneric.contains("7.0×"), "generic sanitizer must preserve numeric metrics: \(cleanGeneric)")
+
+        // Generic WSL subprocess categorization (no raw Python flags / sys.argv fragments / double parens)
+        precondition(OrcaMonitor.friendlySubprocessPhase("python3 -c import cProfile,pstats,sys sys.argv=['x'] (1m09s)") == "正在运行后台脚本 (1m09s)")
+        precondition(OrcaMonitor.friendlySubprocessPhase("pytest tests/unit (42s)") == "正在运行自动化测试 (42s)")
+        precondition(OrcaMonitor.friendlySubprocessPhase("verilator --cc top.v (12s)") == "正在编译构建 (12s)")
+        precondition(OrcaMonitor.friendlySubprocessPhase("tool ( (35s)") == "后台任务运行中 (35s)")
+
+        // Zero-config project resolution with EMPTY registry + .vibedeck.json discovery
+        ProjectRegistry.shared.withTemporaryRegistry(.empty) {
+            precondition(OrcaMonitor.canonicalProjectName("PhotonSim") == "PhotonSim")
+            precondition(OrcaMonitor.canonicalProjectKey("PhotonSim") == "photonsim")
+            let tmpProjRoot = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("vibe_marker_\(UUID().uuidString)")
+            let tmpSub = tmpProjRoot.appendingPathComponent("sub/work")
+            try! FileManager.default.createDirectory(at: tmpSub, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpProjRoot) }
+            try! Data("{\"name\":\"PhotonSim\"}".utf8).write(to: tmpProjRoot.appendingPathComponent(".vibedeck.json"))
+            precondition(OrcaMonitor.canonicalProjectName("xixilys", cwd: tmpSub.path) == "PhotonSim")
+        }
+
+        // Unified AgentProjectSummary (hud-projects.json) parsing, PID/TTL checks, remote merge, and priority over fallback
+        let projData = """
+        {"version":1,"items":[
+          {"id":"photonsim","project":"PhotonSim","status":"active","doing":"正在并行对比 3 组光学链路","result":"延迟收敛至 12.4 ns","blocker":"","next":"切入功耗验证","source":"AGY","host":"mac","pid":9999999,"updated_at":\(nowTS - 5),"expires_at":\(nowTS + 600)},
+          {"id":"expired","project":"ExpiredProj","status":"active","doing":"expired","updated_at":\(nowTS - 5),"expires_at":\(nowTS - 1)},
+          {"id":"photonsim2","project":"PhotonSim","status":"active","doing":"正在并行对比 3 组光学链路","result":"延迟收敛至 12.4 ns","source":"AGY","host":"mac","pid":\(Int(ProcessInfo.processInfo.processIdentifier)),"updated_at":\(nowTS - 3),"expires_at":\(nowTS + 600)}
+        ]}
+        """.data(using: .utf8)
+        let parsedProjs = OrcaMonitor.parseAgentProjects(data: projData, now: nowTS)
+        precondition(parsedProjs.count == 1 && parsedProjs[0].project == "PhotonSim" && parsedProjs[0].doing == "正在并行对比 3 组光学链路")
+
+        let remoteWire = """
+        {"__tasks__":{"sampled_at":\(nowTS),"host_vitals":{},"tasks":[],"recent_tasks":[],"agent_statuses":[],"agent_projects":[{"id":"qsim","project":"QuantumSim","status":"active","doing":"WSL 量子电路仿真推进中","result":"保真度 99.1%","host":"wsl","pid":424242,"updated_at":\(nowTS - 1),"expires_at":\(nowTS + 600)}],"sched":{"present":false,"hub_alive":false,"active_runs":[],"recent_runs":[],"open_asks":[],"warnings":[]}}}
+        {"__ok__":true,"count":0}
+        """
+        let remoteProbe = RemoteCollector.parseTasks(remoteWire, host: "wsl", latencyMs: 50)!
+        let mergedRemoteProj = OrcaMonitor.mergeSnapshot(
+            localAgentsJSON: nil, localWorktreesJSON: nil, localInboxJSON: nil,
+            localTerminals: [], localWorkersJSON: nil, macLatencyMs: 5, macUpdatedAt: nowTS, agyScan: nil,
+            wslOrcaAgentsJSON: nil, wslOrcaWorktreesJSON: nil, wslOrcaInboxJSON: nil, wslOrcaWorkersJSON: nil,
+            wslOrcaLatencyMs: nil, wslOrcaUpdatedAt: nil, wslOrcaError: nil, hasWSLEnvironment: false,
+            remoteProbes: ["wsl": remoteProbe], remoteErrors: [:], remoteUpdatedAt: ["wsl": nowTS],
+            dismissed: [:], now: nowTS
+        )
+        let withLocalProj = OrcaMonitor.withBotAlertsAndStatuses(mergedRemoteProj, alerts: [], statuses: [], projectSummaries: parsedProjs, now: nowTS)
+        precondition(withLocalProj.agentProjects.count == 2, "must merge WSL remote and Mac local project summaries")
+        precondition(NotchHUDController.liveRunningTasks(from: withLocalProj).isEmpty, "project summaries must not inflate runningTasks count")
+        let cardPreviews = NotchHUDController.projectCardPreviewSummary(
+            from: withLocalProj, runningTasks: NotchHUDController.liveRunningTasks(from: withLocalProj)
+        )
+        precondition(cardPreviews.contains { $0.name == "PhotonSim" && $0.action.contains("延迟收敛至 12.4 ns") && $0.runningCount == 0 })
+        precondition(cardPreviews.contains { $0.name == "QuantumSim" && $0.action.contains("保真度 99.1%") && $0.runningCount == 0 })
+
+        // Prompt line starting with `>` or containing conversational markers must never be echoed as phaseText
+        precondition(OrcaMonitor.isRawUserQuestion("> token统计没有agy的喵，也没有deepseek的喵"))
+        precondition(OrcaMonitor.agentPhaseText(
+            lastMessage: nil, toolName: nil, toolInput: nil, workingMode: nil,
+            termPreview: "> token统计没有agy的喵，也没有deepseek的喵", termTitle: nil,
+            agentTitle: "token统计没有agy的喵", projectName: "DSE-RSI"
+        ) == "正在推进当前会话任务")
+
+        // Unpriced Antigravity and WSL DeepSeek (DSH) must still appear in todayTokenShares & deviceRows
+        var tokSnap = UsageHistory.Snapshot()
+        tokSnap.capturedAt = nowTS
+        var totAgy = UsageHistory.Totals(); totAgy.ctx = 90_000_000; totAgy.out = 10_000_000; totAgy.turns = 120
+        var totDsh = UsageHistory.Totals(); totDsh.ctx = 6_000_000; totDsh.out = 230_000; totDsh.turns = 62
+        tokSnap.todayBySource = ["Antigravity": totAgy, "DSH · wsl": totDsh]
+        tokSnap.accountUsage.todayBySource = [
+            "Antigravity": AccountUsageTotals(usage: UsageHistory.ModelTotals(ctx: 90_000_000, cacheRead: 0, cacheWrite: 0, out: 10_000_000), requests: 120, equivalentCostByCurrency: [:], unpricedRequests: 120),
+            "DSH · wsl": AccountUsageTotals(usage: UsageHistory.ModelTotals(ctx: 6_000_000, cacheRead: 0, cacheWrite: 0, out: 230_000), requests: 62, equivalentCostByCurrency: [:], unpricedRequests: 62),
+        ]
+        let tokQuotaSummary = NotchQuotaSummary.build(
+            accountCards: [], plans: [], vmAccounts: [], history: tokSnap, monitoredSubsRaw: "", now: nowTS
+        )
+        precondition(tokQuotaSummary.todayTokenShares.contains(where: { $0.tool == "Antigravity" && $0.tokens == 100_000_000 }))
+        precondition(tokQuotaSummary.todayTokenShares.contains(where: { $0.tool == "DeepSeek" && $0.tokens == 6_230_000 }))
+        precondition(tokQuotaSummary.deviceRows.contains(where: { $0.label.contains("WSL · DeepSeek") }))
+        precondition(OrcaMonitor.canonicalProjectName("be-w93-shared-fetch-1123") == "DSE-RSI")
+        precondition(NotchPlainText.plainOwnerText("子进程: codex-code-mode-host grpc+stdio:// (5m24s)") == "后台任务运行中")
+
+        let alewifeAgents = """
+        {"ok":true,"result":{"agents":[
+          {"orcaSessionId":"s_alewife","agent":"antigravity","state":"working","worktreeId":"wt_alewife","paneKey":"tab_ale:pane_ale","workspace":"SpliceKV｜0.5B结构首轮代码","repo":"SpliceKV","title":"0.5B 结构消融主控","updatedAt":1795538300000},
+          {"orcaSessionId":"s_dse_q","agent":"antigravity","state":"working","worktreeId":"wt_dse","paneKey":"tab_dse:pane_q","workspace":"科研｜DSE RSI","repo":"dse_harness","title":"为什么我看不到orca bot呀 我在手机上用不了bot那这个bot的意义是什么","updatedAt":1795538350000}
+        ]}}
+        """.data(using: .utf8)
+        let alewifeWT = """
+        {"ok":true,"result":{"worktrees":[
+          {"worktreeId":"wt_alewife","displayName":"SpliceKV｜0.5B结构首轮代码","repo":"SpliceKV","isArchived":false,"unread":false,"agents":[
+            {"paneKey":"tab_ale:pane_ale","orcaSessionId":"s_alewife","state":"working","toolName":"edit_file","mainAgent":{"state":"working"},"children":[],"activity":{"status":"working"}}
+          ]},
+          {"worktreeId":"wt_dse","displayName":"科研｜DSE RSI","repo":"dse_harness","isArchived":false,"unread":false,"agents":[
+            {"paneKey":"tab_dse:pane_q","orcaSessionId":"s_dse_q","state":"working","toolName":"run_command","toolInput":"orca orchestration check","children":[],"activity":{"status":"working"}}
+          ]}
+        ]}}
+        """.data(using: .utf8)
+        let alewifeSnap = OrcaMonitor.parseSnapshot(agentListJSON: alewifeAgents, worktreePSJSON: alewifeWT, inboxJSON: nil, dismissed: [:], now: nowTS)
+        precondition(alewifeSnap.running.count == 2 && alewifeSnap.running.contains(where: { $0.id == "s_alewife" }), "active alewife Carbon session must count in running")
+        let mergedAle = OrcaMonitor.mergeSnapshot(
+            localAgentsJSON: alewifeAgents, localWorktreesJSON: alewifeWT, localInboxJSON: nil,
+            localTerminals: [], localWorkersJSON: nil, macLatencyMs: 10, macUpdatedAt: nowTS, agyScan: nil,
+            wslOrcaAgentsJSON: nil, wslOrcaWorktreesJSON: nil, wslOrcaInboxJSON: nil, wslOrcaWorkersJSON: nil,
+            wslOrcaLatencyMs: nil, wslOrcaUpdatedAt: nil, wslOrcaError: nil, hasWSLEnvironment: false,
+            remoteProbes: [:], remoteErrors: [:], remoteUpdatedAt: [:], dismissed: [:], now: nowTS
+        )
+        let aleLive = NotchHUDController.liveRunningTasks(from: mergedAle)
+        precondition(aleLive.count == 2 && aleLive.contains(where: { $0.project == "SpliceKV" }))
+        let dseLiveTask = aleLive.first(where: { $0.project == "DSE-RSI" })!
+        precondition(dseLiveTask.phaseText == "正在执行命令与状态检查", "expected action description, got: \(dseLiveTask.phaseText)")
+        let dsePlainTask = NotchPlainText.plainRunningTaskTitle(dseLiveTask)
+        precondition(!dsePlainTask.detail.contains("为什么我看不到orca bot呀"), "must not leak raw user question: \(dsePlainTask.detail)")
+        precondition(OrcaMonitor.agentPhaseText(lastMessage: nil, toolName: nil, toolInput: nil, workingMode: nil, termPreview: nil, termTitle: nil, agentTitle: "为什么我看不到orca bot呀", projectName: "DSE-RSI") == "正在推进当前会话任务")
+
+        // Tightened height for sparse Issues tab vs expanded views
+        let hTestState = NotchHUDState()
+        hTestState.activeTab = .issues
+        hTestState.problems = [warnOnlyProblem]
+        hTestState.acknowledgedIssues = [quotaOnlyProblem]
+        let sparseIssuesH = NotchHUDController.expandedHeight(for: hTestState)
+        precondition(sparseIssuesH <= 300, "sparse Issues tab height must be tightened, got \(sparseIssuesH)")
+        hTestState.activeTab = .quotas
+        precondition(NotchHUDController.expandedHeight(for: hTestState) == 440)
+        hTestState.activeTab = .projects
+        hTestState.showTaskDetails = true
+        precondition(NotchHUDController.expandedHeight(for: hTestState) == 440)
+
+        // 1:1 count reconciliation across normal, empty-project, bot, and paused tasks
+        var recSnap = OrcaSnapshot(); recSnap.reachable = true
+        recSnap.tasks = [
+            blockerTask, // blocked -> excluded from liveRunning
+            MonitoredTask(id: "r1", host: .mac, hostLabel: "Mac", source: .orcaAgent, status: .running, project: "SpliceKV", title: "a", agentOrModel: "agy", phaseText: "ok", logTail: "", startedAt: nowTS, lastActivityAt: nowTS, pid: nil, rssMB: nil, cwd: nil, logPath: nil, terminalHandle: nil, worktreeId: nil, paneKey: nil, environment: nil, commandPreview: nil),
+            MonitoredTask(id: "r2", host: .mac, hostLabel: "Mac", source: .orcaAgent, status: .running, project: "", title: "anon", agentOrModel: "claude", phaseText: "ok", logTail: "", startedAt: nowTS, lastActivityAt: nowTS, pid: nil, rssMB: nil, cwd: nil, logPath: nil, terminalHandle: nil, worktreeId: nil, paneKey: nil, environment: nil, commandPreview: nil),
+            MonitoredTask(id: "r3", host: .mac, hostLabel: "Mac", source: .orcaAgent, status: .running, project: "DiagRTL", title: "paused-but-live", agentOrModel: "codex", phaseText: "ok", logTail: "", startedAt: nowTS, lastActivityAt: nowTS, pid: nil, rssMB: nil, cwd: nil, logPath: nil, terminalHandle: nil, worktreeId: nil, paneKey: nil, environment: nil, commandPreview: nil),
+            MonitoredTask(id: "r_bot", host: .mac, hostLabel: "Mac", source: .orcaAgent, status: .running, project: "小雪｜常驻助手", title: "bot", agentOrModel: "claude", phaseText: "ok", logTail: "", startedAt: nowTS, lastActivityAt: nowTS, pid: nil, rssMB: nil, cwd: nil, logPath: nil, terminalHandle: nil, worktreeId: nil, paneKey: nil, environment: nil, commandPreview: nil),
+        ]
+        let recLive = NotchHUDController.liveRunningTasks(from: recSnap)
+        precondition(recLive.count == 3 && NotchHUDController.reconciledRunningProjectCount(runningTasks: recLive, pausedProjects: ["diagrtl": "paused"]) == 3)
     }
 
     print("新增纯函数、Tab 迁移、Agy/Orca/NotchHUD 自测通过")

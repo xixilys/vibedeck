@@ -31,17 +31,55 @@ from pathlib import Path
 SCHEMA_VERSION = 1
 MAX_ALERTS = 20
 MAX_STATUSES = 40
+MAX_PROJECTS = 30
 NOTIFICATION_NAME = "io.github.xixilys.vibedeck.alertsUpdated"
 
-CANONICAL_PROJECTS = {
-    "dse_harness": "DSE-RSI",
-    "dse-harness": "DSE-RSI",
-    "dse-rsi": "DSE-RSI",
-    "dse": "DSE-RSI",
-    "splicekv": "SpliceKV",
-    "diagrtl": "DiagRTL",
-    "vibedeck": "VibeDeck",
-}
+
+def registry_path() -> Path:
+    raw = os.environ.get("VIBEDECK_PROJECTS_CONFIG")
+    return Path(raw).expanduser() if raw else Path.home() / ".config/vibedeck/projects.json"
+
+
+def _compact_token(text: str) -> str:
+    return re.sub(r"[\s\-_·/]+", "", (text or "").strip().lower())
+
+
+def load_project_registry() -> list[dict]:
+    data = read_json(registry_path(), {})
+    items = data.get("projects") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return []
+    out = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or item.get("key") or "").strip()
+        if name:
+            out.append(item)
+    return out
+
+
+def default_host() -> str:
+    return "wsl" if os.environ.get("WSL_DISTRO_NAME") else "mac"
+
+
+def _read_repo_marker(cwd: str) -> str | None:
+    try:
+        cur = Path(cwd).expanduser().resolve()
+    except OSError:
+        return None
+    if cur.is_file():
+        cur = cur.parent
+    for parent in [cur, *cur.parents][:6]:
+        marker = parent / ".vibedeck.json"
+        if marker.is_file():
+            obj = read_json(marker, {})
+            name = str(obj.get("name") or "").strip() if isinstance(obj, dict) else ""
+            if name:
+                return name
+        if (parent / ".git").exists():
+            break
+    return None
 
 
 def state_dir() -> Path:
@@ -133,13 +171,27 @@ def normalize_project(raw: str | None) -> str:
     val = (raw or "").strip()
     if not val:
         return "General"
-    key = val.lower()
-    if key in CANONICAL_PROJECTS:
-        return CANONICAL_PROJECTS[key]
+    tok = _compact_token(val)
+    low = val.lower()
+    for proj in load_project_registry():
+        pname = str(proj.get("name") or proj.get("key") or "").strip()
+        pkey = str(proj.get("key") or pname).strip()
+        aliases = [str(a) for a in (proj.get("aliases") or []) if a]
+        prefixes = [str(p).lower() for p in (proj.get("prefixes") or []) if p]
+        if tok in {_compact_token(pkey), _compact_token(pname), *(_compact_token(a) for a in aliases)}:
+            return pname
+        if any(low.startswith(pref) for pref in prefixes):
+            return pname
     return val
 
 
 def infer_project(cwd: str, worktree_id: str | None) -> str:
+    env_proj = (os.environ.get("VIBEDECK_PROJECT") or "").strip()
+    if env_proj:
+        return normalize_project(env_proj)
+    marked = _read_repo_marker(cwd)
+    if marked:
+        return normalize_project(marked)
     for candidate in (worktree_id or "", cwd):
         m = re.search(r"/orca/workspaces/([^/]+)/", candidate + "/")
         if m:
@@ -148,6 +200,11 @@ def infer_project(cwd: str, worktree_id: str | None) -> str:
     for parent in [cur, *cur.parents]:
         if (parent / ".git").exists():
             return normalize_project(parent.name)
+    hint = f"{worktree_id or ''} {cwd}".lower()
+    for proj in load_project_registry():
+        pname = str(proj.get("name") or proj.get("key") or "").strip()
+        if any(str(h).lower() in hint for h in (proj.get("path_hints") or []) if h):
+            return pname
     return normalize_project(cur.name or "General")
 
 
@@ -267,6 +324,70 @@ def prune_statuses(items: list, now: float) -> list:
         live.append(it)
     live.sort(key=lambda it: float(it.get("updated_at") or 0), reverse=True)
     return live[:MAX_STATUSES]
+
+
+def prune_projects(items: list, now: float) -> list:
+    live = []
+    for it in items:
+        if not isinstance(it, dict) or not it.get("id"):
+            continue
+        exp = _finite_float(it.get("expires_at"))
+        if exp is not None and exp <= now:
+            continue
+        live.append(it)
+    live.sort(key=lambda it: float(it.get("updated_at") or 0), reverse=True)
+    return live[:MAX_PROJECTS]
+
+
+def upsert_project_unlocked(
+    sdir: Path,
+    now: float,
+    project: str,
+    status_val: str,
+    doing: str,
+    result: str = "",
+    blocker: str = "",
+    next_step: str = "",
+    host: str = "",
+    pid: int | None = None,
+    file_path: str | None = None,
+    cwd: str = "",
+    sender: str = "",
+    target: dict | None = None,
+    ttl: float = 21600,
+) -> dict:
+    proj_path = sdir / "hud-projects.json"
+    root = read_json(proj_path, {})
+    items = root.get("items") if isinstance(root.get("items"), list) else []
+    proj_id = slugify(project, "proj")
+    prev = next((it for it in items if isinstance(it, dict) and it.get("id") == proj_id), None)
+    created_at = round(float(prev.get("created_at")), 3) if isinstance(prev, dict) and _finite_float(prev.get("created_at")) else round(now, 3)
+
+    entry = {
+        "id": proj_id,
+        "project": project,
+        "status": status_val,
+        "doing": doing.strip()[:220],
+        "result": result.strip()[:160],
+        "blocker": blocker.strip()[:160],
+        "next": next_step.strip()[:160],
+        "source": sender,
+        "host": host.strip()[:16] or default_host(),
+        "cwd": cwd,
+        "created_at": created_at,
+        "updated_at": round(now, 3),
+        "expires_at": round(now + ttl, 3),
+        "target": target or {},
+    }
+    if pid is not None and pid > 0:
+        entry["pid"] = pid
+    if file_path:
+        entry["file_path"] = file_path
+
+    rest = [it for it in items if not (isinstance(it, dict) and it.get("id") == proj_id)]
+    pruned = prune_projects(rest + [entry], now)
+    atomic_write_json(proj_path, {"version": SCHEMA_VERSION, "updated_at": round(now, 3), "items": pruned})
+    return entry
 
 
 def upsert_status_unlocked(
@@ -573,18 +694,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--state", choices=["running", "waiting", "blocked", "done"], default="running")
     p_st.add_argument("--progress", default="")
     p_st.add_argument("--model", default="")
-    p_st.add_argument("--host", default="mac")
+    p_st.add_argument("--host", default=default_host())
     p_st.add_argument("--pid", type=int, default=None)
     p_st.add_argument("--ttl", type=float, default=7200.0)
     add_common_target_args(p_st)
 
-    p_cl = sub.add_parser("clear", help="Remove status or alert entries")
+    p_pr = sub.add_parser("project", help="Push plain-Chinese project summary for the project card")
+    p_pr.add_argument("doing_pos", nargs="?", default=None)
+    p_pr.add_argument("--doing", default=None)
+    p_pr.add_argument("--result", default="")
+    p_pr.add_argument("--blocker", default="")
+    p_pr.add_argument("--next", default="")
+    p_pr.add_argument("--status", choices=["active", "waiting", "blocked", "paused", "idle"], default="active")
+    p_pr.add_argument("--host", default=default_host())
+    p_pr.add_argument("--pid", type=int, default=None)
+    p_pr.add_argument("--ttl", type=float, default=21600.0)
+    add_common_target_args(p_pr)
+
+    p_cl = sub.add_parser("clear", help="Remove status, project summary, or alert entries")
     p_cl.add_argument("--project", default=None)
     p_cl.add_argument("--lane", default=None)
     p_cl.add_argument("--key", default=None)
     p_cl.add_argument("--all-status", action="store_true")
+    p_cl.add_argument("--project-card", action="store_true")
 
-    sub.add_parser("list", help="Print active alerts and statuses")
+    sub.add_parser("list", help="Print active alerts, statuses, and project summaries")
     return p
 
 
@@ -612,11 +746,14 @@ def main(argv: list[str] | None = None) -> int:
             live_alerts.append(it)
         status_root = read_json(sdir / "hud-status.json", {})
         live_statuses = prune_statuses(status_root.get("items") or [], now)
-        return emit({"status": "ok", "alerts": live_alerts, "statuses": live_statuses})
+        proj_root = read_json(sdir / "hud-projects.json", {})
+        live_projects = prune_projects(proj_root.get("items") or [], now)
+        return emit({"status": "ok", "alerts": live_alerts, "statuses": live_statuses, "projects": live_projects})
 
     if args.cmd == "clear":
         removed_status = 0
         removed_alerts = 0
+        removed_projects = 0
         proj_slug = slugify(normalize_project(args.project), "proj") if args.project else None
         lane_slug = slugify(args.lane, "main") if args.lane else None
         with writer_lock(sdir):
@@ -632,7 +769,7 @@ def main(argv: list[str] | None = None) -> int:
                     drop = True
                 if proj_slug and lane_slug and it.get("id") == f"{proj_slug}:{lane_slug}":
                     drop = True
-                elif proj_slug and not lane_slug and str(it.get("id") or "").startswith(f"{proj_slug}:"):
+                elif proj_slug and not lane_slug and not args.project_card and str(it.get("id") or "").startswith(f"{proj_slug}:"):
                     drop = True
                 elif not proj_slug and lane_slug and str(it.get("id") or "").endswith(f":{lane_slug}"):
                     drop = True
@@ -643,6 +780,22 @@ def main(argv: list[str] | None = None) -> int:
             if removed_status > 0:
                 atomic_write_json(status_path, {"version": SCHEMA_VERSION, "updated_at": round(now, 3), "items": kept_status})
 
+            if args.project_card:
+                proj_path = sdir / "hud-projects.json"
+                p_root = read_json(proj_path, {})
+                p_items = p_root.get("items") if isinstance(p_root.get("items"), list) else []
+                kept_projects = []
+                for it in p_items:
+                    if not isinstance(it, dict):
+                        continue
+                    drop = (proj_slug is None) or (it.get("id") == proj_slug)
+                    if drop:
+                        removed_projects += 1
+                    else:
+                        kept_projects.append(it)
+                if removed_projects > 0:
+                    atomic_write_json(proj_path, {"version": SCHEMA_VERSION, "updated_at": round(now, 3), "items": kept_projects})
+
             if args.key:
                 alerts_path = sdir / "hud-alerts.json"
                 a_root = read_json(alerts_path, {})
@@ -651,11 +804,54 @@ def main(argv: list[str] | None = None) -> int:
                 removed_alerts = len(a_items) - len(kept_alerts)
                 if removed_alerts > 0:
                     atomic_write_json(alerts_path, {"version": SCHEMA_VERSION, "updated_at": round(now, 3), "items": kept_alerts})
-            posted = post_distributed_notification() if (removed_status > 0 or removed_alerts > 0) else False
-        return emit({"status": "cleared", "removed_status": removed_status, "removed_alerts": removed_alerts, "posted": posted})
+            posted = post_distributed_notification() if (removed_status > 0 or removed_alerts > 0 or removed_projects > 0) else False
+        return emit({
+            "status": "cleared",
+            "removed_status": removed_status,
+            "removed_alerts": removed_alerts,
+            "removed_projects": removed_projects,
+            "posted": posted,
+        })
 
     ctx = capture_context(args)
     proj_slug = slugify(ctx["project"], "proj")
+
+    if args.cmd == "project":
+        doing_text = (args.doing if args.doing is not None else (args.doing_pos or "")).strip()
+        if not doing_text:
+            return emit({"status": "error", "error": "doing summary must be non-empty"}, 2)
+        if args.ttl <= 0:
+            return emit({"status": "error", "error": "--ttl must be > 0"}, 2)
+        if args.dry_run:
+            return emit({
+                "status": "dry_run",
+                "project": ctx["project"],
+                "project_status": args.status,
+                "doing": doing_text,
+                "result": args.result.strip(),
+                "blocker": args.blocker.strip(),
+                "next": args.next.strip(),
+            })
+        with writer_lock(sdir):
+            entry = upsert_project_unlocked(
+                sdir,
+                now,
+                project=ctx["project"],
+                status_val=args.status,
+                doing=doing_text,
+                result=args.result,
+                blocker=args.blocker,
+                next_step=args.next,
+                host=args.host,
+                pid=args.pid,
+                file_path=ctx["file_path"],
+                cwd=ctx["cwd"],
+                sender=ctx["sender"],
+                target=ctx["target"],
+                ttl=args.ttl,
+            )
+            posted = post_distributed_notification()
+        return emit({"status": "ok", "id": entry["id"], "project": ctx["project"], "posted": posted})
 
     if args.cmd == "status":
         if not args.summary.strip():
