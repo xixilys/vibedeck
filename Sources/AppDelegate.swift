@@ -53,32 +53,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    /// A new build changes the app's code hash, which the fan service trusts. Ask for the one administrator
-    /// approval right at launch instead of when the fan card is opened. A cancelled prompt is not repeated for
-    /// this build; the fan card's button remains available.
-    private func authorizeFanServiceAtLaunch() {
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
-            guard (FanSMC.fanCount() ?? 0) > 0, FanService.installation() != .installed else { return }
-            let executable = Bundle.main.executablePath ?? ""
-            let attributes = try? FileManager.default.attributesOfItem(atPath: executable)
-            let build = "\((attributes?[.size] as? NSNumber)?.intValue ?? 0):\(Int((attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0))"
-            let key = "vg.fan.launchPromptBuild"
-            guard UserDefaults.standard.string(forKey: key) != build else { return }
-            UserDefaults.standard.set(build, forKey: key)
-            DispatchQueue.main.async {
-                NSApp.activate()
-                FanService.enable { result in
-                    if case .failure(let error) = result {
-                        self.log.notice("fan service launch authorization: \(error.localizedDescription, privacy: .public)")
-                    }
-                }
-            }
-        }
-    }
-
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if terminationPending { return .terminateLater }
         let thermostat = FanThermostat.shared
+        if thermostat.commandedRPM == nil && FanService.installation() != .installed {
+            return .terminateNow
+        }
         guard thermostat.requiresHandback else { return .terminateNow }
         terminationPending = true
         thermostat.prepareForQuit { [weak self] result in
@@ -109,16 +89,29 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         SystemMonitor.shared.start()
         ExternalDiskMonitor.shared.start()
         VM2APIQuotaStore.shared.start()
-        if FanThermostat.shared.enabled { SystemMonitor.shared.setThermostatActive(true) }
-        authorizeFanServiceAtLaunch()
+        if FanThermostat.shared.enabled && FanService.installation() == .installed {
+            SystemMonitor.shared.setThermostatActive(true)
+        }
         DispatchQueue.global(qos: .utility).async { _ = PricingCatalog.builtin }
         UsageHistory.shared.start()
         NerfDetector.shared.start()
         OrcaMonitor.shared.start()
         MainlineMonitor.shared.start()
-        NotchHUDController.shared.start { [weak self] detailPage in
-            self?.showPanelFromNotch(detailPage: detailPage)
-        }
+        NotchHUDController.shared.start(
+            openDashboard: { [weak self] detailPage in
+                self?.showPanelFromNotch(detailPage: detailPage)
+            },
+            onQuit: { [weak self] in
+                self?.quitAction()
+            },
+            onCleanOrphans: { [weak self] in
+                self?.cleanOrphansAction()
+            },
+            onRefreshHealth: { [weak self] completion in
+                guard let self else { completion(NerfDetector.shared.snapshot()); return }
+                self.refreshPanelHealth(completion: completion)
+            }
+        )
         syncStandaloneStatusItemVisibility()
         notchMergeObserver = NotchConfig.shared.objectWillChange
             .receive(on: DispatchQueue.main)
@@ -224,7 +217,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             pet = MenuBarPetAnimator(button: button)
             // The pup's pace follows every CPU sample, not just the slower scan cadence.
             petSample = SystemMonitor.shared.cpuSample.receive(on: DispatchQueue.main).sink { [weak self] cpu in
-                guard let self, !NotchConfig.shared.shouldHideStandaloneDogIcon else { return }
+                let hideDog = NotchConfig.shared.shouldHideStandaloneDogIcon
+                    || (NotchConfig.shared.enabled && NotchConfig.shared.style == .menuBar)
+                guard let self, !hideDog else { return }
                 self.pet?.update(cpu: cpu * 100, alert: self.petAlert, label: self.petLabel)
             }
         }
@@ -236,6 +231,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func syncStandaloneStatusItemVisibility() {
         guard let item = statusItem else { return }
         let hideDog = NotchConfig.shared.shouldHideStandaloneDogIcon
+            || (NotchConfig.shared.enabled && NotchConfig.shared.style == .menuBar)
         if item.isVisible == hideDog {
             item.isVisible = !hideDog
         }
@@ -243,77 +239,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @objc private func togglePanel(_ sender: Any?) {
-        if panelPopover.isShown { closePanel() }
-        else { showPanel() }
+        NotchHUDController.shared.toggleDrawerOnActiveScreen()
     }
 
     func showPanelFromNotch(detailPage: String? = nil) {
         if let page = detailPage, !page.isEmpty {
-            NSApp.activate(ignoringOtherApps: true)
-            if panelPopover.isShown {
-                NotificationCenter.default.post(name: .openVibeDeckDetail, object: page)
-            } else {
-                showPanel(initialDetailPage: page)
-            }
-            return
-        }
-        if panelPopover.isShown {
-            closePanel()
+            NotchHUDController.shared.openToolsSection(detailPage: page)
         } else {
-            NSApp.activate(ignoringOtherApps: true)
-            showPanel()
+            NotchHUDController.shared.toggleDrawerOnActiveScreen()
         }
     }
 
     private func showPanel(initialDetailPage: String? = nil) {
-        guard !panelPopover.isShown else { return }
-        let anchorButton: NSStatusBarButton?
-        let anchorBounds: NSRect
-        if !(statusItem?.isVisible ?? true),
-           let capButton = NotchHUDController.shared.menuBarAnchorButton {
-            anchorButton = capButton
-            anchorBounds = NotchHUDController.shared.menuBarVisibleAnchorRectInButton ?? capButton.bounds
-        } else {
-            anchorButton = statusItem?.button
-            anchorBounds = anchorButton?.bounds ?? .zero
-        }
-        guard let button = anchorButton else { return }
-        let previous = NSWorkspace.shared.frontmostApplication
-        previousPanelApplication = previous?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : previous
-        restorePanelFocusOnClose = false
-        isPanelOpen = true
-        pet?.setPaused(true)
-        NotchHUDController.shared.setMainPopoverVisible(true)
-        NetworkScanner.shared.setPanelVisible(true)
-        SystemMonitor.shared.setVisible(true)
-        ExternalDiskMonitor.shared.setPanelVisible(true)
-        let started = CACurrentMediaTime()
-        let reused = canReusePanel()
-        if !reused { buildPanel() }
-        let built = CACurrentMediaTime()
-        panelPopover.show(relativeTo: anchorBounds, of: button, preferredEdge: .minY)
-        let shown = CACurrentMediaTime()
-        guard panelPopover.isShown else { finishClosingPanel(); return }
-        // Only a user opening the panel activates it. Background refreshes never take focus.
-        NSApp.activate()
-        hostingView?.window?.makeKey()
-        installSwipeMonitor()
-        relayoutPanel()
-        if reused {
-            NotificationCenter.default.post(name: .vibeDeckPanelReopened, object: initialDetailPage)
-        } else if let page = initialDetailPage, !page.isEmpty {
-            DispatchQueue.main.async {
-                NotificationCenter.default.post(name: .openVibeDeckDetail, object: page)
-            }
-        }
-        updateStatus()
-        // Open timing for diagnosis (`log show --predicate 'subsystem == "io.github.xixilys.vibedeck"'`):
-        // build, show (first layout), and until the main loop is free again (first frame committed).
-        let handled = CACurrentMediaTime()
-        DispatchQueue.main.async { [log] in
-            let ms = { (a: CFTimeInterval, b: CFTimeInterval) in Int((b - a) * 1000) }
-            log.notice("panel open reused=\(reused) build=\(ms(started, built))ms show=\(ms(built, shown))ms after=\(ms(shown, handled))ms settle=\(ms(handled, CACurrentMediaTime()))ms")
-        }
+        showPanelFromNotch(detailPage: initialDetailPage)
     }
 
     private var panelKey: String {
@@ -322,23 +260,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func canReusePanel() -> Bool {
         hostingView != nil && panelPopover.contentViewController != nil && cachedPanelKey == panelKey
-    }
-
-    /// The first SwiftUI layout of the whole panel took ~0.5 s inside the first click. Build and lay it out once
-    /// while idle after the first scan, so even the first open reuses a ready tree.
-    private func prewarmPanelOnce() {
-        guard !panelPrewarmed, !isPanelOpen, hostingView == nil else { return }
-        panelPrewarmed = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            guard let self, !self.isPanelOpen, self.hostingView == nil else { return }
-            let started = CACurrentMediaTime()
-            self.buildPanel()
-            if let host = self.hostingView {
-                host.layoutSubtreeIfNeeded()
-                _ = host.fittingSize
-            }
-            self.log.notice("panel prewarm \(Int((CACurrentMediaTime() - started) * 1000))ms")
-        }
     }
 
 
@@ -497,7 +418,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self?.isScanning = false
                 self?.currentReport = report
                 self?.renderStatusButton(report: report)
-                self?.prewarmPanelOnce()
                 self?.reapIfMemoryTight(report)
             }
         }

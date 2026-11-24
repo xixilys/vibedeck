@@ -288,17 +288,38 @@ struct NotchHotkey: Equatable {
 }
 
 enum NotchHubTab: String, CaseIterable, Identifiable {
-    case issues
+    case decisions
     case projects
+    case issues
     case quotas
+    case tools
     case settings
+    var id: String { rawValue }
+    static let primaryTabs: [NotchHubTab] = [.decisions, .projects, .issues, .quotas]
+    var label: String {
+        switch self {
+        case .decisions: return L("等你定", "Decisions")
+        case .projects: return L("在跑", "Running")
+        case .issues: return L("问题", "Issues")
+        case .quotas: return L("额度与花费", "Quotas & Spend")
+        case .tools: return L("工具", "Tools")
+        case .settings: return L("设置", "Settings")
+        }
+    }
+}
+
+enum NotchToolSection: String, CaseIterable, Identifiable {
+    case health
+    case accounts
+    case system
+    case network
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .issues: return L("问题", "Issues")
-        case .projects: return L("项目", "Projects")
-        case .quotas: return L("额度与花费", "Quotas & Spend")
-        case .settings: return L("设置", "Settings")
+        case .health: return L("模型检查", "Model Checks")
+        case .accounts: return L("登录账号", "Accounts")
+        case .system: return L("风扇与硬件", "Fans & Hardware")
+        case .network: return L("网络出口", "Network")
         }
     }
 }
@@ -692,6 +713,13 @@ struct NotchDeviceUsageRow: Identifiable, Equatable {
     var tint: Color
 }
 
+struct NotchToolShareItem: Identifiable, Equatable {
+    var id: String
+    var tool: String
+    var amountText: String
+    var tint: Color
+}
+
 struct NotchSystemVitals: Equatable {
     var cpuPct: Int?
     var freeMemPct: Int = 0
@@ -705,6 +733,9 @@ struct NotchQuotaSummary: Equatable {
     var deviceRows: [NotchDeviceUsageRow] = []
     var todayTokensText: String = "0"
     var todayCostText: String = ""
+    var todayTurns: Int = 0
+    var todayToolShares: [NotchToolShareItem] = []
+    var todayHourlyCurve: [Double] = []
 
     static func build(
         accountCards: [AccountPresentation],
@@ -745,7 +776,7 @@ struct NotchQuotaSummary: Equatable {
 
             let provider = card.account?.provider ?? active.first?.provider ?? ""
             let tool = provider == "openai" ? "Codex" : provider == "anthropic" ? "Claude" : card.title
-            let reset = UIFormat.countdown(to: (weekQ ?? fiveQ)?.resetAt, now: now) ?? ""
+            let reset = NotchPlainText.countdownChinese(to: (weekQ ?? fiveQ)?.resetAt, now: now) ?? ""
             pools.append(NotchPoolQuota(
                 id: "acct:\(card.id)",
                 shortName: tool,
@@ -775,7 +806,7 @@ struct NotchQuotaSummary: Equatable {
                 if plan.brand == "OpenDesign" { return "DS·Go" }
                 return plan.brand
             }()
-            let reset = UIFormat.countdown(to: (weekQ ?? fiveQ)?.resetAt, now: now) ?? ""
+            let reset = NotchPlainText.countdownChinese(to: (weekQ ?? fiveQ)?.resetAt, now: now) ?? ""
             pools.append(NotchPoolQuota(
                 id: "plan:\(plan.id)",
                 shortName: shortName,
@@ -812,7 +843,7 @@ struct NotchQuotaSummary: Equatable {
                     fullName: "Claude · vm2api (\(vmClaude.count))",
                     remaining7d: avg7,
                     remaining5h: avg5,
-                    resetText: UIFormat.countdown(to: nextReset, now: now) ?? "",
+                    resetText: NotchPlainText.countdownChinese(to: nextReset, now: now) ?? "",
                     tint: Brand.color("Claude"),
                     capturedAt: maxCaptured
                 ))
@@ -834,11 +865,50 @@ struct NotchQuotaSummary: Equatable {
         let todaySources = history.currentDaySources(at: now)
         let validSources = todaySources.filter { !UsageHistory.isProxySource($0.key) && ($0.value.tokenTotal > 0 || $0.value.turns > 0) }
         let totalTokens = validSources.values.reduce(Int64(0)) { $0 + $1.tokenTotal }
+        let totalTurns = validSources.values.reduce(0) { $0 + $1.turns }
         var todayCosts: [String: Double] = [:]
         for (src, costs) in history.todayCostBySource where !UsageHistory.isProxySource(src) {
             for (cur, val) in costs { todayCosts[cur, default: 0] += val }
         }
         let costText = todayCosts.isEmpty ? "" : MoneyDisplay.compactFormat(todayCosts, mode: currencyMode, quote: quote, at: now)
+
+        let isCurrDay = OverviewMetricPresentation.isCurrentDay(capturedAt: history.capturedAt, now: now)
+        let sharesTarget: String? = (currencyMode == .original) ? nil : currencyMode.code
+        let toolShares: [NotchToolShareItem] = isCurrDay
+            ? TodayBreakdown.shares(history, scope: .all, hosts: [], target: sharesTarget, quote: quote, now: now)
+                .prefix(4)
+                .map {
+                    NotchToolShareItem(
+                        id: $0.id,
+                        tool: Brand.name($0.tool),
+                        amountText: MoneyDisplay.amount($0.amount, currency: $0.currency),
+                        tint: Brand.color($0.tool)
+                    )
+                }
+            : []
+
+        var hourlyCurve: [Double] = []
+        if isCurrDay {
+            let primaryCur = todayCosts.keys.sorted { a, b in
+                if (a == "USD") != (b == "USD") { return a == "USD" }
+                return (todayCosts[a] ?? 0) > (todayCosts[b] ?? 0)
+            }.first
+            let curveCurrency = (currencyMode == .original ? primaryCur : currencyMode.code) ?? todayCosts.keys.first
+            if let curveCurrency {
+                var byCurrency: [String: [Double]] = [:]
+                for (src, perCur) in history.accountUsage.todayHourlyBySource where !UsageHistory.isProxySource(src) {
+                    for (cur, vals) in perCur where vals.count == 24 {
+                        var sum = byCurrency[cur] ?? Array(repeating: 0, count: 24)
+                        for idx in 0..<24 { sum[idx] += vals[idx] }
+                        byCurrency[cur] = sum
+                    }
+                }
+                let hour = Calendar.current.component(.hour, from: Date(timeIntervalSince1970: now))
+                hourlyCurve = OverviewMetricPresentation.hourly(byCurrency, through: hour) {
+                    MoneyDisplay.convertedValue($0, to: curveCurrency, quote: quote, at: now)
+                }
+            }
+        }
 
         let deviceRows: [NotchDeviceUsageRow] = validSources.map { src, totals in
             let dev = UsageHistory.device(of: src).map { RemoteCollector.displayName(for: $0) } ?? "Mac"
@@ -865,7 +935,10 @@ struct NotchQuotaSummary: Equatable {
             pools: sortedPools,
             deviceRows: deviceRows,
             todayTokensText: totalTokens > 0 ? Fmt.tokens(totalTokens) : "0",
-            todayCostText: costText
+            todayCostText: costText,
+            todayTurns: totalTurns,
+            todayToolShares: toolShares,
+            todayHourlyCurve: hourlyCurve
         )
     }
 }
@@ -1263,16 +1336,95 @@ private final class MenuBarHoverProxy: NSResponder {
 
 // MARK: - HUD State & Controller
 
+/// Owner-paused projects from `~/.orca/bots/xixi/tools/progress-watch/hold.json`.
+enum NotchHoldReader {
+    static let defaultPath = FileManager.default.homeDirectoryForCurrentUser.path + "/.orca/bots/xixi/tools/progress-watch/hold.json"
+
+    static func pausedProjects(from data: Data?) -> [String: String] {
+        guard let data,
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        var out: [String: String] = [:]
+        for (proj, val) in raw {
+            guard let reason = val as? String else { continue }
+            let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let low = trimmed.lowercased()
+            let hasPause = trimmed.contains("暂停") || trimmed.contains("停线") || trimmed.contains("挂起")
+                || trimmed.contains("搁置") || low.contains("paused") || low.contains("stopped")
+            let isActiveDelegation = trimmed.contains("负责完整调度") || trimmed.contains("正常推进")
+            guard hasPause && !isActiveDelegation else { continue }
+            let key = OrcaMonitor.canonicalProjectKey(proj)
+            if !key.isEmpty {
+                out[key] = trimmed
+            }
+        }
+        return out
+    }
+
+    static func load(path: String = defaultPath) -> [String: String] {
+        pausedProjects(from: try? Data(contentsOf: URL(fileURLWithPath: path)))
+    }
+}
+
 /// Plain-Chinese text helpers for the capsule & direct problem list.
 enum NotchPlainText {
     private static let mdLinkRegex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\([^)]+\)"#)
     private static let verdictRegex = try? NSRegularExpression(pattern: #"VERDICT\s*[:：]\s*(?:NEEDS_FIX|PASS|REJECT|CONDITIONAL_PASS)\s*"#, options: [.caseInsensitive])
-    private static let absPathRegex = try? NSRegularExpression(pattern: #"/(?:Volumes|Users|home|tmp|var|etc)/[^\s，。；、）)"']+"#)
+    private static let absPathRegex = try? NSRegularExpression(pattern: #"/(?:Volumes|Users|home|tmp|var|etc|mnt)/[^\s，。；、）)"']+"#)
     private static let subagentHashParenRegex = try? NSRegularExpression(pattern: #"[（(]\s*(?:子代理|commit|提交)\s*[0-9a-fA-F]{6,40}[^）)]*[）)]"#)
-    private static let internalTagRegex = try? NSRegularExpression(pattern: #"\b(?:wave\d+-[a-z0-9-]+|skv-[a-z0-9-]+)\b"#, options: [.caseInsensitive])
+    private static let internalTagRegex = try? NSRegularExpression(pattern: #"\b(?:wave\d+-[a-z0-9-]+|skv-[a-z0-9-]+|dse-[a-z0-9-]+|diagrtl-[a-z0-9-]+)\b"#, options: [.caseInsensitive])
     private static let hexHashRegex = try? NSRegularExpression(pattern: #"\b(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-f])[0-9a-f]{7,40}\b"#)
     private static let emptyParensRegex = try? NSRegularExpression(pattern: #"[（(]\s*[）)]"#)
     private static let trailingCommaParenRegex = try? NSRegularExpression(pattern: #"[,，]\s*([）)])"#)
+
+    // Extra rules for owner-facing project / issue summaries (never leaks codes, model names, or CLI flags).
+    private static let ownerReplacements: [(regex: NSRegularExpression?, template: String)] = [
+        (try? NSRegularExpression(pattern: #"deletion_consistency"#, options: [.caseInsensitive]), "删段一致性验证"),
+        (try? NSRegularExpression(pattern: #"\bpytest\b"#, options: [.caseInsensitive]), "单测验证"),
+        (try? NSRegularExpression(pattern: #"\barm\d+\s*(?:\.\.|…|-|~)\s*(?:arm)?\d+\b"#, options: [.caseInsensitive]), "多组对照"),
+        (try? NSRegularExpression(pattern: #"\barm[12]\b"#, options: [.caseInsensitive]), "前期对照"),
+        (try? NSRegularExpression(pattern: #"\barm\d+\b"#, options: [.caseInsensitive]), "对照组"),
+        (try? NSRegularExpression(pattern: #"止损门全绿通过"#), "首轮门槛验证全部通过"),
+        (try? NSRegularExpression(pattern: #"唯一调度子代理"#), "后台任务"),
+        (try? NSRegularExpression(pattern: #"统筹盯跑"#), "正在并行推进"),
+        (try? NSRegularExpression(pattern: #"双主树"#), "主代码库"),
+        (try? NSRegularExpression(pattern: #"(?:上卡前单次|收官单次|统一|单次)?\s*(?:Sol|Astra|Opus|Sonnet)\s*(?:上卡前)?(?:盲审终审|盲审|终审|复算|二审|审阅)"#, options: [.caseInsensitive]), "独立复核"),
+        (try? NSRegularExpression(pattern: #"上卡前单次盲审|统一盲审|上卡前盲审"#), "独立复核"),
+        (try? NSRegularExpression(pattern: #"[（(]\s*模型\s*[^）)]*[）)]"#), ""),
+        (try? NSRegularExpression(pattern: #"子代理\s*[0-9a-fA-F]{4,}\s*"#), ""),
+        (try? NSRegularExpression(pattern: #"\b[\w.-]+\.(?:py|md|json|jsonl|sh|log|txt|csv|db|sqlite)\b"#, options: [.caseInsensitive]), ""),
+        (try? NSRegularExpression(pattern: #"--[a-z0-9-]+(?:\s+(?:all|dev|fp32|fp16|bf16|\d+))?"#, options: [.caseInsensitive]), ""),
+        (try? NSRegularExpression(pattern: #"\b(?:gemini-\d+[a-z0-9-]*|gpt-\d+[a-z0-9.-]*|claude-[a-z0-9.-]*|qwen[\d.]+-[0-9.]+b)\b"#, options: [.caseInsensitive]), ""),
+        (try? NSRegularExpression(pattern: #"\b(?:flash|hydrogen|carbon|neon|astra|sol|opus|sonnet|haiku|terra|luna|fable|xhigh)\b"#, options: [.caseInsensitive]), ""),
+        (try? NSRegularExpression(pattern: #"\b(?:wave\d+[\w-]*|skv-[a-z0-9-]+|t\d+|R\d+|M\d+|P\d+|done/PASS|PASS|NEEDS_FIX|rc=\d+|r\d+_[a-z0-9_]+|struct_r\d+)\b"#, options: [.caseInsensitive]), ""),
+        (try? NSRegularExpression(pattern: #"\b[a-z][a-z0-9]*_[a-z0-9_]+\b"#), ""),
+        (try? NSRegularExpression(pattern: #"[①②③④⑤]"#), ""),
+        (try? NSRegularExpression(pattern: #"\s*\+\s*"#), "、"),
+        (try? NSRegularExpression(pattern: #"[（(]\s*[）)]"#), ""),
+        (try? NSRegularExpression(pattern: #"。+\s*[；;]+"#), "；"),
+        (try? NSRegularExpression(pattern: #"([：:；;，,、])\s*([：:；;，,、])+"#), "$1"),
+        (try? NSRegularExpression(pattern: #"[（(]\s*[：:；;，,、]\s*"#), "（"),
+        (try? NSRegularExpression(pattern: #"\s*[：:；;，,、]\s*[）)]"#), "）"),
+    ]
+
+    static func countdownChinese(to timestamp: TimeInterval?, now: TimeInterval = Date().timeIntervalSince1970) -> String? {
+        guard let timestamp, timestamp.isFinite else { return nil }
+        let remaining = timestamp - now
+        guard remaining > 0 else { return L("已重置", "Reset") }
+        guard remaining >= 60 else { return L("不足 1 分钟", "<1m") }
+        let totalMin = Int(remaining / 60)
+        if totalMin < 60 {
+            return L("\(totalMin) 分钟", "\(totalMin)m")
+        }
+        if totalMin < 1440 {
+            let h = totalMin / 60
+            let m = totalMin % 60
+            return m == 0 ? L("\(h) 小时", "\(h)h") : L("\(h) 小时 \(m) 分钟", "\(h)h \(m)m")
+        }
+        let d = totalMin / 1440
+        let h = (totalMin % 1440) / 60
+        return h == 0 ? L("\(d) 天", "\(d)d") : L("\(d) 天 \(h) 小时", "\(d)d \(h)h")
+    }
 
     static func elapsedChinese(_ seconds: TimeInterval) -> String {
         let s = max(0, Int(seconds.isFinite ? seconds : 0))
@@ -1320,6 +1472,137 @@ enum NotchPlainText {
         guard s.count > maxLen else { return s }
         return String(s.prefix(maxLen)) + "…"
     }
+
+    static func plainOwnerText(_ raw: String, maxLen: Int = 115) -> String {
+        var s = sanitize(raw, maxLen: 600)
+        for item in ownerReplacements {
+            if let r = item.regex {
+                s = r.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s), withTemplate: item.template)
+            }
+        }
+        s = s.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            .replacingOccurrences(of: "（ ", with: "（")
+            .replacingOccurrences(of: " ）", with: "）")
+            .replacingOccurrences(of: "（）", with: "")
+            .replacingOccurrences(of: "()", with: "")
+            .replacingOccurrences(of: "、）", with: "）")
+            .replacingOccurrences(of: "（、", with: "（")
+            .trimmingCharacters(in: CharacterSet(charactersIn: " ·:：;；,，、→"))
+        guard s.count > maxLen else { return s }
+        let prefix = String(s.prefix(maxLen))
+        if let cut = prefix.lastIndex(where: { $0 == "。" || $0 == "；" }), prefix.distance(from: prefix.startIndex, to: cut) >= 24 {
+            return String(prefix[...cut])
+        }
+        return prefix.trimmingCharacters(in: CharacterSet(charactersIn: " ·:：;；,，、")) + "…"
+    }
+
+    static func shortProjectTag(_ raw: String, maxLen: Int = 6) -> String {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.isEmpty { return L("项目", "Item") }
+        let low = clean.lowercased()
+        if low == "dse-rsi" || low == "dse" { return "DSE" }
+        if low == "splicekv" { return "Splice" }
+        if low == "diagrtl" { return "Diag" }
+        if low == "vibedeck" { return "Vibe" }
+        if clean.count <= maxLen { return clean }
+        return String(clean.prefix(maxLen))
+    }
+
+    static func shortCriticalCapsulePhrase(for issue: NotchIssue) -> String {
+        let phrase: String
+        if issue.id.hasPrefix("quota-empty:") {
+            let p = issue.projectOrSource
+            if p.contains("三方") || p.contains("3P") {
+                phrase = L("三方额度用完", "3P Quota 0%")
+            } else if p.contains("Gemini") {
+                phrase = L("Gemini用完", "Gemini 0%")
+            } else if p.contains("Claude") {
+                phrase = L("Claude用完", "Claude 0%")
+            } else if p.contains("Codex") {
+                phrase = L("Codex用完", "Codex 0%")
+            } else {
+                phrase = String(p.prefix(6)) + L("额度用完", " 0%")
+            }
+        } else {
+            let tag = shortProjectTag(issue.projectOrSource, maxLen: 6)
+            if issue.isDecision {
+                phrase = L("\(tag)等你定", "\(tag) needed")
+            } else if issue.categoryLabel.contains("失败") || issue.title.contains("失败") || issue.pillHeadline.contains("出错") {
+                phrase = L("\(tag)出错", "\(tag) fail")
+            } else {
+                phrase = L("\(tag)卡住", "\(tag) stuck")
+            }
+        }
+        return phrase.count > 10 ? String(phrase.prefix(10)) : phrase
+    }
+
+    static func plainRunningTaskTitle(_ task: MonitoredTask) -> (label: String, detail: String) {
+        let lowerTitle = task.title.lowercased()
+        let lowerCmd = (task.commandPreview ?? "").lowercased()
+        let lowerPhase = task.phaseText.lowercased()
+        let combined = "\(lowerTitle) \(lowerCmd) \(lowerPhase)"
+
+        let label: String = {
+            switch task.source {
+            case .agyRound:
+                return L("自动推进主控", "Round supervisor")
+            case .swarm:
+                return L("多代理协作任务", "Swarm run")
+            case .agyJob:
+                if combined.contains("colab") {
+                    return L("Colab 云端实验", "Colab run")
+                }
+                if combined.contains("finetune") || combined.contains("train") || combined.contains("micro_ft")
+                    || combined.contains("-bg") || combined.contains("1.5b") || combined.contains("15b") {
+                    return L("模型训练与微调实验", "Model training run")
+                }
+                if combined.contains("eval") || combined.contains("bench") || combined.contains("sweep") {
+                    return L("批量评测任务", "Evaluation sweep")
+                }
+                return L("后台实验任务", "Background job")
+            case .wslAgent, .wslSched:
+                if combined.contains("gem5") || combined.contains("sim") || combined.contains("rtl") {
+                    return L("WSL 仿真任务", "WSL simulation")
+                }
+                if combined.contains("pytest") || combined.contains("test") {
+                    return L("WSL 测试任务", "WSL test run")
+                }
+                return L("WSL 后台任务", "WSL background task")
+            case .agentReport:
+                let cleanLane = plainOwnerText(task.title, maxLen: 24)
+                return cleanLane.isEmpty ? L("后台推进任务", "Background lane") : cleanLane
+            case .orcaAgent, .orcaWorker:
+                return L("交互会话", "Agent session")
+            }
+        }()
+
+        let rawPhase = task.phaseText.lowercased().contains("orchestration message")
+            ? L("正在处理协同消息", "Handling orchestration message")
+            : task.phaseText
+        let normalizedPhase: String = {
+            let low = rawPhase.lowercased()
+            if low.contains("heartbeat") || low.contains("synced=") || low.contains("alive=true") {
+                return L("云端实验正常运行中，正在同步产物", "Cloud run active and syncing outputs")
+            }
+            if rawPhase.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("…")
+                || low.contains("e-4") || low.contains("e-5") {
+                return L("模型训练与指标验证进行中", "Training and validation in progress")
+            }
+            return rawPhase
+        }()
+        let cleanedPhase = plainOwnerText(normalizedPhase, maxLen: 90)
+        let cleanedTitle = plainOwnerText(task.title, maxLen: 90)
+        let detail: String = {
+            if !cleanedPhase.isEmpty && cleanedPhase != label && cleanedPhase != task.project {
+                return cleanedPhase
+            }
+            if !cleanedTitle.isEmpty && cleanedTitle != label && cleanedTitle != task.project {
+                return cleanedTitle
+            }
+            return task.host == .mac ? L("本机正在执行", "Running on Mac") : L("WSL 正在执行", "Running on WSL")
+        }()
+        return (label, detail)
+    }
 }
 
 enum NotchIssueSeverity: Int, Comparable {
@@ -1337,10 +1620,20 @@ enum NotchIssueAction: Equatable {
     case openDashboardDetail(String)
 }
 
+struct NotchIssueGroup: Equatable {
+    var active: [NotchIssue] = []
+    var decisions: [NotchIssue] = []
+    var problems: [NotchIssue] = []
+    var acknowledged: [NotchIssue] = []
+    var paused: [NotchIssue] = []
+    var expired: [NotchIssue] = []
+}
+
 struct NotchIssue: Identifiable, Equatable {
     var id: String
     var severity: NotchIssueSeverity
     var priorityRank: Int = 0
+    var isDecision: Bool = false
     var categoryLabel: String
     var projectOrSource: String
     var pillHeadline: String
@@ -1355,17 +1648,69 @@ struct NotchIssue: Identifiable, Equatable {
     var orcaPendingItem: OrcaPendingItem? = nil
     var options: [String] = []
 
+    private static func isInternalToolBug(kind: String, options: [String], text: String) -> Bool {
+        let lowerKind = kind.lowercased()
+        if lowerKind == "discuss" || lowerKind == "decision" || !options.isEmpty { return false }
+        let needles = ["自锁", "信号锁", "文件锁", "重入", "退出时序", "退出码", "traceback", "hook", "在修", "修复中", "needs_fix", "rework"]
+        let lower = text.lowercased()
+        return needles.contains { lower.contains($0) }
+    }
+
+    private static func plainToolBugCopy(project: String, raw: String) -> (pill: String, title: String, detail: String) {
+        let low = raw.lowercased()
+        if low.contains("锁死") || low.contains("自锁") || low.contains("信号锁") || low.contains("文件锁") {
+            return (
+                L("\(project) 检查任务遇到工具锁冲突", "\(project) check hit an internal lock conflict"),
+                L("\(project) 检查任务卡住（工具内部锁冲突，正在修）", "\(project) check stalled on an internal lock conflict"),
+                L("原因：程序退出时触发了信号锁冲突导致未能释放状态，已在自动处理，不需要你手动介入。", "An internal exit-hook lock conflict stalled cleanup; it is being fixed automatically.")
+            )
+        }
+        let cleaned = NotchPlainText.plainOwnerText(raw, maxLen: 140)
+        return (
+            L("\(project) 后台工具有报错提醒", "\(project) background tool notice"),
+            L("\(project) 后台任务遇到工具问题（自动处理中）", "\(project) background task hit a tool issue"),
+            cleaned.isEmpty ? L("后台脚本运行异常，正在自动排查处理。", "Background script hit an internal error and is recovering.") : cleaned
+        )
+    }
+
     static func collect(
         orca: OrcaSnapshot,
         quota: NotchQuotaSummary,
         mainline: MBRoot?,
         health: NerfReport,
         unconfirmedLogins: [AccountPresence],
+        pausedProjects: [String: String] = [:],
         dismissedIDs: Set<String> = [],
         now: TimeInterval
     ) -> [NotchIssue] {
+        collectGrouped(
+            orca: orca,
+            quota: quota,
+            mainline: mainline,
+            health: health,
+            unconfirmedLogins: unconfirmedLogins,
+            pausedProjects: pausedProjects,
+            dismissedIDs: dismissedIDs,
+            now: now
+        ).active
+    }
+
+    static func collectGrouped(
+        orca: OrcaSnapshot,
+        quota: NotchQuotaSummary,
+        mainline: MBRoot?,
+        health: NerfReport,
+        unconfirmedLogins: [AccountPresence],
+        pausedProjects: [String: String] = [:],
+        dismissedIDs: Set<String> = [],
+        now: TimeInterval
+    ) -> NotchIssueGroup {
         var out: [NotchIssue] = []
+        var pausedOut: [NotchIssue] = []
+        var expiredOut: [NotchIssue] = []
         var coveredUrgentProjects = Set<String>()
+        var coveredDecisionProjects = Set<String>()
+        let decisionMaxAge: TimeInterval = 48 * 3600
 
         func durSuffix(_ ts: TimeInterval?) -> String {
             guard let ts, ts > 0, now - ts >= 60 else { return "" }
@@ -1377,18 +1722,59 @@ struct NotchIssue: Identifiable, Equatable {
             guard let info = item.botAlert else { continue }
             let proj = OrcaMonitor.canonicalProjectName(info.project ?? item.title)
             let pKey = OrcaMonitor.canonicalProjectKey(proj)
-            if !pKey.isEmpty { coveredUrgentProjects.insert(pKey) }
-            let isDecision = ["discuss", "decision"].contains(info.kind.lowercased())
+            let isDecision = ["discuss", "decision"].contains(info.kind.lowercased()) || !info.options.isEmpty
             let dur = durSuffix(info.createdAt)
+            if pausedProjects[pKey] != nil {
+                pausedOut.append(NotchIssue(
+                    id: item.id,
+                    severity: .warning,
+                    priorityRank: 7,
+                    isDecision: isDecision,
+                    categoryLabel: L("已暂停", "Paused"),
+                    projectOrSource: proj.isEmpty ? info.sourceLabel : proj,
+                    pillHeadline: L("\(proj) 已暂停", "\(proj) paused"),
+                    title: L("\(proj) 已按主人决定暂停（暂停前的旧提醒）", "\(proj) paused by owner"),
+                    detail: L("该项目已暂停推进，暂停前的待处理提醒已折叠。", "This project is paused by the owner; prior alert is folded."),
+                    sinceAt: info.createdAt,
+                    timeNote: L("已暂停推进", "Paused"),
+                    actionLabel: L("查看项目", "View Project"),
+                    action: .openTab(.projects),
+                    botAlertItem: item
+                ))
+                continue
+            }
+            if !pKey.isEmpty { coveredUrgentProjects.insert(pKey) }
+            let combined = item.title + " " + item.preview
+            if isInternalToolBug(kind: info.kind, options: info.options, text: combined) {
+                let bugCopy = plainToolBugCopy(project: proj.isEmpty ? info.sourceLabel : proj, raw: combined)
+                out.append(NotchIssue(
+                    id: item.id,
+                    severity: .warning,
+                    priorityRank: 4,
+                    isDecision: false,
+                    categoryLabel: L("提醒", "Notice"),
+                    projectOrSource: proj.isEmpty ? info.sourceLabel : proj,
+                    pillHeadline: bugCopy.pill,
+                    title: bugCopy.title,
+                    detail: bugCopy.detail,
+                    sinceAt: info.createdAt,
+                    actionLabel: L("打开会话", "Open"),
+                    action: .focusBotAlert(item),
+                    docPath: info.filePath,
+                    botAlertItem: item
+                ))
+                continue
+            }
             let headline = isDecision
                 ? L("\(proj) 等你拍板\(dur)", "\(proj) needs decision\(dur)")
                 : L("\(proj) 卡住\(dur)", "\(proj) blocked\(dur)")
-            let cleanTitle = NotchPlainText.sanitize(item.title, maxLen: 120)
-            let cleanDetail = NotchPlainText.sanitize(item.preview, maxLen: 360)
-            out.append(NotchIssue(
+            let cleanTitle = NotchPlainText.plainOwnerText(item.title, maxLen: 110)
+            let cleanDetail = NotchPlainText.plainOwnerText(item.preview, maxLen: 200)
+            let issue = NotchIssue(
                 id: item.id,
                 severity: .critical,
                 priorityRank: isDecision ? 0 : 1,
+                isDecision: isDecision,
                 categoryLabel: isDecision ? L("需拍板", "Decision") : L("卡住", "Blocked"),
                 projectOrSource: proj.isEmpty ? info.sourceLabel : proj,
                 pillHeadline: headline,
@@ -1400,7 +1786,13 @@ struct NotchIssue: Identifiable, Equatable {
                 docPath: info.filePath,
                 botAlertItem: item,
                 options: info.options
-            ))
+            )
+            if isDecision && info.createdAt > 0 && (now - info.createdAt > decisionMaxAge) {
+                expiredOut.append(issue)
+                continue
+            }
+            if isDecision && !pKey.isEmpty { coveredDecisionProjects.insert(pKey) }
+            out.append(issue)
         }
 
         // 2) Orca approvals & inbox questions
@@ -1409,47 +1801,100 @@ struct NotchIssue: Identifiable, Equatable {
             let rawProj = (subLast?.isEmpty == false ? subLast! : item.title)
             let proj = OrcaMonitor.canonicalProjectName(rawProj)
             let pKey = OrcaMonitor.canonicalProjectKey(proj)
-            if !pKey.isEmpty { coveredUrgentProjects.insert(pKey) }
+            if OrcaMonitor.isResidentBotProject(proj) { continue }
+            if pausedProjects[pKey] != nil {
+                pausedOut.append(NotchIssue(
+                    id: item.id,
+                    severity: .warning,
+                    priorityRank: 7,
+                    isDecision: true,
+                    categoryLabel: L("已暂停", "Paused"),
+                    projectOrSource: proj.isEmpty ? "Orca" : proj,
+                    pillHeadline: L("\(proj) 已暂停", "\(proj) paused"),
+                    title: L("\(proj) 已按主人决定暂停（暂停前的旧待办）", "\(proj) paused by owner"),
+                    detail: NotchPlainText.plainOwnerText(item.preview, maxLen: 160),
+                    sinceAt: item.updatedAt,
+                    timeNote: L("已暂停（主人决定）", "Paused (owner)"),
+                    actionLabel: L("查看项目", "View Project"),
+                    action: .openTab(.projects),
+                    orcaPendingItem: item
+                ))
+                continue
+            }
             let dur = durSuffix(item.updatedAt)
             let headline = L("\(proj) 等你确认\(dur)", "\(proj) to confirm\(dur)")
-            out.append(NotchIssue(
+            let issue = NotchIssue(
                 id: item.id,
                 severity: .critical,
                 priorityRank: 0,
+                isDecision: true,
                 categoryLabel: item.kind == .approval ? L("待批准", "Approval") : L("待回复", "Inbox"),
                 projectOrSource: proj.isEmpty ? "Orca" : proj,
                 pillHeadline: headline,
-                title: NotchPlainText.sanitize(item.title, maxLen: 120),
-                detail: NotchPlainText.sanitize(item.preview, maxLen: 360),
+                title: NotchPlainText.plainOwnerText(item.title, maxLen: 120),
+                detail: NotchPlainText.plainOwnerText(item.preview, maxLen: 240),
                 sinceAt: item.updatedAt,
                 actionLabel: L("打开会话", "Open"),
                 action: .focusOrcaPending(item),
                 orcaPendingItem: item
-            ))
+            )
+            if item.updatedAt > 0 && (now - item.updatedAt > decisionMaxAge) {
+                expiredOut.append(issue)
+                continue
+            }
+            if !pKey.isEmpty {
+                coveredUrgentProjects.insert(pKey)
+                coveredDecisionProjects.insert(pKey)
+            }
+            out.append(issue)
         }
 
-        // 3) Mainline anchor owner decisions
+        // 3) Mainline anchor owner decisions (respecting owner-paused projects in hold.json & 48h expiry)
         for p in mainline?.projects ?? [] where p.statusKind == "owner" {
             let pKey = OrcaMonitor.canonicalProjectKey(p.name)
-            if coveredUrgentProjects.contains(pKey) { continue }
+            if coveredDecisionProjects.contains(pKey) { continue }
             guard let rawOwner = p.shell?.board?.owner?.trimmingCharacters(in: .whitespacesAndNewlines), !rawOwner.isEmpty else { continue }
             let proj = OrcaMonitor.canonicalProjectName(p.name)
             let since = p.shell?.pendingSince ?? p.shell?.board?.progressAt
+            if let pauseReason = pausedProjects[pKey] {
+                pausedOut.append(NotchIssue(
+                    id: "mainline-owner:\(pKey)",
+                    severity: .warning,
+                    priorityRank: 7,
+                    isDecision: true,
+                    categoryLabel: L("已暂停", "Paused"),
+                    projectOrSource: proj,
+                    pillHeadline: L("\(proj) 已暂停", "\(proj) paused"),
+                    title: L("\(proj) 已按主人决定暂停（暂停前旧待拍板）", "\(proj) paused by owner"),
+                    detail: L("已按主人决定暂停推进：", "Paused by owner: ") + NotchPlainText.plainOwnerText(pauseReason, maxLen: 140),
+                    sinceAt: since,
+                    timeNote: L("已暂停（主人决定）", "Paused (owner)"),
+                    actionLabel: L("查看项目", "View Project"),
+                    action: .openMainlineProject(p.key)
+                ))
+                continue
+            }
             let dur = durSuffix(since)
             let headline = L("\(proj) 等你拍板\(dur)", "\(proj) needs decision\(dur)")
-            out.append(NotchIssue(
+            let issue = NotchIssue(
                 id: "mainline-owner:\(pKey)",
                 severity: .critical,
                 priorityRank: 0,
+                isDecision: true,
                 categoryLabel: L("需拍板", "Decision"),
                 projectOrSource: proj,
                 pillHeadline: headline,
                 title: L("\(proj) 有事项等你拍板", "\(proj) awaits your decision"),
-                detail: NotchPlainText.sanitize(rawOwner, maxLen: 360),
+                detail: NotchPlainText.plainOwnerText(rawOwner, maxLen: 220),
                 sinceAt: since,
                 actionLabel: L("查看项目", "View Project"),
                 action: .openMainlineProject(p.key)
-            ))
+            )
+            if let since, since > 0, (now - since > decisionMaxAge) {
+                expiredOut.append(issue)
+                continue
+            }
+            out.append(issue)
         }
 
         // 4) Quota exhausted (0%) -> critical; quota tight (1...15%) -> warning
@@ -1513,10 +1958,45 @@ struct NotchIssue: Identifiable, Equatable {
             let pKey = OrcaMonitor.canonicalProjectKey(proj)
             if coveredUrgentProjects.contains(pKey) { continue }
             let since = task.lastActivityAt ?? task.startedAt
+            let rawText = task.phaseText.isEmpty ? task.title : task.phaseText
+            if pausedProjects[pKey] != nil {
+                pausedOut.append(NotchIssue(
+                    id: "task:\(task.id)",
+                    severity: .warning,
+                    priorityRank: 7,
+                    categoryLabel: L("已暂停", "Paused"),
+                    projectOrSource: proj.isEmpty ? task.hostLabel : proj,
+                    pillHeadline: L("\(proj) 已暂停", "\(proj) paused"),
+                    title: L("\(proj) 已按主人决定暂停", "\(proj) paused by owner"),
+                    detail: L("该项目已暂停推进，相关旧状态已折叠。", "This project is paused; old task status is folded."),
+                    sinceAt: since,
+                    timeNote: L("已暂停推进", "Paused"),
+                    actionLabel: L("查看项目", "View Project"),
+                    action: .openTab(.projects)
+                ))
+                continue
+            }
+            if isInternalToolBug(kind: "blocked", options: [], text: task.title + " " + rawText) {
+                let bugCopy = plainToolBugCopy(project: proj.isEmpty ? task.hostLabel : proj, raw: task.title + " " + rawText)
+                out.append(NotchIssue(
+                    id: "task:\(task.id)",
+                    severity: .warning,
+                    priorityRank: 4,
+                    categoryLabel: L("提醒", "Notice"),
+                    projectOrSource: proj.isEmpty ? task.hostLabel : proj,
+                    pillHeadline: bugCopy.pill,
+                    title: bugCopy.title,
+                    detail: bugCopy.detail,
+                    sinceAt: since,
+                    actionLabel: L("打开终端", "Open Terminal"),
+                    action: .focusTask(task)
+                ))
+                continue
+            }
             let dur = durSuffix(since)
             let isFail = task.status == .failed
             let headline = isFail ? L("\(proj) 出错\(dur)", "\(proj) failed\(dur)") : L("\(proj) 卡住\(dur)", "\(proj) blocked\(dur)")
-            let detail = NotchPlainText.sanitize(task.phaseText.isEmpty ? task.title : task.phaseText, maxLen: 300)
+            let detail = NotchPlainText.plainOwnerText(rawText, maxLen: 200)
             out.append(NotchIssue(
                 id: "task:\(task.id)",
                 severity: .critical,
@@ -1524,7 +2004,7 @@ struct NotchIssue: Identifiable, Equatable {
                 categoryLabel: isFail ? L("运行失败", "Failed") : L("任务卡住", "Blocked"),
                 projectOrSource: proj.isEmpty ? task.hostLabel : proj,
                 pillHeadline: headline,
-                title: NotchPlainText.sanitize(task.title.isEmpty ? headline : task.title, maxLen: 120),
+                title: NotchPlainText.plainOwnerText(task.title.isEmpty ? headline : task.title, maxLen: 110),
                 detail: detail,
                 sinceAt: since,
                 actionLabel: L("打开终端", "Open Terminal"),
@@ -1625,15 +2105,25 @@ struct NotchIssue: Identifiable, Equatable {
             ))
         }
 
-        return out
-            .filter { !dismissedIDs.contains($0.id) }
-            .sorted { a, b in
-                if a.severity != b.severity { return a.severity < b.severity }
-                if a.priorityRank != b.priorityRank { return a.priorityRank < b.priorityRank }
-                let ta = a.sinceAt ?? 0, tb = b.sinceAt ?? 0
-                if ta != tb { return ta > tb }
-                return a.id < b.id
-            }
+        let sortIssues: (NotchIssue, NotchIssue) -> Bool = { a, b in
+            if a.severity != b.severity { return a.severity < b.severity }
+            if a.priorityRank != b.priorityRank { return a.priorityRank < b.priorityRank }
+            let ta = a.sinceAt ?? 0, tb = b.sinceAt ?? 0
+            if ta != tb { return ta > tb }
+            return a.id < b.id
+        }
+        let active = out.filter { !dismissedIDs.contains($0.id) }.sorted(by: sortIssues)
+        let decisions = active.filter(\.isDecision)
+        let problems = active.filter { !$0.isDecision }
+        let acknowledged = out.filter { dismissedIDs.contains($0.id) }.sorted(by: sortIssues)
+        return NotchIssueGroup(
+            active: active,
+            decisions: decisions,
+            problems: problems,
+            acknowledged: acknowledged,
+            paused: pausedOut.sorted(by: sortIssues),
+            expired: expiredOut.sorted(by: sortIssues)
+        )
     }
 }
 
@@ -1654,13 +2144,44 @@ struct NotchPillAlert: Equatable {
     var showsBadge: Bool
 }
 
+enum NotchCapsuleDotLevel: Equatable {
+    case green
+    case orange
+    case red
+    case gray
+}
+
+struct NotchCapsuleModel: Equatable {
+    var dot: NotchCapsuleDotLevel
+    var runningCount: Int
+    var decisionCount: Int
+    var criticalPhrase: String?
+    var topCriticalIsDecision: Bool
+    var tooltip: String
+}
+
+struct NotchCapsuleLayout: Equatable {
+    var totalWidth: CGFloat
+    var runningRange: ClosedRange<CGFloat>
+    var decisionRange: ClosedRange<CGFloat>
+    var criticalRange: ClosedRange<CGFloat>?
+}
+
 final class NotchHUDState: ObservableObject {
     @Published var orca = OrcaSnapshot()
     @Published var quota = NotchQuotaSummary()
     @Published var issues: [NotchIssue] = []
+    @Published var decisions: [NotchIssue] = []
+    @Published var problems: [NotchIssue] = []
+    @Published var runningTasks: [MonitoredTask] = []
+    @Published var acknowledgedIssues: [NotchIssue] = []
+    @Published var pausedIssues: [NotchIssue] = []
+    @Published var pausedProjects: [String: String] = [:]
+    @Published var hasInitialScan: Bool = false
     @Published var mainline: MBRoot? = nil
     @Published var health = NerfReport()
     @Published var unconfirmedLogins: [AccountPresence] = []
+    @Published var scanReport = ScanReport()
     @Published var dismissedIssueIDs: Set<String> = []
     @Published var pillAlert: NotchPillAlert? = nil
     @Published var placements: [UInt32: NotchGeometry.Placement] = [:]
@@ -1670,7 +2191,8 @@ final class NotchHUDState: ObservableObject {
     @Published var hoveredScreenID: UInt32? = nil
     @Published var menuBarAnchorFractionX: CGFloat = 0.5
     @Published var menuBarPillWidth: CGFloat = 186
-    @Published var activeTab: NotchHubTab = .issues
+    @Published var activeTab: NotchHubTab = .projects
+    @Published var activeToolSection: NotchToolSection = .health
     @Published var activeReplyOpen: Bool = false
     @Published var toastByScreen: [UInt32: String] = [:]
     @Published var screenCount: Int = 1
@@ -1719,14 +2241,25 @@ final class NotchHUDController: NSObject {
     private var toastClearWork: DispatchWorkItem?
     private var latestReport = ScanReport()
     private var openDashboardAction: ((String?) -> Void)?
+    private var onQuitAction: (() -> Void)?
+    private var onCleanOrphansAction: (() -> Void)?
+    private var onRefreshHealthAction: ((@escaping (NerfReport) -> Void) -> Void)?
     private var started = false
 
     private override init() { super.init() }
 
-    func start(openDashboard: @escaping (String?) -> Void) {
+    func start(
+        openDashboard: @escaping (String?) -> Void,
+        onQuit: @escaping () -> Void = {},
+        onCleanOrphans: @escaping () -> Void = {},
+        onRefreshHealth: @escaping (@escaping (NerfReport) -> Void) -> Void = { $0(NerfDetector.shared.snapshot()) }
+    ) {
         guard !started else { return }
         started = true
         self.openDashboardAction = openDashboard
+        self.onQuitAction = onQuit
+        self.onCleanOrphansAction = onCleanOrphans
+        self.onRefreshHealthAction = onRefreshHealth
 
         // `io.github.xixilys.vibedeck.openTasks` (distributed notification): open the hub on the 项目 tab of the
         // screen under the pointer. Lets scripts and the owner's bots jump straight to the board without a hotkey.
@@ -1739,6 +2272,21 @@ final class NotchHUDController: NSObject {
             self.state.activeTab = .projects
             if self.state.visualExpandedScreenID == nil { self.toggleDrawerOnActiveScreen() }
         })
+        for (name, tab) in [
+            ("io.github.xixilys.vibedeck.openDecisions", NotchHubTab.decisions),
+            ("io.github.xixilys.vibedeck.openIssues", NotchHubTab.issues),
+            ("io.github.xixilys.vibedeck.openProjects", NotchHubTab.projects),
+            ("io.github.xixilys.vibedeck.openQuotas", NotchHubTab.quotas),
+            ("io.github.xixilys.vibedeck.openTools", NotchHubTab.tools),
+            ("io.github.xixilys.vibedeck.openSettings", NotchHubTab.settings),
+        ] {
+            distributedObservers.append(dnc.addObserver(forName: Notification.Name(name),
+                                                        object: nil, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                self.state.activeTab = tab
+                if self.state.visualExpandedScreenID == nil { self.toggleDrawerOnActiveScreen() }
+            })
+        }
 
         distributedObservers.append(dnc.addObserver(forName: Notification.Name("io.github.xixilys.vibedeck.openBoardWindow"),
                                                     object: nil, queue: .main) { _ in
@@ -1927,7 +2475,7 @@ final class NotchHUDController: NSObject {
     func jumpToTopAttention() {
         let targetScreen = menuBarStatusItem?.button?.window?.screen ?? NSScreen.main ?? NotchGeometry.sortedScreens().first
         let targetSID = state.visualExpandedScreenID ?? state.hoveredScreenID ?? targetScreen.map { NotchGeometry.screenID(for: $0) }
-        if let top = state.issues.first {
+        if let top = state.decisions.first ?? state.problems.first ?? state.issues.first {
             executeIssueAction(top, onScreenID: targetSID)
             return
         }
@@ -1941,7 +2489,7 @@ final class NotchHUDController: NSObject {
             OrcaMonitor.shared.focusItem(first)
             return
         }
-        state.activeTab = .issues
+        state.activeTab = Self.defaultTab(decisionsCount: state.decisions.count, problemsCount: state.problems.count)
         if state.visualExpandedScreenID == nil {
             toggleDrawerOnActiveScreen()
         }
@@ -1972,13 +2520,36 @@ final class NotchHUDController: NSObject {
                 toggleDrawerOnActiveScreen()
             }
         case .openDashboardDetail(let page):
-            collapseDrawer()
-            openDashboardAction?(page)
+            openToolsSection(detailPage: page)
+        }
+    }
+
+    func openToolsSection(detailPage: String?) {
+        let section: NotchToolSection
+        if detailPage == DashboardView.accountsPage {
+            section = .accounts
+        } else if detailPage == "__system" {
+            section = .system
+        } else if detailPage == "__network" {
+            section = .network
+        } else {
+            section = .health
+        }
+        state.activeToolSection = section
+        state.activeTab = .tools
+        if state.visualExpandedScreenID == nil {
+            toggleDrawerOnActiveScreen()
         }
     }
 
     func dismissLocalIssue(_ issue: NotchIssue) {
         state.dismissedIssueIDs.insert(issue.id)
+        rebuildIssues()
+        reconcileAllPanels()
+    }
+
+    func restoreDismissedIssue(_ issue: NotchIssue) {
+        state.dismissedIssueIDs.remove(issue.id)
         rebuildIssues()
         reconcileAllPanels()
     }
@@ -2058,6 +2629,8 @@ final class NotchHUDController: NSObject {
 
     func update(report: ScanReport, health: NerfReport = NerfDetector.shared.snapshot()) {
         latestReport = report
+        state.hasInitialScan = true
+        state.scanReport = report
         let nextVitals = NotchSystemVitals(
             cpuPct: vitalsStore.vitals.cpuPct ?? SystemMonitor.shared.latest.cpu.map { max(0, min(100, Int(round($0 * 100)))) },
             freeMemPct: report.freePercentage,
@@ -2083,18 +2656,49 @@ final class NotchHUDController: NSObject {
         reconcileAllPanels()
     }
 
+    static func liveRunningTasks(from orca: OrcaSnapshot) -> [MonitoredTask] {
+        orca.tasks.filter { $0.status == .running && !OrcaMonitor.isResidentBotProject($0.project) }
+    }
+
+    static func defaultTab(decisionsCount: Int, problemsCount: Int) -> NotchHubTab {
+        if decisionsCount > 0 { return .decisions }
+        if problemsCount > 0 { return .issues }
+        return .projects
+    }
+
     func rebuildIssues(now: TimeInterval = Date().timeIntervalSince1970) {
-        let next = NotchIssue.collect(
+        let paused = NotchHoldReader.load()
+        if state.pausedProjects != paused {
+            state.pausedProjects = paused
+        }
+        let running = Self.liveRunningTasks(from: state.orca)
+        if state.runningTasks != running {
+            state.runningTasks = running
+        }
+        let grouped = NotchIssue.collectGrouped(
             orca: state.orca,
             quota: state.quota,
             mainline: state.mainline,
             health: state.health,
             unconfirmedLogins: state.unconfirmedLogins,
+            pausedProjects: paused,
             dismissedIDs: state.dismissedIssueIDs,
             now: now
         )
-        if state.issues != next {
-            state.issues = next
+        if state.decisions != grouped.decisions {
+            state.decisions = grouped.decisions
+        }
+        if state.problems != grouped.problems {
+            state.problems = grouped.problems
+        }
+        if state.issues != grouped.active {
+            state.issues = grouped.active
+        }
+        if state.acknowledgedIssues != grouped.acknowledged {
+            state.acknowledgedIssues = grouped.acknowledged
+        }
+        if state.pausedIssues != grouped.paused {
+            state.pausedIssues = grouped.paused
         }
         syncPillClockTimer()
     }
@@ -2240,6 +2844,8 @@ final class NotchHUDController: NSObject {
 
     static func capsuleSummary(
         issues: [NotchIssue],
+        acknowledgedCount: Int = 0,
+        hasInitialScan: Bool = true,
         orca: OrcaSnapshot,
         quota: NotchQuotaSummary,
         config: NotchConfig
@@ -2262,44 +2868,157 @@ final class NotchHUDController: NSObject {
         if config.showTokens && quota.todayTokensText != "0" {
             parts.append(quota.todayTokensText)
         }
+        if acknowledgedCount > 0 {
+            return (false, false, L("正常（\(acknowledgedCount) 条已知晓）", "OK (\(acknowledgedCount) acked)"), parts.isEmpty ? nil : parts.joined(separator: " · "))
+        }
+        if !hasInitialScan {
+            return (false, false, L("检测中…", "Checking…"), parts.isEmpty ? nil : parts.joined(separator: " · "))
+        }
         return (false, false, L("正常", "OK"), parts.isEmpty ? nil : parts.joined(separator: " · "))
     }
 
-    private func collapsedDimensions(hasToast: Bool) -> (wingWidth: CGFloat, noNotchWidth: CGFloat) {
-        let cfg = NotchConfig.shared
-        let summary = Self.capsuleSummary(issues: state.issues, orca: state.orca, quota: state.quota, config: cfg)
-        let primaryW = (summary.primaryText as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11, weight: .bold)]).width
-        let secondaryW = summary.secondaryText.map {
-            (" · " + $0 as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10.5, weight: .medium)]).width
-        } ?? 0
-        var noNotch = ceil(primaryW + secondaryW + 46)
-        if !summary.isIssue && cfg.showPoolDots && !state.quota.pools.isEmpty {
-            noNotch += CGFloat(min(6, state.quota.pools.count)) * 7 + 8
+    static func capsuleModel(
+        decisions: [NotchIssue],
+        problems: [NotchIssue],
+        runningCount: Int,
+        acknowledgedCount: Int = 0,
+        hasInitialScan: Bool = true,
+        orca: OrcaSnapshot
+    ) -> NotchCapsuleModel {
+        let topRedProblem = problems.first { $0.severity == .critical }
+        let topRedDecision = decisions.first
+        let hasRed = (topRedDecision != nil || topRedProblem != nil)
+        let hasOrange = !hasRed && !problems.isEmpty
+        let dot: NotchCapsuleDotLevel = {
+            if hasRed { return .red }
+            if hasOrange { return .orange }
+            return (hasInitialScan && orca.anyReachable) ? .green : .gray
+        }()
+        let criticalIssue = topRedProblem ?? topRedDecision
+        let criticalPhrase = criticalIssue.map { NotchPlainText.shortCriticalCapsulePhrase(for: $0) }
+        let topIsDecision = (topRedProblem == nil && topRedDecision != nil)
+
+        var lines: [String] = [
+            L("在跑 \(runningCount) 项 · 等你定 \(decisions.count) 项", "Running \(runningCount) · Decisions \(decisions.count)")
+        ]
+        if !decisions.isEmpty {
+            lines.append(L("等你拍板：", "Needs decision:"))
+            for d in decisions.prefix(4) {
+                lines.append("  · \(d.projectOrSource)：\(d.title)")
+            }
         }
-        noNotch = min(380, max(112, noNotch))
-        if hasToast {
-            noNotch = max(noNotch, 196)
+        if !problems.isEmpty {
+            lines.append(L("当前问题：", "Problems:"))
+            for p in problems.prefix(4) {
+                lines.append("  · [\(p.categoryLabel)] \(p.title)")
+            }
+        }
+        if acknowledgedCount > 0 {
+            lines.append(L("另有 \(acknowledgedCount) 条已知晓", "+\(acknowledgedCount) acknowledged"))
         }
 
-        let wing: CGFloat = summary.isIssue ? 116 : 96
+        return NotchCapsuleModel(
+            dot: dot,
+            runningCount: runningCount,
+            decisionCount: decisions.count,
+            criticalPhrase: criticalPhrase,
+            topCriticalIsDecision: topIsDecision,
+            tooltip: lines.joined(separator: "\n")
+        )
+    }
+
+    static func capsuleLayout(model: NotchCapsuleModel, hasToast: Bool = false) -> NotchCapsuleLayout {
+        if hasToast {
+            return NotchCapsuleLayout(
+                totalWidth: 196,
+                runningRange: 20...95,
+                decisionRange: 96...176,
+                criticalRange: nil
+            )
+        }
+        let labelFont = NSFont.systemFont(ofSize: 11, weight: .medium)
+        let numFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .bold)
+        let critFont = NSFont.systemFont(ofSize: 11, weight: .bold)
+        let sepW = ("·" as NSString).size(withAttributes: [.font: labelFont]).width
+
+        let runLabelW = (L("在跑", "Run") as NSString).size(withAttributes: [.font: labelFont]).width
+        let runNumW = ("\(model.runningCount)" as NSString).size(withAttributes: [.font: numFont]).width
+        let runW = runLabelW + 3 + runNumW
+
+        let decLabelW = (L("等你定", "Decide") as NSString).size(withAttributes: [.font: labelFont]).width
+        let decNumW = ("\(model.decisionCount)" as NSString).size(withAttributes: [.font: numFont]).width
+        let decW = decLabelW + 3 + decNumW
+
+        let critW: CGFloat = model.criticalPhrase.map {
+            ($0 as NSString).size(withAttributes: [.font: critFont]).width
+        } ?? 0
+
+        // Matches MenuBarPillView: 3pt outer + 9pt inner + 10pt dot + 5pt spacing
+        let leadingOffset: CGFloat = 3 + 9 + 10 + 5
+        let gap: CGFloat = 5
+        var contentW = leadingOffset + runW + gap + sepW + gap + decW + 9 + 3
+        if model.criticalPhrase != nil {
+            contentW += gap + sepW + gap + critW
+        }
+        let totalW = ceil(min(340, max(136, contentW)))
+        let centeringOffset = max(0, (totalW - contentW) / 2)
+
+        let runStart = centeringOffset + leadingOffset
+        let runEnd = runStart + runW
+        let decStart = runEnd + gap + sepW + gap
+        let decEnd = decStart + decW
+        let critRange: ClosedRange<CGFloat>? = model.criticalPhrase.map { _ in
+            let cs = decEnd + gap + sepW + gap
+            return (cs - 2)...(cs + critW + 3)
+        }
+        return NotchCapsuleLayout(
+            totalWidth: totalW,
+            runningRange: (runStart - 2)...(runEnd + 2),
+            decisionRange: (decStart - 2)...(decEnd + 2),
+            criticalRange: critRange
+        )
+    }
+
+    static func tabForCapsuleClick(
+        x: CGFloat?,
+        layout: NotchCapsuleLayout,
+        model: NotchCapsuleModel,
+        problemsCount: Int
+    ) -> NotchHubTab {
+        if let x {
+            if layout.runningRange.contains(x) { return .projects }
+            if layout.decisionRange.contains(x) { return .decisions }
+            if let cr = layout.criticalRange, cr.contains(x) {
+                return model.topCriticalIsDecision ? .decisions : .issues
+            }
+        }
+        return defaultTab(decisionsCount: model.decisionCount, problemsCount: problemsCount)
+    }
+
+    private func collapsedDimensions(hasToast: Bool) -> (wingWidth: CGFloat, noNotchWidth: CGFloat) {
+        let model = Self.capsuleModel(
+            decisions: state.decisions,
+            problems: state.problems,
+            runningCount: state.runningTasks.count,
+            acknowledgedCount: state.acknowledgedIssues.count,
+            hasInitialScan: state.hasInitialScan,
+            orca: state.orca
+        )
+        let noNotch = Self.capsuleLayout(model: model, hasToast: hasToast).totalWidth
+        let wing: CGFloat = model.criticalPhrase != nil ? 116 : 96
         return (wing, noNotch)
     }
 
     private func menuBarLength(hasToast: Bool) -> CGFloat {
-        let cfg = NotchConfig.shared
-        if hasToast {
-            return 196
-        }
-        let summary = Self.capsuleSummary(issues: state.issues, orca: state.orca, quota: state.quota, config: cfg)
-        let primaryW = (summary.primaryText as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11, weight: .bold)]).width
-        let secondaryW = summary.secondaryText.map {
-            (" · " + $0 as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10.5, weight: .medium)]).width
-        } ?? 0
-        var w: CGFloat = primaryW + secondaryW + 44
-        if !summary.isIssue && cfg.showPoolDots && !state.quota.pools.isEmpty {
-            w += CGFloat(min(6, state.quota.pools.count)) * 7 + 6
-        }
-        return ceil(min(380, max(104, w)))
+        let model = Self.capsuleModel(
+            decisions: state.decisions,
+            problems: state.problems,
+            runningCount: state.runningTasks.count,
+            acknowledgedCount: state.acknowledgedIssues.count,
+            hasInitialScan: state.hasInitialScan,
+            orca: state.orca
+        )
+        return Self.capsuleLayout(model: model, hasToast: hasToast).totalWidth
     }
 
     private func ensureMenuBarStatusItem(hasToast: Bool) {
@@ -2516,35 +3235,43 @@ final class NotchHUDController: NSObject {
         activeMenuBarAnchorRect = anchorRect(for: targetScreen)
 
         if isRightClick {
-            if NotchConfig.shared.mergeMenuBarIcon {
-                collapseDrawer()
-                openDashboardAction?(nil)
-                return
-            }
-            state.activeTab = .settings
-            if state.visualExpandedScreenID == sid && state.pinnedScreenID == sid {
+            if state.visualExpandedScreenID == sid && state.pinnedScreenID == sid && state.activeTab == .settings {
                 collapseDrawer()
             } else {
-                expandDrawer(screenID: sid, pinned: true)
+                expandDrawer(screenID: sid, pinned: true, explicitTab: .settings)
             }
             return
         }
 
-        if mainPopoverVisible {
-            openDashboardAction?(nil)
-            expandDrawer(screenID: sid, pinned: true)
-            return
-        }
+        let clickX: CGFloat? = {
+            guard let event, let btn = menuBarStatusItem?.button else { return nil }
+            return btn.convert(event.locationInWindow, from: nil).x
+        }()
+        let model = Self.capsuleModel(
+            decisions: state.decisions,
+            problems: state.problems,
+            runningCount: state.runningTasks.count,
+            acknowledgedCount: state.acknowledgedIssues.count,
+            hasInitialScan: state.hasInitialScan,
+            orca: state.orca
+        )
+        let layout = Self.capsuleLayout(model: model, hasToast: !state.toastByScreen.isEmpty)
+        let targetTab = Self.tabForCapsuleClick(x: clickX, layout: layout, model: model, problemsCount: state.problems.count)
 
         if state.visualExpandedScreenID == sid {
-            let justHoverExpanded = (state.pinnedScreenID == nil) && (Date().timeIntervalSince1970 - lastHoverExpandAt < 0.65)
-            if justHoverExpanded {
+            if state.activeTab != targetTab {
+                state.activeTab = targetTab
                 state.pinnedScreenID = sid
             } else {
-                collapseDrawer()
+                let justHoverExpanded = (state.pinnedScreenID == nil) && (Date().timeIntervalSince1970 - lastHoverExpandAt < 0.65)
+                if justHoverExpanded {
+                    state.pinnedScreenID = sid
+                } else {
+                    collapseDrawer()
+                }
             }
         } else {
-            expandDrawer(screenID: sid, pinned: true)
+            expandDrawer(screenID: sid, pinned: true, explicitTab: targetTab)
         }
     }
 
@@ -2574,6 +3301,25 @@ final class NotchHUDController: NSObject {
             },
             onDismissLocalIssue: { [weak self] issue in
                 self?.dismissLocalIssue(issue)
+            },
+            onRestoreLocalIssue: { [weak self] issue in
+                self?.restoreDismissedIssue(issue)
+            },
+            onQuit: { [weak self] in
+                self?.collapseDrawer()
+                self?.onQuitAction?()
+            },
+            onCleanOrphans: { [weak self] in
+                self?.onCleanOrphansAction?()
+            },
+            onRefreshHealth: { [weak self] in
+                self?.onRefreshHealthAction? { report in
+                    DispatchQueue.main.async {
+                        self?.state.health = report
+                        self?.rebuildIssues()
+                        self?.reconcileAllPanels()
+                    }
+                }
             },
             onFocusDone: { [weak self] in self?.collapseDrawer() },
             onActionToast: { [weak self] text in self?.showToast(text, on: screenID) },
@@ -2757,7 +3503,7 @@ final class NotchHUDController: NSObject {
         }
     }
 
-    func expandDrawer(screenID: UInt32, pinned: Bool) {
+    func expandDrawer(screenID: UInt32, pinned: Bool, explicitTab: NotchHubTab? = nil) {
         hoverExpandWork?.cancel()
         hoverExpandWork = nil
         hoverCollapseWork?.cancel()
@@ -2766,9 +3512,7 @@ final class NotchHUDController: NSObject {
         if pinned {
             state.pinnedScreenID = screenID
         }
-        if !state.issues.isEmpty {
-            state.activeTab = .issues
-        }
+        state.activeTab = explicitTab ?? Self.defaultTab(decisionsCount: state.decisions.count, problemsCount: state.problems.count)
         if NotchConfig.shared.style == .menuBar,
            let targetScreen = NotchGeometry.sortedScreens().first(where: { NotchGeometry.screenID(for: $0) == screenID }) {
             activeMenuBarAnchorRect = anchorRect(for: targetScreen)
@@ -3069,7 +3813,7 @@ private struct MenuBarPillView: View {
     }
 
     private var alertInk: Color {
-        isDarkChrome ? Color(red: 1.0, green: 0.52, blue: 0.20) : Color(red: 0.90, green: 0.30, blue: 0.06)
+        palette.red
     }
 
     private var hasUrgentBotAlert: Bool { !state.orca.urgentBotAlerts.isEmpty }
@@ -3082,31 +3826,32 @@ private struct MenuBarPillView: View {
         state.orca.collectors.contains(where: { !$0.reachable })
     }
 
+    private var capsuleModel: NotchCapsuleModel {
+        NotchHUDController.capsuleModel(
+            decisions: state.decisions,
+            problems: state.problems,
+            runningCount: state.runningTasks.count,
+            acknowledgedCount: state.acknowledgedIssues.count,
+            hasInitialScan: state.hasInitialScan,
+            orca: state.orca
+        )
+    }
+
     private var accentColor: Color {
-        if let top = state.issues.first {
-            return top.severity == .critical ? alertInk : (isDarkChrome ? .orange : Color(red: 0.88, green: 0.45, blue: 0.05))
+        switch capsuleModel.dot {
+        case .red: return palette.red
+        case .orange: return palette.orange
+        case .green: return palette.green
+        case .gray: return primaryInk
         }
-        if state.orca.activeTaskCount > 0 { return isDarkChrome ? Color(red: 0.30, green: 0.85, blue: 0.56) : Color(red: 0.08, green: 0.62, blue: 0.34) }
-        return isDarkChrome ? .white : .black
     }
 
     private var warningInk: Color {
-        isDarkChrome ? Color(red: 1.0, green: 0.68, blue: 0.24) : Color(red: 0.84, green: 0.44, blue: 0.02)
+        palette.orange
     }
 
     private var pillTooltipText: String {
-        if !state.issues.isEmpty {
-            return state.issues.prefix(5).map { "[\($0.categoryLabel)] \($0.pillHeadline)" }.joined(separator: "\n")
-        }
-        var parts = [
-            "Mac \(state.orca.macActiveCount)",
-            "WSL \(state.orca.wslActiveCount)",
-            L("运行 \(state.orca.activeTaskCount) 项", "\(state.orca.activeTaskCount) active")
-        ]
-        if let pct = state.quota.overallRemainingPct {
-            parts.append(L("额度剩余 \(pct)%", "Quota \(pct)%"))
-        }
-        return parts.joined(separator: " · ")
+        capsuleModel.tooltip
     }
 
     private var primaryInk: Color {
@@ -3132,25 +3877,29 @@ private struct MenuBarPillView: View {
         return isDarkChrome ? Color(red: 1.0, green: 0.38, blue: 0.38) : Color(red: 0.84, green: 0.18, blue: 0.18)
     }
 
+    private var pillShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+    }
+
     @ViewBuilder
     private var pillFill: some View {
         switch config.surface {
         case .lightPaper, .warmPaper, .mistGray, .followSystem:
-            Capsule()
-                .fill(palette.baseColor.opacity(isHoveredOrExpanded ? 0.99 : max(0.88, config.idleOpacity)))
+            pillShape
+                .fill(palette.baseColor.opacity(isHoveredOrExpanded ? 0.99 : max(0.92, config.idleOpacity)))
         case .frostedGlass:
             if colorScheme == .dark {
-                Capsule()
+                pillShape
                     .fill(Color.white.opacity((isHoveredOrExpanded ? 0.20 : 0.11) * max(0.45, config.idleOpacity)))
             } else {
-                Capsule()
+                pillShape
                     .fill(Color.black.opacity((isHoveredOrExpanded ? 0.115 : 0.068) * max(0.45, config.idleOpacity)))
             }
         case .tintedGlass:
-            Capsule()
+            pillShape
                 .fill(Color(red: 0.07, green: 0.08, blue: 0.11).opacity(isHoveredOrExpanded ? max(0.88, config.idleOpacity) : max(0.42, config.idleOpacity * 0.78)))
         case .solidBlack:
-            Capsule()
+            pillShape
                 .fill(Color(red: 0.035, green: 0.035, blue: 0.045).opacity(isHoveredOrExpanded ? 0.98 : max(0.88, config.idleOpacity)))
         }
     }
@@ -3159,7 +3908,7 @@ private struct MenuBarPillView: View {
         if isHoveredOrExpanded {
             return accentColor.opacity(isDarkChrome ? 0.60 : 0.55)
         }
-        return isDarkChrome ? Color.white.opacity(0.18) : Color.black.opacity(0.13)
+        return palette.panelStroke
     }
 
     var body: some View {
@@ -3167,16 +3916,12 @@ private struct MenuBarPillView: View {
         pillCapsule
             .padding(.horizontal, 3)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .environment(\.colorScheme, palette.isLight ? .light : .dark)
     }
 
     private var pillCapsule: some View {
-        let summary = NotchHUDController.capsuleSummary(
-            issues: state.issues,
-            orca: state.orca,
-            quota: state.quota,
-            config: config
-        )
-        return HStack(spacing: 6) {
+        let model = capsuleModel
+        return HStack(spacing: 5) {
             if let toast = activeToast {
                 Image(systemName: "display")
                     .font(.system(size: 10, weight: .semibold))
@@ -3185,48 +3930,57 @@ private struct MenuBarPillView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(primaryInk)
                     .lineLimit(1)
-            } else if summary.isIssue {
-                if summary.isCritical {
-                    NotchBreathingDot(color: alertInk)
-                } else {
-                    Circle().fill(warningInk).frame(width: 6, height: 6)
-                }
-                Text(summary.primaryText)
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(summary.isCritical ? alertInk : warningInk)
-                    .lineLimit(1)
-                    .fixedSize()
-                if let sec = summary.secondaryText {
-                    Text("· " + sec)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(mutedInk)
-                        .lineLimit(1)
-                        .fixedSize()
-                }
             } else {
-                Circle()
-                    .fill(state.orca.anyReachable ? runningGreen : Color.gray.opacity(0.5))
-                    .frame(width: 6, height: 6)
-                Text(summary.primaryText)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(primaryInk)
-                    .lineLimit(1)
+                ZStack {
+                    switch model.dot {
+                    case .red:
+                        Circle().fill(palette.red.opacity(0.22)).frame(width: 10, height: 10)
+                        Circle().fill(palette.red).frame(width: 6, height: 6)
+                    case .orange:
+                        Circle().fill(palette.orange).frame(width: 6, height: 6)
+                    case .green:
+                        Circle().fill(runningGreen).frame(width: 6, height: 6)
+                    case .gray:
+                        Circle().fill(palette.ink(0.38)).frame(width: 6, height: 6)
+                    }
+                }
+                .frame(width: 10, height: 10)
+
+                HStack(spacing: 3) {
+                    Text(L("在跑", "Run"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(primaryInk)
+                    Text("\(model.runningCount)")
+                        .font(.system(size: 11, weight: .bold).monospacedDigit())
+                        .foregroundStyle(model.runningCount > 0 ? runningGreen : mutedInk)
+                }
+                .fixedSize()
+
+                Text("·")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(mutedInk)
                     .fixedSize()
-                if let sec = summary.secondaryText {
-                    Text("· " + sec)
-                        .font(.system(size: 10.5, weight: .medium))
+
+                HStack(spacing: 3) {
+                    Text(L("等你定", "Decide"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(model.decisionCount > 0 ? palette.red : mutedInk)
+                    Text("\(model.decisionCount)")
+                        .font(.system(size: 11, weight: .bold).monospacedDigit())
+                        .foregroundStyle(model.decisionCount > 0 ? palette.red : mutedInk)
+                }
+                .fixedSize()
+
+                if let phrase = model.criticalPhrase {
+                    Text("·")
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(mutedInk)
+                        .fixedSize()
+                    Text(phrase)
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(palette.red)
                         .lineLimit(1)
                         .fixedSize()
-                }
-                if config.showPoolDots && !state.quota.pools.isEmpty {
-                    HStack(spacing: 2.5) {
-                        ForEach(state.quota.pools.prefix(6)) { pool in
-                            Circle()
-                                .fill(quotaColor(pool.primaryRemaining))
-                                .frame(width: 4.5, height: 4.5)
-                        }
-                    }
                 }
             }
         }
@@ -3234,7 +3988,7 @@ private struct MenuBarPillView: View {
         .frame(height: 22)
         .background(pillFill)
         .overlay(
-            Capsule().strokeBorder(pillStroke, lineWidth: isHoveredOrExpanded ? 1.0 : 0.65)
+            pillShape.strokeBorder(pillStroke, lineWidth: isHoveredOrExpanded ? 1.0 : 0.75)
         )
         .scaleEffect(isHoveredOrExpanded && state.visualExpandedScreenID == nil ? 1.03 : 1.0)
         .help(pillTooltipText)
@@ -3287,6 +4041,10 @@ private struct NotchPillContainerView: View {
     let onOpenDashboard: (String?) -> Void
     let onExecuteIssue: (NotchIssue) -> Void
     let onDismissLocalIssue: (NotchIssue) -> Void
+    var onRestoreLocalIssue: (NotchIssue) -> Void = { _ in }
+    var onQuit: () -> Void = {}
+    var onCleanOrphans: () -> Void = {}
+    var onRefreshHealth: () -> Void = {}
     let onFocusDone: () -> Void
     let onActionToast: (String) -> Void
     /// Not observed here: only `NotchVitalsFooter` subscribes, so CPU ticks don't diff the whole hub.
@@ -3298,9 +4056,14 @@ private struct NotchPillContainerView: View {
     @State private var sendingMessageId: String? = nil
     @State private var replyErrorMessageId: String? = nil
     @State private var expandedTaskIDs: Set<String> = []
+    @State private var collapsedProjectKeys: Set<String> = []
     @State private var taskFilter: NotchTaskFilter = .all
     @State private var showTaskDetails = false
     @State private var showUnreadDone = false
+    @State private var showAckDecisions = false
+    @State private var showPausedDecisions = false
+    @State private var showAckIssues = false
+    @State private var showPausedIssues = false
     @State private var actionToast: String? = nil
 
     private var placement: NotchGeometry.Placement {
@@ -3369,9 +4132,9 @@ private struct NotchPillContainerView: View {
                     expandedHub
                 }
                 .frame(width: placement.expandedWidth, height: placement.expandedHeight)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .strokeBorder(
                             palette.isLight
                                 ? AnyShapeStyle(palette.panelStroke)
@@ -3545,38 +4308,52 @@ private struct NotchPillContainerView: View {
 
     @ViewBuilder
     private var collapsedClusterLeft: some View {
-        let summary = NotchHUDController.capsuleSummary(
-            issues: state.issues,
-            orca: state.orca,
-            quota: state.quota,
-            config: config
+        let model = NotchHUDController.capsuleModel(
+            decisions: state.decisions,
+            problems: state.problems,
+            runningCount: state.runningTasks.count,
+            acknowledgedCount: state.acknowledgedIssues.count,
+            hasInitialScan: state.hasInitialScan,
+            orca: state.orca
         )
+        let dotColor: Color = {
+            switch model.dot {
+            case .red: return Color(red: 1.0, green: 0.42, blue: 0.35)
+            case .orange: return .orange
+            case .green: return Color(red: 0.30, green: 0.88, blue: 0.56)
+            case .gray: return Color.white.opacity(0.45)
+            }
+        }()
         HStack(spacing: 5) {
-            Circle()
-                .fill(summary.isIssue
-                      ? (summary.isCritical ? Color(red: 1.0, green: 0.42, blue: 0.35) : .orange)
-                      : (state.orca.anyReachable ? Color(red: 0.30, green: 0.88, blue: 0.56) : Color.gray.opacity(0.45)))
-                .frame(width: 6, height: 6)
-            Text(summary.primaryText)
+            Circle().fill(dotColor).frame(width: 6, height: 6)
+            Text(L("在跑 \(model.runningCount)", "Run \(model.runningCount)"))
                 .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(summary.isIssue ? (summary.isCritical ? Color(red: 1.0, green: 0.52, blue: 0.28) : .orange) : .white.opacity(0.95))
+                .foregroundStyle(model.runningCount > 0 ? Color(red: 0.30, green: 0.88, blue: 0.56) : .white.opacity(0.9))
                 .lineLimit(1)
         }
     }
 
     @ViewBuilder
     private var collapsedClusterRight: some View {
-        let summary = NotchHUDController.capsuleSummary(
-            issues: state.issues,
-            orca: state.orca,
-            quota: state.quota,
-            config: config
+        let model = NotchHUDController.capsuleModel(
+            decisions: state.decisions,
+            problems: state.problems,
+            runningCount: state.runningTasks.count,
+            acknowledgedCount: state.acknowledgedIssues.count,
+            hasInitialScan: state.hasInitialScan,
+            orca: state.orca
         )
-        if let sec = summary.secondaryText {
-            Text(sec)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(.white.opacity(0.75))
+        HStack(spacing: 4) {
+            Text(L("等你定 \(model.decisionCount)", "Decide \(model.decisionCount)"))
+                .font(.system(size: 10.5, weight: model.decisionCount > 0 ? .bold : .medium))
+                .foregroundStyle(model.decisionCount > 0 ? Color(red: 1.0, green: 0.42, blue: 0.35) : .white.opacity(0.65))
                 .lineLimit(1)
+            if let phrase = model.criticalPhrase {
+                Text("· \(phrase)")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(Color(red: 1.0, green: 0.42, blue: 0.35))
+                    .lineLimit(1)
+            }
         }
     }
 
@@ -3587,7 +4364,7 @@ private struct NotchPillContainerView: View {
         return Color(red: 1.0, green: 0.38, blue: 0.38)
     }
 
-    // MARK: High-Density 3-Tab Landscape Hub
+    // MARK: Unified Single-Window 4-Tab Hub
 
     private var expandedHub: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -3597,12 +4374,16 @@ private struct NotchPillContainerView: View {
             hubTopBar
             Group {
                 switch state.activeTab {
-                case .issues:
-                    issuesTab
+                case .decisions:
+                    decisionsTab
                 case .projects:
                     projectsTab
+                case .issues:
+                    issuesTab
                 case .quotas:
                     quotasTab
+                case .tools:
+                    toolsTab
                 case .settings:
                     settingsTab
                 }
@@ -3614,16 +4395,29 @@ private struct NotchPillContainerView: View {
         .padding(.top, placement.hasHardwareNotch ? 4 : 10)
         .padding(.bottom, 10)
         .foregroundStyle(palette.ink(0.92))
+        .environment(\.colorScheme, palette.isLight ? .light : .dark)
     }
 
     private var hubTopBar: some View {
         HStack(spacing: 6) {
-            // 4 Hub Tabs
+            // 4 Primary Tabs: 等你定 / 在跑 / 问题 / 额度与花费
             HStack(spacing: 3) {
-                ForEach(NotchHubTab.allCases) { tab in
+                ForEach(NotchHubTab.primaryTabs) { tab in
                     let selected = state.activeTab == tab
-                    let issueCount = (tab == .issues) ? state.issues.count : 0
-                    let hasCrit = (tab == .issues) && state.issues.contains { $0.severity == .critical }
+                    let badgeInfo: (count: Int, color: Color)? = {
+                        switch tab {
+                        case .decisions:
+                            return state.decisions.isEmpty ? nil : (state.decisions.count, palette.red)
+                        case .projects:
+                            return state.runningTasks.isEmpty ? nil : (state.runningTasks.count, palette.green)
+                        case .issues:
+                            guard !state.problems.isEmpty else { return nil }
+                            let hasCrit = state.problems.contains { $0.severity == .critical }
+                            return (state.problems.count, hasCrit ? palette.red : palette.orange)
+                        case .quotas, .tools, .settings:
+                            return nil
+                        }
+                    }()
                     Button {
                         withAnimation(.easeInOut(duration: 0.16)) {
                             state.activeTab = tab
@@ -3631,11 +4425,11 @@ private struct NotchPillContainerView: View {
                     } label: {
                         HStack(spacing: 4) {
                             Text(tab.label)
-                            if issueCount > 0 {
-                                Text("\(issueCount)")
+                            if let badgeInfo {
+                                Text("\(badgeInfo.count)")
                                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                                     .padding(.horizontal, 5).padding(.vertical, 1)
-                                    .background(Capsule().fill(hasCrit ? palette.red : palette.orange))
+                                    .background(Capsule().fill(badgeInfo.color))
                                     .foregroundStyle(.white)
                             }
                         }
@@ -3745,6 +4539,40 @@ private struct NotchPillContainerView: View {
                 .help(L("切换主题 / 强调色", "Theme & accent"))
             }
 
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    state.activeTab = (state.activeTab == .tools)
+                        ? NotchHUDController.defaultTab(decisionsCount: state.decisions.count, problemsCount: state.problems.count)
+                        : .tools
+                }
+            } label: {
+                let active = state.activeTab == .tools
+                Image(systemName: "wrench.and.screwdriver")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(active ? palette.selectedInk : palette.ink(0.70))
+                    .frame(width: 24, height: 24)
+                    .background(Circle().fill(active ? palette.selectedFill(0.20) : palette.ink(0.07)))
+            }
+            .buttonStyle(.plain)
+            .help(L("工具（模型检查 / 账号 / 风扇 / 网络）", "Tools"))
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    state.activeTab = (state.activeTab == .settings)
+                        ? NotchHUDController.defaultTab(decisionsCount: state.decisions.count, problemsCount: state.problems.count)
+                        : .settings
+                }
+            } label: {
+                let active = state.activeTab == .settings
+                Image(systemName: "gearshape")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(active ? palette.selectedInk : palette.ink(0.70))
+                    .frame(width: 24, height: 24)
+                    .background(Circle().fill(active ? palette.selectedFill(0.20) : palette.ink(0.07)))
+            }
+            .buttonStyle(.plain)
+            .help(L("面板设置", "Settings"))
+
             Button(action: onTogglePin) {
                 Image(systemName: isPinned ? "pin.fill" : "pin")
                     .font(.system(size: 10.5, weight: .medium))
@@ -3754,25 +4582,185 @@ private struct NotchPillContainerView: View {
             }
             .buttonStyle(.plain)
             .help(isPinned ? L("已固定展开（点击取消）", "Pinned (click to unpin)") : L("固定展开（移开不收起）", "Pin open"))
-
-            Button { onOpenDashboard(nil) } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "wrench.and.screwdriver")
-                        .font(.system(size: 10, weight: .semibold))
-                    Text(L("工具箱", "Toolbox"))
-                        .font(.system(size: 10.5, weight: .semibold))
-                }
-                .foregroundStyle(palette.ink(0.84))
-                .padding(.horizontal, 8)
-                .frame(height: 24)
-                .background(Capsule().fill(palette.ink(0.09)))
-            }
-            .buttonStyle(.plain)
-            .help(L("打开完整工具面板（风扇、网络、账号、模型检查）", "Open full utility panel (fan, network, accounts, model checks)"))
         }
     }
 
-    // MARK: Tab 1 — Issues (Direct Problem List)
+    // MARK: Tab 1 — Decisions (等你定 M)
+
+    @ViewBuilder
+    private var decisionsTab: some View {
+        if isStaticPreview {
+            decisionsTabContent(now: Date().timeIntervalSince1970)
+        } else {
+            TimelineView(liveTicker) { ctx in
+                decisionsTabContent(now: ctx.date.timeIntervalSince1970)
+            }
+        }
+    }
+
+    private func decisionsTabContent(now: TimeInterval) -> some View {
+        let decisions = state.decisions
+        let ackDecisions = state.acknowledgedIssues.filter(\.isDecision)
+        let pausedDecisions = state.pausedIssues.filter(\.isDecision)
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 7) {
+                if decisions.isEmpty {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.green)
+                    Text(pausedDecisions.isEmpty
+                         ? L("当前没有等你拍板的事项", "No decisions waiting on you")
+                         : L("当前活跃项目无待拍板 · \(pausedDecisions.count) 项已暂停", "No active decisions · \(pausedDecisions.count) paused"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(palette.ink(0.9))
+                } else {
+                    Text(L("\(decisions.count) 项等你拍板", "\(decisions.count) awaiting your decision"))
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(palette.red)
+                }
+                Spacer()
+                Button { OrcaMonitor.shared.refreshNow(includeRemote: true) } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.clockwise")
+                        Text(L("刷新", "Refresh"))
+                    }
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(palette.ink(0.65))
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(Capsule().fill(palette.ink(0.07)))
+                }
+                .buttonStyle(.plain)
+            }
+
+            if isStaticPreview {
+                VStack(alignment: .leading, spacing: 7) {
+                    decisionsListRows(decisions: Array(decisions.prefix(4)), ackDecisions: ackDecisions, pausedDecisions: pausedDecisions, now: now)
+                }
+                .frame(maxWidth: .infinity, maxHeight: 344, alignment: .topLeading)
+                .clipped()
+            } else {
+                ScrollView(.vertical, showsIndicators: false) {
+                    LazyVStack(alignment: .leading, spacing: 7) {
+                        decisionsListRows(decisions: decisions, ackDecisions: ackDecisions, pausedDecisions: pausedDecisions, now: now)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func decisionsListRows(
+        decisions: [NotchIssue],
+        ackDecisions: [NotchIssue],
+        pausedDecisions: [NotchIssue],
+        now: TimeInterval
+    ) -> some View {
+        if decisions.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(L("所有正在推进的项目当前都可以自动继续，不需要你介入选择。", "All active projects can keep moving automatically without your intervention right now."))
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.ink(0.66))
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    if !state.runningTasks.isEmpty {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) { state.activeTab = .projects }
+                        } label: {
+                            Text(L("查看在跑 \(state.runningTasks.count) 项 →", "View \(state.runningTasks.count) running →"))
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .padding(.horizontal, 9).padding(.vertical, 4)
+                                .background(Capsule().fill(palette.green.opacity(0.14)))
+                                .foregroundStyle(palette.green)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if !state.problems.isEmpty {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) { state.activeTab = .issues }
+                        } label: {
+                            Text(L("查看 \(state.problems.count) 个问题提醒 →", "View \(state.problems.count) issues →"))
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .padding(.horizontal, 9).padding(.vertical, 4)
+                                .background(Capsule().fill(palette.orange.opacity(0.14)))
+                                .foregroundStyle(palette.orange)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(palette.card))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(palette.cardStroke, lineWidth: 0.75))
+        } else {
+            ForEach(decisions) { issue in
+                issueCard(issue, now: now)
+            }
+        }
+
+        if !ackDecisions.isEmpty {
+            VStack(alignment: .leading, spacing: 5) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) { showAckDecisions.toggle() }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: showAckDecisions ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                        Text(L("已知晓的待定项 (\(ackDecisions.count))", "Acknowledged decisions (\(ackDecisions.count))"))
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Spacer()
+                    }
+                    .foregroundStyle(palette.ink(0.62))
+                }
+                .buttonStyle(.plain)
+                if showAckDecisions {
+                    ForEach(ackDecisions) { issue in
+                        HStack(spacing: 6) {
+                            Text(issue.projectOrSource).font(.system(size: 10, weight: .bold)).foregroundStyle(palette.ink(0.75))
+                            Text(issue.title).font(.system(size: 10)).foregroundStyle(palette.ink(0.62)).lineLimit(1)
+                            Spacer()
+                            Button { onRestoreLocalIssue(issue) } label: {
+                                Text(L("恢复提醒", "Restore"))
+                                    .font(.system(size: 9.5, weight: .medium))
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                    .background(Capsule().fill(palette.ink(0.08)))
+                                    .foregroundStyle(palette.ink(0.75))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 8).padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.card))
+                    }
+                }
+            }
+            .padding(.top, 2)
+        }
+
+        if !pausedDecisions.isEmpty {
+            VStack(alignment: .leading, spacing: 5) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) { showPausedDecisions.toggle() }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: showPausedDecisions ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                        Text(L("已暂停项目 · 暂停前旧待定 (\(pausedDecisions.count))", "Paused projects · prior decisions (\(pausedDecisions.count))"))
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Spacer()
+                    }
+                    .foregroundStyle(palette.ink(0.55))
+                }
+                .buttonStyle(.plain)
+                if showPausedDecisions {
+                    ForEach(pausedDecisions) { issue in
+                        issueCard(issue, now: now)
+                    }
+                }
+            }
+            .padding(.top, 2)
+        }
+    }
+
+    // MARK: Tab 3 — Issues (问题 P)
 
     /// Pauses the 5 s relative-time ticker while the dropdown is hidden (orderOut / collapsed).
     private var liveTicker: PeriodicTimelineSchedule {
@@ -3791,16 +4779,20 @@ private struct NotchPillContainerView: View {
     }
 
     private func issuesTabContent(now: TimeInterval) -> some View {
-        let issues = state.issues
+        let issues = state.problems
+        let ackProblems = state.acknowledgedIssues.filter { !$0.isDecision }
+        let pausedProblems = state.pausedIssues.filter { !$0.isDecision }
         let critCount = issues.filter { $0.severity == .critical }.count
         let warnCount = issues.count - critCount
         return VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 7) {
                 if issues.isEmpty {
-                    Image(systemName: "checkmark.circle.fill")
+                    Image(systemName: ackProblems.isEmpty ? "checkmark.circle.fill" : "info.circle.fill")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(palette.green)
-                    Text(L("一切正常，当前无异常问题", "All clear — no active issues"))
+                        .foregroundStyle(ackProblems.isEmpty ? palette.green : palette.orange)
+                    Text(ackProblems.isEmpty
+                         ? (pausedProblems.isEmpty ? L("一切正常，当前无异常问题", "All clear — no active issues") : L("运行项目无异常 · \(pausedProblems.count) 项已暂停", "Active projects OK · \(pausedProblems.count) paused"))
+                         : L("暂无待处理 · \(ackProblems.count) 条已知晓", "No active issues · \(ackProblems.count) acknowledged"))
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(palette.ink(0.9))
                 } else {
@@ -3835,14 +4827,14 @@ private struct NotchPillContainerView: View {
 
             if isStaticPreview {
                 VStack(alignment: .leading, spacing: 7) {
-                    issuesListRows(issues: Array(issues.prefix(4)), now: now)
+                    issuesListRows(issues: Array(issues.prefix(4)), ackProblems: ackProblems, pausedProblems: pausedProblems, now: now)
                 }
                 .frame(maxWidth: .infinity, maxHeight: 344, alignment: .topLeading)
                 .clipped()
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: 7) {
-                        issuesListRows(issues: issues, now: now)
+                        issuesListRows(issues: issues, ackProblems: ackProblems, pausedProblems: pausedProblems, now: now)
                     }
                 }
             }
@@ -3850,10 +4842,12 @@ private struct NotchPillContainerView: View {
     }
 
     @ViewBuilder
-    private func issuesListRows(issues: [NotchIssue], now: TimeInterval) -> some View {
+    private func issuesListRows(issues: [NotchIssue], ackProblems: [NotchIssue], pausedProblems: [NotchIssue], now: TimeInterval) -> some View {
         if issues.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                Text(L("所有项目推进正常，订阅额度与登录状态均无阻塞。", "All projects running smoothly with no blockers or exhausted quotas."))
+                Text(ackProblems.isEmpty
+                     ? L("正在运行的项目均无阻塞，订阅额度与登录状态正常。", "Active projects have no blockers and quotas are healthy.")
+                     : L("以上问题你已标记「已知晓」，可在下方展开查看或恢复提醒。", "Dismissed issues below are marked acknowledged; expand to review or restore."))
                     .font(.system(size: 11))
                     .foregroundStyle(palette.ink(0.66))
                     .fixedSize(horizontal: false, vertical: true)
@@ -3868,7 +4862,7 @@ private struct NotchPillContainerView: View {
                             Button {
                                 withAnimation(.easeInOut(duration: 0.16)) { state.activeTab = .projects }
                             } label: {
-                                Text(L("查看全部项目 →", "All projects →"))
+                                Text(L("查看全部在跑 →", "All running →"))
                                     .font(.system(size: 10, weight: .medium))
                                     .foregroundStyle(palette.accent)
                             }
@@ -3887,6 +4881,73 @@ private struct NotchPillContainerView: View {
             ForEach(issues) { issue in
                 issueCard(issue, now: now)
             }
+        }
+
+        if !ackProblems.isEmpty {
+            VStack(alignment: .leading, spacing: 5) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) { showAckIssues.toggle() }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: showAckIssues ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                        Text(L("已知晓的问题 (\(ackProblems.count))", "Acknowledged issues (\(ackProblems.count))"))
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Spacer()
+                    }
+                    .foregroundStyle(palette.ink(0.62))
+                }
+                .buttonStyle(.plain)
+                if showAckIssues {
+                    ForEach(ackProblems) { issue in
+                        HStack(spacing: 6) {
+                            Text(issue.projectOrSource)
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(palette.ink(0.75))
+                            Text(issue.title)
+                                .font(.system(size: 10))
+                                .foregroundStyle(palette.ink(0.62))
+                                .lineLimit(1)
+                            Spacer()
+                            Button { onRestoreLocalIssue(issue) } label: {
+                                Text(L("恢复提醒", "Restore"))
+                                    .font(.system(size: 9.5, weight: .medium))
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                    .background(Capsule().fill(palette.ink(0.08)))
+                                    .foregroundStyle(palette.ink(0.75))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 8).padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.card))
+                    }
+                }
+            }
+            .padding(.top, 2)
+        }
+
+        if !pausedProblems.isEmpty {
+            VStack(alignment: .leading, spacing: 5) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) { showPausedIssues.toggle() }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: showPausedIssues ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                        Text(L("已暂停项目 · 历史问题 (\(pausedProblems.count))", "Paused projects · old issues (\(pausedProblems.count))"))
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Spacer()
+                    }
+                    .foregroundStyle(palette.ink(0.55))
+                }
+                .buttonStyle(.plain)
+                if showPausedIssues {
+                    ForEach(pausedProblems) { issue in
+                        issueCard(issue, now: now)
+                    }
+                }
+            }
+            .padding(.top, 2)
         }
 
         let others = state.orca.unreadPending
@@ -4214,8 +5275,8 @@ private struct NotchPillContainerView: View {
                         .help(filePath)
                     }
                     Button { OrcaMonitor.shared.snoozePending(item, duration: 900) } label: {
-                        Text("15m")
-                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        Text(L("15 分钟后", "15m"))
+                            .font(.system(size: 9.5, weight: .medium))
                             .padding(.horizontal, 6).padding(.vertical, 3)
                             .background(Capsule().fill(palette.ink(0.07)))
                             .foregroundStyle(palette.ink(0.68))
@@ -4258,10 +5319,12 @@ private struct NotchPillContainerView: View {
         var id: String
         var name: String
         var status: TaskStatus
+        var pausedReason: String? = nil
         var action: String
         var blocker: String?
         var mac: Int
         var wsl: Int
+        var runningTasks: [MonitoredTask] = []
         var lastAt: TimeInterval?
         var focus: MonitoredTask?
     }
@@ -4274,13 +5337,19 @@ private struct NotchPillContainerView: View {
     private func projectCards() -> [ProjectCard] {
         let live = state.orca.tasks
         let recent = state.orca.recentTasks
+        let runningByKey = Dictionary(grouping: state.runningTasks) { task -> String in
+            let rawName = task.project.trimmingCharacters(in: .whitespaces).isEmpty ? L("其他项目", "Active") : task.project
+            return OrcaMonitor.canonicalProjectKey(rawName)
+        }
         var order: [String] = []
         var displayName: [String: String] = [:]
         var groups: [String: [MonitoredTask]] = [:]
-        for t in live + recent {
+        for t in state.runningTasks + live + recent {
             let rawName = t.project.trimmingCharacters(in: .whitespaces).isEmpty ? L("其他", "Other") : t.project
+            if OrcaMonitor.isResidentBotProject(rawName) { continue }
             let key = OrcaMonitor.canonicalProjectKey(rawName)
             let cname = OrcaMonitor.canonicalProjectName(rawName)
+            if OrcaMonitor.isResidentBotProject(cname) { continue }
             if groups[key] == nil {
                 order.append(key)
                 displayName[key] = cname.isEmpty ? rawName : cname
@@ -4289,10 +5358,13 @@ private struct NotchPillContainerView: View {
         }
         var mbByKey: [String: MBProject] = [:]
         for p in (state.mainline?.projects ?? MainlineMonitor.shared.root?.projects ?? []) {
+            if OrcaMonitor.isResidentBotProject(p.name) { continue }
             let key = OrcaMonitor.canonicalProjectKey(p.name)
             let cname = OrcaMonitor.canonicalProjectName(p.name)
+            if OrcaMonitor.isResidentBotProject(cname) { continue }
             mbByKey[key] = p
-            if groups[key] == nil && p.hasActivity {
+            let isPaused = (state.pausedProjects[key] != nil)
+            if groups[key] == nil && (p.hasActivity || isPaused) {
                 order.append(key)
                 displayName[key] = cname.isEmpty ? p.name : cname
                 groups[key] = []
@@ -4306,61 +5378,94 @@ private struct NotchPillContainerView: View {
             let mb = mbByKey[key]
             if ts.isEmpty && mb == nil { return nil }
             let name = mb.map { OrcaMonitor.canonicalProjectName($0.name) } ?? displayName[key] ?? key
+            let pauseReason = state.pausedProjects[key]
             let current = ts.filter { liveIDs.contains($0.id) }
             let blocked = ts.first { $0.status == .blocked || ($0.status == .failed && liveIDs.contains($0.id)) }
-            let running = current.filter { $0.status == .running }
+            let cardRunning = runningByKey[key] ?? []
+            let macCount = cardRunning.filter { $0.host == .mac }.count
+            let wslCount = cardRunning.filter { $0.host != .mac }.count
+
+            if let pauseReason {
+                let cleanReason = NotchPlainText.plainOwnerText(pauseReason, maxLen: 80)
+                let summary = cleanReason.isEmpty
+                    ? L("已按主人决定暂停推进，暂不自动派活。", "Paused by owner; auto-scheduling is stopped.")
+                    : cleanReason
+                return ProjectCard(
+                    id: key,
+                    name: name.isEmpty ? (displayName[key] ?? key) : name,
+                    status: .waiting,
+                    pausedReason: pauseReason,
+                    action: summary,
+                    blocker: nil,
+                    mac: 0,
+                    wsl: 0,
+                    runningTasks: [],
+                    lastAt: nil,
+                    focus: nil
+                )
+            }
+
             let status: TaskStatus = {
                 if blocked != nil || mb?.statusKind == "blocked" { return .blocked }
-                if !running.isEmpty || mb?.statusKind == "active" { return .running }
+                if !cardRunning.isEmpty || mb?.statusKind == "active" { return .running }
                 if mb?.statusKind == "waiting" || mb?.statusKind == "owner" { return .waiting }
                 return current.first?.status ?? ts.first?.status ?? .waiting
             }()
             let reportLead = current.first { $0.source == .agentReport }
-            let informativeLead = running.first(where: { !isGenericPhaseText($0.phaseText) })
-                ?? running.max { ($0.lastActivityAt ?? 0) < ($1.lastActivityAt ?? 0) }
+            let technicalLead = cardRunning.first(where: { $0.source != .orcaAgent && !isGenericPhaseText($0.phaseText) })
+                ?? cardRunning.first(where: { !isGenericPhaseText($0.phaseText) })
                 ?? current.first
                 ?? ts.first
-            let lead = reportLead ?? informativeLead
-            let reportSummary = reportLead.map { NotchPlainText.sanitize($0.phaseText.isEmpty ? $0.title : $0.phaseText, maxLen: 220) }
-            let mbNow = mb?.shell?.board?.now.map { NotchPlainText.sanitize($0, maxLen: 220) }
-            let rawFallback = informativeLead.map {
+            let lead = reportLead ?? technicalLead
+            let reportSummary = reportLead.map { NotchPlainText.plainOwnerText($0.phaseText.isEmpty ? $0.title : $0.phaseText, maxLen: 110) }
+            let mbNow = mb?.shell?.board?.now.map { NotchPlainText.plainOwnerText($0, maxLen: 110) }
+            let mbResult = mb?.shell?.board?.result.map { NotchPlainText.plainOwnerText($0, maxLen: 110) }
+            let mbNext = mb?.shell?.board?.next.map { NotchPlainText.plainOwnerText($0, maxLen: 110) }
+            let rawFallback = technicalLead.map {
                 let txt = isGenericPhaseText($0.phaseText) ? "" : $0.phaseText
-                return NotchPlainText.sanitize(txt, maxLen: 220)
+                return NotchPlainText.plainOwnerText(txt, maxLen: 110)
             } ?? ""
-            let macCount = max(running.filter { $0.host == .mac }.count, mb?.laneList.filter { $0.status == "running" && $0.host == "mac" }.count ?? 0)
-            let wslCount = max(running.filter { $0.host != .mac }.count, mb?.laneList.filter { $0.status == "running" && $0.host == "wsl" }.count ?? 0)
             let action: String = {
                 if let r = reportSummary, !r.isEmpty { return r }
                 if let n = mbNow, !n.isEmpty { return n }
                 if !rawFallback.isEmpty { return rawFallback }
-                let totalActive = macCount + wslCount
-                if totalActive > 0 {
-                    return L("正在推进（Mac \(macCount) 项" + (wslCount > 0 ? " · WSL \(wslCount) 项" : "") + "）",
-                             "Active (Mac \(macCount)" + (wslCount > 0 ? " · WSL \(wslCount)" : "") + ")")
+                if let res = mbResult, !res.isEmpty { return res }
+                if let nxt = mbNext, !nxt.isEmpty { return nxt }
+                if macCount + wslCount > 0 {
+                    return L("多路任务正在后台推进中", "Multiple tasks running in background")
                 }
-                return L("等待下一轮", "Waiting for next round")
+                return L("等待下一轮推进", "Waiting for next step")
             }()
-            let rawBlocker = blocked.map { NotchPlainText.sanitize($0.phaseText.isEmpty ? $0.title : $0.phaseText, maxLen: 260) }
-                ?? mb?.shell?.board?.blocker.map { NotchPlainText.sanitize($0, maxLen: 260) }
+            let cleanBlocker: String? = {
+                let b1 = blocked.map { NotchPlainText.plainOwnerText($0.phaseText.isEmpty ? $0.title : $0.phaseText, maxLen: 100) }
+                let b2 = mb?.shell?.board?.blocker.map { NotchPlainText.plainOwnerText($0, maxLen: 100) }
+                let candidate = (b1?.isEmpty == false ? b1 : b2) ?? ""
+                guard !candidate.isEmpty, candidate != action else { return nil }
+                return candidate
+            }()
             let lastAt = [ts.compactMap(\.lastActivityAt).max(), mb?.shell?.board?.progressAt].compactMap { $0 }.max()
             return ProjectCard(
                 id: key,
                 name: name.isEmpty ? (displayName[key] ?? key) : name,
                 status: status,
+                pausedReason: nil,
                 action: action,
-                blocker: rawBlocker?.isEmpty == true ? nil : rawBlocker,
+                blocker: cleanBlocker,
                 mac: macCount,
                 wsl: wslCount,
+                runningTasks: cardRunning,
                 lastAt: lastAt,
                 focus: blocked ?? lead
             )
         }
         func rank(_ c: ProjectCard) -> Int {
+            if c.pausedReason != nil { return 4 }
+            if !c.runningTasks.isEmpty { return 0 }
             switch c.status {
-            case .blocked, .failed: return 0
-            case .running: return 1
-            case .waiting: return 2
-            case .done: return 3
+            case .blocked, .failed: return 1
+            case .running: return 2
+            case .waiting: return 3
+            case .done: return 5
             }
         }
         cards.sort {
@@ -4368,6 +5473,10 @@ private struct NotchPillContainerView: View {
             if ra != rb { return ra < rb }
             if $0.mac + $0.wsl != $1.mac + $1.wsl { return $0.mac + $0.wsl > $1.mac + $1.wsl }
             return ($0.lastAt ?? 0) > ($1.lastAt ?? 0)
+        }
+        let primary = cards.filter { !$0.runningTasks.isEmpty || $0.status == .blocked || $0.status == .failed || $0.pausedReason != nil }
+        if !primary.isEmpty {
+            return primary
         }
         return Array(cards.prefix(6))
     }
@@ -4383,71 +5492,144 @@ private struct NotchPillContainerView: View {
     }
 
     private func projectCardRow(_ c: ProjectCard, now: TimeInterval) -> some View {
-        let (label, tint) = projectStatusText(c.status)
-        let isRealBlocker = (c.status == .blocked || c.status == .failed)
-        return HStack(alignment: .top, spacing: 8) {
-            Circle().fill(tint).frame(width: 7, height: 7).padding(.top, 4.5)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 5) {
-                    Text(c.name)
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(palette.ink(0.94))
-                        .lineLimit(1)
-                    if c.mac > 0 {
-                        Text("Mac \(c.mac)")
-                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                            .padding(.horizontal, 4.5).padding(.vertical, 1)
-                            .background(Capsule().fill(palette.green.opacity(0.13)))
-                            .foregroundStyle(palette.green)
-                    }
-                    if c.wsl > 0 {
-                        Text("WSL \(c.wsl)")
-                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                            .padding(.horizontal, 4.5).padding(.vertical, 1)
-                            .background(Capsule().fill(palette.cyan.opacity(0.13)))
-                            .foregroundStyle(palette.cyan)
-                    }
-                    Spacer(minLength: 4)
-                    Text(label)
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(tint)
-                    Text(formatFreshness(c.lastAt, now: now))
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(palette.ink(0.42))
-                }
-                Text(c.action)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(palette.ink(0.70))
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                if let b = c.blocker, !b.isEmpty {
-                    HStack(alignment: .top, spacing: 4) {
-                        if isRealBlocker {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 8.5, weight: .bold))
-                                .padding(.top, 2)
+        let isPaused = (c.pausedReason != nil)
+        let (label, tint): (String, Color) = isPaused
+            ? (L("已暂停（主人决定）", "Paused (owner)"), palette.ink(0.55))
+            : projectStatusText(c.status)
+        let isRealBlocker = !isPaused && (c.status == .blocked || c.status == .failed)
+        let hasTasks = !isPaused && !c.runningTasks.isEmpty
+        let isExpanded = hasTasks && (isStaticPreview || !collapsedProjectKeys.contains(c.id))
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 8) {
+                Circle().fill(isPaused ? palette.ink(0.35) : tint).frame(width: 7, height: 7).padding(.top, 4.5)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        Text(c.name)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(palette.ink(0.94))
+                            .lineLimit(1)
+                        if !isPaused && c.mac > 0 {
+                            Text("Mac \(c.mac)")
+                                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                .padding(.horizontal, 4.5).padding(.vertical, 1)
+                                .background(Capsule().fill(palette.green.opacity(0.13)))
+                                .foregroundStyle(palette.green)
                         }
-                        Text(isRealBlocker ? b : L("当前瓶颈：", "Bottleneck: ") + b)
-                            .lineLimit(nil)
-                            .fixedSize(horizontal: false, vertical: true)
+                        if !isPaused && c.wsl > 0 {
+                            Text("WSL \(c.wsl)")
+                                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                .padding(.horizontal, 4.5).padding(.vertical, 1)
+                                .background(Capsule().fill(palette.cyan.opacity(0.13)))
+                                .foregroundStyle(palette.cyan)
+                        }
+                        Spacer(minLength: 4)
+                        Text(label)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(tint)
+                        if !isPaused, let fresh = Optional(formatFreshness(c.lastAt, now: now)), !fresh.isEmpty {
+                            Text(fresh)
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(palette.ink(0.42))
+                        }
+                        if hasTasks {
+                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(palette.ink(0.45))
+                        }
                     }
-                    .font(.system(size: 10, weight: isRealBlocker ? .medium : .regular))
-                    .foregroundStyle(isRealBlocker ? palette.red : palette.ink(0.58))
+                    Text(c.action)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(palette.ink(isPaused ? 0.56 : 0.72))
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let b = c.blocker, !b.isEmpty {
+                        HStack(alignment: .top, spacing: 4) {
+                            if isRealBlocker {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .padding(.top, 2)
+                            }
+                            Text(isRealBlocker ? b : L("当前瓶颈：", "Bottleneck: ") + b)
+                                .lineLimit(nil)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .font(.system(size: 10, weight: isRealBlocker ? .medium : .regular))
+                        .foregroundStyle(isRealBlocker ? palette.red : palette.ink(0.58))
+                    }
                 }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if hasTasks {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        if collapsedProjectKeys.contains(c.id) {
+                            collapsedProjectKeys.remove(c.id)
+                        } else {
+                            collapsedProjectKeys.insert(c.id)
+                        }
+                    }
+                } else if let t = c.focus {
+                    OrcaMonitor.shared.focusTask(t)
+                    onFocusDone()
+                }
+            }
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(c.runningTasks) { task in
+                        let plain = NotchPlainText.plainRunningTaskTitle(task)
+                        let hostBadge: String = {
+                            if task.host != .mac { return "WSL" }
+                            return (task.source == .orcaAgent || task.source == .orcaWorker) ? L("Mac 会话", "Mac Session") : L("Mac 后台", "Mac BG")
+                        }()
+                        let ageText = task.startedAt.map { NotchPlainText.elapsedChinese(now - $0) }
+                            ?? formatFreshness(task.lastActivityAt, now: now)
+                        HStack(alignment: .center, spacing: 6) {
+                            Circle().fill(palette.green).frame(width: 5, height: 5)
+                            Text(hostBadge)
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .padding(.horizontal, 5).padding(.vertical, 1.5)
+                                .background(Capsule().fill((task.host != .mac ? palette.cyan : palette.green).opacity(0.13)))
+                                .foregroundStyle(task.host != .mac ? palette.cyan : palette.green)
+                            Text(plain.label)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(palette.ink(0.88))
+                                .lineLimit(1)
+                            Text(plain.detail)
+                                .font(.system(size: 10))
+                                .foregroundStyle(palette.ink(0.62))
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            if !ageText.isEmpty {
+                                Text(ageText)
+                                    .font(.system(size: 9, design: .monospaced))
+                                    .foregroundStyle(palette.ink(0.45))
+                            }
+                            if task.terminalHandle != nil || task.worktreeId != nil || task.paneKey != nil {
+                                Button {
+                                    OrcaMonitor.shared.focusTask(task)
+                                    onFocusDone()
+                                } label: {
+                                    Text(L("打开", "Open"))
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .padding(.horizontal, 6).padding(.vertical, 2)
+                                        .background(Capsule().fill(palette.ink(0.08)))
+                                        .foregroundStyle(palette.ink(0.75))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 7).padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(palette.ink(0.035)))
+                    }
+                }
+                .padding(.leading, 14)
             }
         }
         .padding(.horizontal, 9).padding(.vertical, 7)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.card))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(isRealBlocker ? palette.red.opacity(0.28) : palette.cardStroke, lineWidth: 0.75))
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if let t = c.focus {
-                OrcaMonitor.shared.focusTask(t)
-                onFocusDone()
-            } else {
-                withAnimation(.easeInOut(duration: 0.16)) { state.activeTab = .projects }
-            }
-        }
     }
 
     // MARK: Tab 2 — Projects (Merged Cards + Collapsible Observability Console)
@@ -4486,12 +5668,12 @@ private struct NotchPillContainerView: View {
     @ViewBuilder
     private func projectsListBody(cards: [ProjectCard], now: TimeInterval) -> some View {
         HStack(spacing: 6) {
-            Text(L("项目进展", "Project Status"))
+            Text(L("正在运行", "Running Now"))
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(palette.ink(0.9))
-            Text(L("运行 \(state.orca.activeTaskCount) 项", "\(state.orca.activeTaskCount) running"))
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(state.orca.activeTaskCount > 0 ? palette.green : palette.ink(0.5))
+            Text(L("在跑 \(state.runningTasks.count) 项", "\(state.runningTasks.count) running"))
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(state.runningTasks.isEmpty ? palette.ink(0.5) : palette.green)
             if state.orca.blockedTaskCount > 0 {
                 Text(L("卡住 \(state.orca.blockedTaskCount)", "\(state.orca.blockedTaskCount) blocked"))
                     .font(.system(size: 10, weight: .medium))
@@ -4756,12 +5938,12 @@ private struct NotchPillContainerView: View {
                     .font(.system(size: 10, weight: .semibold))
                     .lineLimit(1)
                 if let r7 = pool.remaining7d, let r5 = pool.remaining5h, r5 < r7 {
-                    Text("5h \(r5)%")
+                    Text(L("5 小时 \(r5)%", "5h \(r5)%"))
                         .font(.system(size: 9, design: .monospaced))
                         .foregroundStyle(palette.quota(r5))
                 } else if let staleAge {
-                    Text(UIFormat.agoShort(staleAge))
-                        .font(.system(size: 8.5, design: .monospaced))
+                    Text(NotchPlainText.elapsedChinese(TimeInterval(staleAge)) + L("前", " ago"))
+                        .font(.system(size: 8.5))
                         .foregroundStyle(palette.ink(0.42))
                 }
                 Spacer(minLength: 2)
@@ -4778,8 +5960,8 @@ private struct NotchPillContainerView: View {
                 }
         }
         .help(pool.fullName
-              + (pool.resetText.isEmpty ? "" : " · " + L("重置 ", "Resets ") + pool.resetText)
-              + (staleAge.map { " · " + L("读数于 ", "sampled ") + UIFormat.agoShort($0) + L("前", " ago") } ?? ""))
+              + (pool.resetText.isEmpty ? "" : " · " + L("\(pool.resetText) 后重置", "Resets in \(pool.resetText)"))
+              + (staleAge.map { " · " + L("读数于 ", "sampled ") + NotchPlainText.elapsedChinese(TimeInterval($0)) + L("前", " ago") } ?? ""))
     }
 
     private func pendingRow(_ item: OrcaPendingItem) -> some View {
@@ -4962,18 +6144,19 @@ private struct NotchPillContainerView: View {
     private func formatDurationShort(_ seconds: TimeInterval?) -> String {
         guard let seconds, seconds.isFinite, seconds >= 0 else { return "" }
         let s = Int(seconds)
-        if s < 60 { return "\(s)s" }
-        if s < 3600 { return "\(s / 60)m\(String(format: "%02d", s % 60))s" }
-        return "\(s / 3600)h\(String(format: "%02d", (s % 3600) / 60))m"
+        if s < 60 { return L("\(s) 秒", "\(s)s") }
+        if s < 3600 { return L("\(s / 60) 分 \(s % 60) 秒", "\(s / 60)m\(String(format: "%02d", s % 60))s") }
+        return L("\(s / 3600) 小时 \((s % 3600) / 60) 分", "\(s / 3600)h\(String(format: "%02d", (s % 3600) / 60))m")
     }
 
     private func formatFreshness(_ ts: TimeInterval?, now: TimeInterval) -> String {
         guard let ts, ts > 0 else { return "" }
         let age = max(0, Int(now - ts))
-        if age < 10 { return L("刚刚", "now") }
-        if age < 60 { return L("\(age)s前", "\(age)s ago") }
-        if age < 3600 { return L("\(age / 60)m前", "\(age / 60)m ago") }
-        return L("\(age / 3600)h前", "\(age / 3600)h ago")
+        if age < 30 { return L("刚刚", "now") }
+        if age < 60 { return L("\(age) 秒前", "\(age)s ago") }
+        if age < 3600 { return L("\(age / 60) 分钟前", "\(age / 60)m ago") }
+        if age < 86400 { return L("\(age / 3600) 小时前", "\(age / 3600)h ago") }
+        return L("\(age / 86400) 天前", "\(age / 86400)d ago")
     }
 
     private func showActionToast(_ text: String) {
@@ -5064,8 +6247,8 @@ private struct NotchPillContainerView: View {
 
                 if stale, let act = task.lastActivityAt {
                     let mins = max(1, Int((now - act) / 60))
-                    Text(L("静默 \(mins)m", "Silent \(mins)m"))
-                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    Text(L("静默 \(mins) 分钟", "Silent \(mins)m"))
+                        .font(.system(size: 8.5, weight: .bold))
                         .padding(.horizontal, 4.5).padding(.vertical, 1)
                         .background(Capsule().fill(palette.orange.opacity(0.24)))
                         .foregroundStyle(palette.orange)
@@ -5159,138 +6342,393 @@ private struct NotchPillContainerView: View {
         }
     }
 
-    // MARK: Tab 2 — Quotas & Usage (7d/5h + Mac/WSL/agy Breakdown)
+    // MARK: Tab 3 — Quotas & Spend (Chinese 7d/5h + Today API-Equivalent Spend + Device Breakdown)
 
+    @ViewBuilder
     private var quotasTab: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 9) {
-                if !state.quota.pools.isEmpty {
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 6) {
-                        ForEach(state.quota.pools) { pool in
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 5) {
-                                    Circle().fill(pool.tint).frame(width: 5.5, height: 5.5)
-                                    Text(NotchPlainText.poolDisplayName(pool))
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                        .lineLimit(1)
-                                    Spacer(minLength: 2)
-                                    if !pool.resetText.isEmpty {
-                                        Text(pool.resetText)
-                                            .font(.system(size: 9, design: .monospaced))
-                                            .foregroundStyle(palette.ink(0.45))
-                                    }
-                                }
-                                if let r7 = pool.remaining7d {
-                                    windowBar(label: "7d", pct: r7)
-                                }
-                                if let r5 = pool.remaining5h {
-                                    windowBar(label: "5h", pct: r5)
-                                }
-                            }
-                            .padding(8)
-                            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(palette.ink(0.055)))
-                        }
-                    }
+        if isStaticPreview {
+            VStack(alignment: .leading, spacing: 6) {
+                quotasTabBody
+            }
+            .frame(maxWidth: .infinity, maxHeight: 374, alignment: .topLeading)
+            .clipped()
+        } else {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 7) {
+                    quotasTabBody
                 }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(L("今日设备 & CLI 明细", "Today by Device & CLI"))
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(palette.ink(0.72))
-                        Spacer()
-                        Text(L("合计 \(state.quota.todayTokensText) token", "Total \(state.quota.todayTokensText)")
-                             + (state.quota.todayCostText.isEmpty ? "" : " · \(state.quota.todayCostText)"))
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(palette.ink(0.55))
-                    }
-                    if state.quota.deviceRows.isEmpty {
-                        Text(L("今日暂无 token 记录", "No token records today"))
-                            .font(.system(size: 10))
-                            .foregroundStyle(palette.ink(0.45))
-                            .padding(.vertical, 4)
-                    } else {
-                        ForEach(state.quota.deviceRows.prefix(8)) { row in
-                            HStack(spacing: 7) {
-                                Circle().fill(row.tint).frame(width: 5, height: 5)
-                                Text(row.label)
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .lineLimit(1)
-                                Spacer()
-                                Text("\(row.turns) " + L("次", "req"))
-                                    .font(.system(size: 9.5, design: .monospaced))
-                                    .foregroundStyle(palette.ink(0.48))
-                                Text(row.tokensText)
-                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                    .frame(width: 56, alignment: .trailing)
-                                Text(row.costText.isEmpty ? "—" : row.costText)
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(palette.ink(0.68))
-                                    .frame(width: 48, alignment: .trailing)
-                            }
-                            .padding(.horizontal, 8).padding(.vertical, 3.5)
-                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(palette.ink(0.04)))
-                        }
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(L("本机与远程算力状态", "Host Vitals"))
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(palette.ink(0.72))
-                    HStack(spacing: 12) {
-                        NotchVitalsFooter(store: vitals, palette: palette)
-                        if let wsl = state.orca.wslSummary {
-                            if wsl.reachable {
-                                HStack(spacing: 5) {
-                                    Text("WSL").foregroundStyle(palette.cyan)
-                                    if let mf = wsl.memFreeGB {
-                                        Text(L("余\(String(format: "%.1fG", mf))", "\(String(format: "%.1fG", mf))"))
-                                    }
-                                    if let df = wsl.scratchDiskFreeGB ?? wsl.rootDiskFreeGB {
-                                        Text("·").foregroundStyle(palette.ink(0.3))
-                                        Text(L("盘\(String(format: "%.0fG", df))", "\(String(format: "%.0fG", df))"))
-                                    }
-                                    if let ld = wsl.load1m {
-                                        Text("·").foregroundStyle(palette.ink(0.3))
-                                        Text(String(format: "L%.1f", ld))
-                                    }
-                                }
-                                .help(wslSummaryTooltip(wsl))
-                            } else {
-                                HStack(spacing: 4) {
-                                    Text("WSL").foregroundStyle(palette.orange)
-                                    Text(wsl.error ?? L("离线", "Offline")).foregroundStyle(palette.orange.opacity(0.85))
-                                }
-                            }
-                        }
-                    }
-                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(palette.ink(0.60))
-                }
-                .padding(.top, 2)
             }
         }
+    }
+
+    @ViewBuilder
+    private var quotasTabBody: some View {
+        if state.quota.todayTokensText != "0" || !state.quota.todayCostText.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(L("今日 API 等价花费", "Today API-Equivalent Spend"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(palette.ink(0.66))
+                    Spacer()
+                    Text(L("\(state.quota.todayTokensText) token", "\(state.quota.todayTokensText) tokens")
+                         + (state.quota.todayTurns > 0 ? L(" · \(state.quota.todayTurns) 次对话", " · \(state.quota.todayTurns) req") : ""))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(palette.ink(0.56))
+                }
+                HStack(alignment: .center, spacing: 10) {
+                    if !state.quota.todayCostText.isEmpty {
+                        Text(state.quota.todayCostText)
+                            .font(.system(size: 18, weight: .bold, design: .rounded))
+                            .foregroundStyle(palette.ink(0.95))
+                    }
+                    if !state.quota.todayToolShares.isEmpty {
+                        HStack(spacing: 6) {
+                            ForEach(state.quota.todayToolShares) { share in
+                                HStack(spacing: 4) {
+                                    Circle().fill(share.tint).frame(width: 5, height: 5)
+                                    Text(share.tool)
+                                        .font(.system(size: 9.5, weight: .medium))
+                                        .foregroundStyle(palette.ink(0.70))
+                                    Text(share.amountText)
+                                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(palette.ink(0.90))
+                                }
+                                .padding(.horizontal, 6).padding(.vertical, 2.5)
+                                .background(Capsule().fill(palette.ink(0.05)))
+                            }
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                if state.quota.todayHourlyCurve.count > 1, (state.quota.todayHourlyCurve.max() ?? 0) > 0 {
+                    Sparkline(values: state.quota.todayHourlyCurve, tint: palette.accent, lineWidth: 1.4)
+                        .frame(height: 14)
+                        .clipped()
+                }
+            }
+            .padding(.horizontal, 9).padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.card))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(palette.cardStroke, lineWidth: 0.75))
+        }
+
+        if !state.quota.pools.isEmpty {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 5) {
+                ForEach(state.quota.pools) { pool in
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 5) {
+                            Circle().fill(pool.tint).frame(width: 5.5, height: 5.5)
+                            Text(NotchPlainText.poolDisplayName(pool))
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(palette.ink(0.94))
+                                .lineLimit(1)
+                            Spacer(minLength: 2)
+                            if !pool.resetText.isEmpty {
+                                Text(L("\(pool.resetText) 后重置", "Resets in \(pool.resetText)"))
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(palette.ink(0.50))
+                                    .lineLimit(1)
+                            }
+                        }
+                        if let r7 = pool.remaining7d {
+                            windowBar(label: L("7 天", "7d"), pct: r7)
+                        }
+                        if let r5 = pool.remaining5h {
+                            windowBar(label: L("5 小时", "5h"), pct: r5)
+                        }
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 5.5)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.card))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(palette.cardStroke, lineWidth: 0.75))
+                }
+            }
+        }
+
+        if !state.quota.deviceRows.isEmpty {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(L("今日设备与工具明细", "Today by Device & CLI"))
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(palette.ink(0.72))
+                ForEach(state.quota.deviceRows.prefix(isStaticPreview ? 3 : 8)) { row in
+                    HStack(spacing: 7) {
+                        Circle().fill(row.tint).frame(width: 5, height: 5)
+                        Text(row.label)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .lineLimit(1)
+                        Spacer()
+                        Text(L("\(row.turns) 次", "\(row.turns) req"))
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(palette.ink(0.48))
+                        Text(row.tokensText)
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .frame(width: 56, alignment: .trailing)
+                        if !row.costText.isEmpty {
+                            Text(row.costText)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(palette.ink(0.68))
+                                .frame(width: 52, alignment: .trailing)
+                        }
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(palette.card))
+                }
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 3) {
+            Text(L("本机与远程算力状态", "Host Vitals"))
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(palette.ink(0.72))
+            HStack(spacing: 12) {
+                NotchVitalsFooter(store: vitals, palette: palette)
+                if let wsl = state.orca.wslSummary {
+                    if wsl.reachable {
+                        HStack(spacing: 5) {
+                            Text("WSL").foregroundStyle(palette.cyan)
+                            if let mf = wsl.memFreeGB {
+                                Text(L("可用内存 \(String(format: "%.1fG", mf))", "\(String(format: "%.1fG", mf))"))
+                            }
+                            if let df = wsl.scratchDiskFreeGB ?? wsl.rootDiskFreeGB {
+                                Text("·").foregroundStyle(palette.ink(0.3))
+                                Text(L("磁盘余 \(String(format: "%.0fG", df))", "\(String(format: "%.0fG", df))"))
+                            }
+                            if let ld = wsl.load1m {
+                                Text("·").foregroundStyle(palette.ink(0.3))
+                                Text(L("负载 \(String(format: "%.1f", ld))", "Load \(String(format: "%.1f", ld))"))
+                            }
+                        }
+                        .help(wslSummaryTooltip(wsl))
+                    } else {
+                        HStack(spacing: 4) {
+                            Text("WSL").foregroundStyle(palette.orange)
+                            Text(wsl.error ?? L("离线", "Offline")).foregroundStyle(palette.orange.opacity(0.85))
+                        }
+                    }
+                }
+            }
+            .font(.system(size: 9.5, weight: .medium))
+            .foregroundStyle(palette.ink(0.60))
+        }
+        .padding(.top, 2)
     }
 
     private func windowBar(label: String, pct: Int) -> some View {
         HStack(spacing: 6) {
             Text(label)
-                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                .foregroundStyle(palette.ink(0.52))
-                .frame(width: 18, alignment: .leading)
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(palette.ink(0.10))
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(palette.ink(0.55))
+                .frame(width: 34, alignment: .leading)
+            Capsule().fill(palette.ink(0.10))
+                .frame(height: 4)
+                .overlay(alignment: .leading) {
                     Capsule().fill(palette.quota(pct))
-                        .frame(width: max(2, geo.size.width * CGFloat(pct) / 100.0))
+                        .scaleEffect(x: max(0.02, min(1, CGFloat(pct) / 100.0)), y: 1, anchor: .leading)
                 }
-            }
-            .frame(height: 3.5)
             Text("\(pct)%")
                 .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                 .foregroundStyle(palette.quota(pct))
-                .frame(width: 30, alignment: .trailing)
+                .frame(width: 32, alignment: .trailing)
+        }
+    }
+
+    // MARK: Tab 4 — Unified Tools (Model Check / Accounts / Fans & Hardware / Network)
+
+    private var toolsTab: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 5) {
+                ForEach(NotchToolSection.allCases) { sec in
+                    let sel = (state.activeToolSection == sec)
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.14)) { state.activeToolSection = sec }
+                    } label: {
+                        Text(sec.label)
+                            .font(.system(size: 10, weight: sel ? .semibold : .medium))
+                            .padding(.horizontal, 8).padding(.vertical, 3.5)
+                            .background(Capsule().fill(sel ? palette.selectedFill(0.20) : palette.ink(0.06)))
+                            .foregroundStyle(sel ? palette.selectedInk : palette.ink(0.65))
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer()
+                Button { onQuit() } label: {
+                    Text(L("退出 VibeDeck", "Quit"))
+                        .font(.system(size: 9.5, weight: .medium))
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(Capsule().fill(palette.ink(0.07)))
+                        .foregroundStyle(palette.ink(0.65))
+                }
+                .buttonStyle(.plain)
+            }
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 8) {
+                    switch state.activeToolSection {
+                    case .health:
+                        toolsHealthSection
+                    case .accounts:
+                        toolsAccountsSection
+                    case .system:
+                        toolsSystemSection
+                    case .network:
+                        NetworkTabView(
+                            snapshot: NetworkScanner.shared.snapshot(),
+                            onRetest: { NetworkScanner.shared.forceRefresh() },
+                            width: 632
+                        )
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
+    private var toolsHealthSection: some View {
+        let h = state.health
+        let now = Date().timeIntervalSince1970
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                Image(systemName: h.status.symbol)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(h.status.tint)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(h.status.label)
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(palette.ink(0.95))
+                    Text(NotchPlainText.sanitize(h.headline, maxLen: 160))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(palette.ink(0.68))
+                        .fixedSize(horizontal: false, vertical: true)
+                    if h.sessionsScanned > 0 {
+                        Text(L("近 48 小时已扫描 \(h.sessionsScanned) 个会话 · \(h.turnsScanned) 轮对话", "Last 48h: \(h.sessionsScanned) sessions · \(h.turnsScanned) turns"))
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(palette.ink(0.50))
+                    }
+                }
+                Spacer()
+                Button { onRefreshHealth() } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.clockwise")
+                        Text(L("重新检测", "Recheck"))
+                    }
+                    .font(.system(size: 10, weight: .medium))
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(Capsule().fill(palette.ink(0.08)))
+                    .foregroundStyle(palette.ink(0.75))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(9)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.card))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(palette.cardStroke, lineWidth: 0.75))
+
+            if h.findings.isEmpty {
+                Text(L("暂未发现模型替换或推理降级记录。", "No model replacement or tier degradation found."))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(palette.ink(0.62))
+                    .padding(8)
+            } else {
+                ForEach(h.findings.prefix(6)) { f in
+                    HStack(alignment: .top, spacing: 7) {
+                        Image(systemName: f.severity.symbol)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(f.severity.tint)
+                            .padding(.top, 2)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack {
+                                Text(NotchPlainText.sanitize(f.title, maxLen: 100))
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(palette.ink(0.92))
+                                Spacer()
+                                Text(formatFreshness(f.timestamp, now: now))
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(palette.ink(0.48))
+                            }
+                            if !f.detail.isEmpty {
+                                Text(NotchPlainText.sanitize(f.detail, maxLen: 140))
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(palette.ink(0.65))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(palette.card))
+                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(palette.cardStroke, lineWidth: 0.6))
+                }
+            }
+        }
+    }
+
+    private var toolsAccountsSection: some View {
+        let now = Date().timeIntervalSince1970
+        let presences = AccountPresentation.latestPresence(state.scanReport.accountPresence)
+        return VStack(alignment: .leading, spacing: 6) {
+            if presences.isEmpty {
+                Text(L("等待首次账号状态扫描完成…", "Waiting for account sign-in scan…"))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(palette.ink(0.58))
+                    .padding(8)
+            } else {
+                ForEach(presences) { p in
+                    let dev = p.deviceID == "local" ? L("本机", "Local") : RemoteCollector.displayName(for: p.deviceID)
+                    let ok = AccountPresentation.isCurrent(p, now: now) && p.state == .loggedIn && (p.isIdentifiedLogin || p.method == "apiKey" || p.method == "external")
+                    HStack(spacing: 8) {
+                        Circle().fill(ok ? palette.green : palette.orange).frame(width: 6, height: 6)
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            Text("\(p.tool) · \(dev)")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(palette.ink(0.92))
+                            Text(AccountPresentation.isCurrent(p, now: now) ? p.basis.label : L("登录状态已过期，等待设备更新", "Login status stale; awaiting update"))
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(palette.ink(0.58))
+                        }
+                        Spacer()
+                        Text(ok ? L("已确认", "Confirmed") : p.state.label)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(ok ? palette.green : palette.orange)
+                        if p.sampledAt > 0 {
+                            Text(formatFreshness(p.sampledAt, now: now))
+                                .font(.system(size: 9))
+                                .foregroundStyle(palette.ink(0.45))
+                        }
+                    }
+                    .padding(.horizontal, 9).padding(.vertical, 6)
+                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(palette.card))
+                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(palette.cardStroke, lineWidth: 0.6))
+                }
+            }
+        }
+    }
+
+    private var toolsSystemSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            FanControlCard()
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(palette.card))
+                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(palette.cardStroke, lineWidth: 0.75))
+
+            let r = state.scanReport
+            if r.totalMemoryGB > 0 || r.totalOrphanCount > 0 {
+                HStack(spacing: 10) {
+                    if r.totalMemoryGB > 0 {
+                        Text(L("可用内存 \(r.freePercentage)% · 磁盘可用 \(String(format: "%.0f GB", r.diskFreeGB))", "Free Mem \(r.freePercentage)% · Disk \(String(format: "%.0f GB", r.diskFreeGB))"))
+                            .font(.system(size: 10))
+                            .foregroundStyle(palette.ink(0.68))
+                    }
+                    Spacer()
+                    if r.totalOrphanCount > 0 {
+                        Button { onCleanOrphans() } label: {
+                            Text(L("清理 \(r.totalOrphanCount) 个断链进程", "Clean \(r.totalOrphanCount) orphans"))
+                                .font(.system(size: 10, weight: .semibold))
+                                .padding(.horizontal, 8).padding(.vertical, 3.5)
+                                .background(Capsule().fill(palette.orange.opacity(0.16)))
+                                .foregroundStyle(palette.orange)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 9).padding(.vertical, 6)
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(palette.card))
+            }
         }
     }
 
@@ -5407,9 +6845,9 @@ private struct NotchPillContainerView: View {
                 if config.style == .menuBar {
                     HStack(spacing: 7) {
                         Text(L("菜单栏", "Bar")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58)).frame(width: 48, alignment: .leading)
-                        chipButton(L("合并小狗", "Merge pup"), selected: config.mergeMenuBarIcon) {
-                            config.mergeMenuBarIcon.toggle()
-                        }
+                        Text(L("已合并为单一胶囊入口", "Unified single capsule entry"))
+                            .font(.system(size: 10))
+                            .foregroundStyle(palette.ink(0.70))
                         Spacer()
                         Text(L("顶距", "Gap")).font(.system(size: 10.5)).foregroundStyle(palette.ink(0.58))
                         Slider(value: $config.verticalGap, in: 0...20, step: 1)
@@ -5420,7 +6858,7 @@ private struct NotchPillContainerView: View {
                             .foregroundStyle(palette.ink(0.68))
                             .frame(width: 28, alignment: .trailing)
                     }
-                    Text(L("按住 ⌘ 拖动胶囊可自由摆放 · 左键/悬停看状态 · 右键或点「工具箱」开完整面板", "Hold ⌘ + drag pill to position · Left-click/hover for status · Right-click or Toolbox for full panel"))
+                    Text(L("按住 ⌘ 拖动胶囊可自由摆放 · 点「在跑」/「等你定」直达对应页 · 右键胶囊打开设置", "Hold ⌘ + drag pill · Click Running/Decide to jump · Right-click for settings"))
                         .font(.system(size: 9.5))
                         .foregroundStyle(palette.ink(0.46))
                         .lineLimit(1)
@@ -5713,12 +7151,15 @@ private struct NotchPillContainerView: View {
 extension NotchHUDController {
     /// Headless SwiftUI preview factory for `--debug-hud --render-dir`.
     static func makePreviewCapsuleView(state: NotchHUDState, config: NotchConfig = .shared) -> some View {
-        let len = {
-            let summary = capsuleSummary(issues: state.issues, orca: state.orca, quota: state.quota, config: config)
-            let pW = (summary.primaryText as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11, weight: .bold)]).width
-            let sW = summary.secondaryText.map { (" · " + $0 as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10.5, weight: .medium)]).width } ?? 0
-            return ceil(min(380, max(104, pW + sW + 44)))
-        }()
+        let model = capsuleModel(
+            decisions: state.decisions,
+            problems: state.problems,
+            runningCount: state.runningTasks.count,
+            acknowledgedCount: state.acknowledgedIssues.count,
+            hasInitialScan: state.hasInitialScan,
+            orca: state.orca
+        )
+        let len = capsuleLayout(model: model, hasToast: false).totalWidth
         return MenuBarPillView(state: state, config: config)
             .frame(width: len, height: 28)
             .padding(6)

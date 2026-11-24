@@ -1266,7 +1266,7 @@ final class OrcaMonitor: ObservableObject {
         raw.lowercased().filter { $0 != " " && $0 != "\t" && $0 != "-" && $0 != "_" && $0 != "·" && $0 != "/" }
     }
 
-    private static func canonicalProjectInfo(_ raw: String, repo: String? = nil) -> (key: String, name: String) {
+    private static func canonicalProjectInfo(_ raw: String, repo: String? = nil, hint: String? = nil) -> (key: String, name: String) {
         var candidates: [String] = []
         if let r = repo?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty, r != "." {
             candidates.append(r)
@@ -1295,6 +1295,22 @@ final class OrcaMonitor: ObservableObject {
                 return ("vibedeck", "VibeDeck")
             }
         }
+        let genericRaw = Set(["", "xixilys", "wsl", "remote", "localhost", "mac", "其他", "other", "general"])
+        if let hint, !hint.isEmpty, genericRaw.contains(strippedRaw.lowercased()) {
+            let lowHint = hint.lowercased()
+            if lowHint.contains("dse-tmp") || lowHint.contains("dse_harness") || lowHint.contains("dse-rsi") || lowHint.contains("/dse/") {
+                return ("dse-rsi", "DSE-RSI")
+            }
+            if lowHint.contains("splicekv") || lowHint.contains("splice-tmp") || lowHint.contains("skv-") {
+                return ("splicekv", "SpliceKV")
+            }
+            if lowHint.contains("diagrtl") || lowHint.contains("diagrtl-tmp") {
+                return ("diagrtl", "DiagRTL")
+            }
+            if lowHint.contains("vibedeck") {
+                return ("vibedeck", "VibeDeck")
+            }
+        }
         if !strippedRaw.isEmpty {
             return (strippedRaw.lowercased(), strippedRaw)
         }
@@ -1305,12 +1321,23 @@ final class OrcaMonitor: ObservableObject {
         return ("", "")
     }
 
-    static func canonicalProjectKey(_ raw: String, repo: String? = nil) -> String {
-        canonicalProjectInfo(raw, repo: repo).key
+    static func canonicalProjectKey(_ raw: String, repo: String? = nil, hint: String? = nil) -> String {
+        canonicalProjectInfo(raw, repo: repo, hint: hint).key
     }
 
-    static func canonicalProjectName(_ raw: String, repo: String? = nil) -> String {
-        canonicalProjectInfo(raw, repo: repo).name
+    static func canonicalProjectName(_ raw: String, repo: String? = nil, hint: String? = nil) -> String {
+        canonicalProjectInfo(raw, repo: repo, hint: hint).name
+    }
+
+    static func isResidentBotProject(_ raw: String) -> Bool {
+        let stripped = stripProjectPrefix(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        let compact = compactProjectToken(stripped)
+        let fullCompact = compactProjectToken(raw)
+        let botTokens: Set<String> = [
+            "orca机器人", "常驻助手", "xixi", "小雪", "hajimi", "哈吉米",
+            "其他", "other", "general", "wsl其他", "bot", "bots", "orca", "xixilys", "wsl"
+        ]
+        return botTokens.contains(compact) || botTokens.contains(fullCompact)
     }
 
     private static func agentPhaseText(lastMessage: String?, termTitle: String?, agentTitle: String?, projectName: String) -> String {
@@ -1319,7 +1346,9 @@ final class OrcaMonitor: ObservableObject {
         let shells: Set<String> = ["zsh", "-zsh", "bash", "-bash", "sh", "-sh", "fish", "login", "tmux"]
         if let t = termTitle {
             let clean = compactText(t, limit: 120)
-            if !clean.isEmpty, !shells.contains(clean.lowercased()), clean != projectName {
+            let low = clean.lowercased()
+            let isGenericTerminal = low == "terminal" || low.hasPrefix("terminal ")
+            if !clean.isEmpty, !shells.contains(low), !isGenericTerminal, clean != projectName {
                 return clean
             }
         }
@@ -1351,6 +1380,39 @@ final class OrcaMonitor: ObservableObject {
 
         var agents: [OrcaAgentItem] = []
 
+        let wtResult = decodeResult(worktreePSJSON)
+        let rawWorktrees = (wtResult?["worktrees"] as? [[String: Any]]) ?? []
+        struct WTAgentMeta {
+            var mainState: String?
+            var hasRunningChild: Bool
+            var activityStatus: String?
+            var title: String?
+            var prompt: String?
+        }
+        var wtMetaByKey: [String: WTAgentMeta] = [:]
+        for wt in rawWorktrees {
+            for wa in (wt["agents"] as? [[String: Any]]) ?? [] {
+                let ms = ((wa["mainAgent"] as? [String: Any])?["state"] as? String)?.lowercased()
+                let children = (wa["children"] as? [[String: Any]]) ?? []
+                let hasChild = children.contains { child in
+                    runningStates.contains(((child["state"] as? String) ?? "").lowercased())
+                }
+                let actStatus = ((wa["activity"] as? [String: Any])?["status"] as? String)?.lowercased()
+                let meta = WTAgentMeta(
+                    mainState: ms,
+                    hasRunningChild: hasChild,
+                    activityStatus: actStatus,
+                    title: wa["taskTitle"] as? String,
+                    prompt: wa["prompt"] as? String
+                )
+                if let pk = wa["paneKey"] as? String, !pk.isEmpty { wtMetaByKey[pk] = meta }
+                if let sid = wa["orcaSessionId"] as? String, !sid.isEmpty { wtMetaByKey[sid] = meta }
+            }
+        }
+        let settledMainStates: Set<String> = [
+            "done", "idle", "completed", "stopped", "exited", "succeeded", "abandoned", "cancelled", "error", "failed"
+        ]
+
         if let agentResult = decodeResult(agentListJSON),
            let rawAgents = agentResult["agents"] as? [[String: Any]] {
             snapshot.reachable = true
@@ -1364,7 +1426,11 @@ final class OrcaMonitor: ObservableObject {
                 let workspace = (row["workspace"] as? String) ?? ""
                 let repo = (row["repo"] as? String) ?? ""
                 let worktreeId = (row["worktreeId"] as? String) ?? ""
-                let title = (row["title"] as? String) ?? (row["conversationName"] as? String) ?? workspace
+                let meta = (!paneKey.isEmpty ? wtMetaByKey[paneKey] : nil) ?? (!rawSessionId.isEmpty ? wtMetaByKey[rawSessionId] : nil)
+                let rawTitle = (row["title"] as? String) ?? (row["conversationName"] as? String) ?? workspace
+                let wtTitle = meta?.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let wtPrompt = meta?.prompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let title = !wtTitle.isEmpty ? wtTitle : ((!wtPrompt.isEmpty && (rawTitle.isEmpty || rawTitle == workspace)) ? wtPrompt : rawTitle)
                 let lastMsg = row["lastAssistantMessage"] as? String
                 let updatedAt = normalizeEpoch(row["updatedAt"]) ?? now
 
@@ -1382,7 +1448,16 @@ final class OrcaMonitor: ObservableObject {
                 )
                 agents.append(item)
                 if runningStates.contains(state) {
-                    snapshot.running.append(item)
+                    let isSettledWrapper: Bool = {
+                        guard let meta, let ms = meta.mainState, settledMainStates.contains(ms), !meta.hasRunningChild else {
+                            return false
+                        }
+                        if let act = meta.activityStatus, runningStates.contains(act) { return false }
+                        return true
+                    }()
+                    if !isSettledWrapper {
+                        snapshot.running.append(item)
+                    }
                 }
             }
         }
@@ -1422,6 +1497,11 @@ final class OrcaMonitor: ObservableObject {
                 guard !handled else { continue }
                 let msgType = ((msg["type"] as? String) ?? "").lowercased()
                 guard actionableTypes.contains(msgType) else { continue }
+                let to = ((msg["to"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let subjectRaw = (msg["subject"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if subjectRaw.hasPrefix("[QQ]") { continue }
+                if msgType == "handoff" && (to.hasPrefix("run:") || to.hasPrefix("term_") || to.hasPrefix("orca_session_id:")) { continue }
+                if to.hasPrefix("term_") { continue }
 
                 let pid = "inbox:\(msgId)"
                 let msgAt = normalizeEpoch(msg["updatedAt"]) ?? normalizeEpoch(msg["createdAt"]) ?? (now - Double(index) * 0.001)
@@ -1431,7 +1511,7 @@ final class OrcaMonitor: ObservableObject {
                 let matchedAgent = agents.first {
                     $0.id == from || ("orca_session_id:" + $0.id) == from || $0.paneKey == from
                 }
-                let subject = (msg["subject"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let subject = subjectRaw
                 let body = compactText(msg["body"] as? String)
                 let subtitle = matchedAgent.map { "\($0.agentType) · \($0.workspace)" } ?? (from.isEmpty ? msgType : from)
 
@@ -1451,10 +1531,9 @@ final class OrcaMonitor: ObservableObject {
         }
 
         // 3) Active / non-archived worktrees marked unread that have at least one agent
-        if let wtResult = decodeResult(worktreePSJSON),
-           let worktrees = wtResult["worktrees"] as? [[String: Any]] {
+        if !rawWorktrees.isEmpty {
             snapshot.reachable = true
-            for wt in worktrees {
+            for wt in rawWorktrees {
                 let isArchived = (wt["isArchived"] as? Bool) ?? false
                 let unread = (wt["unread"] as? Bool) ?? false
                 guard !isArchived, unread else { continue }
@@ -2402,7 +2481,8 @@ final class OrcaMonitor: ObservableObject {
                         ? L("输出 \(item.outBytes) B", "Output \(item.outBytes) B")
                         : L("等待首段输出", "Awaiting output")
                 }()
-                let projName = Self.canonicalProjectName(item.project.isEmpty ? hLabel : item.project)
+                let hintStr = [item.cwd, item.childStep, item.command].joined(separator: " ")
+                let projName = Self.canonicalProjectName(item.project.isEmpty ? hLabel : item.project, hint: hintStr)
                 tasks.append(MonitoredTask(
                     id: "ssh:\(host):\(item.id)",
                     host: tHost,
@@ -2456,6 +2536,7 @@ final class OrcaMonitor: ObservableObject {
             }
 
             for item in probe.recentTasks + probe.sched.recentRuns {
+                let hintStr = [item.cwd, item.childStep, item.command].joined(separator: " ")
                 let tStatus: TaskStatus = item.status == "failed" ? .failed : .done
                 recent.append(MonitoredTask(
                     id: "ssh-rec:\(host):\(item.id)",
@@ -2463,7 +2544,7 @@ final class OrcaMonitor: ObservableObject {
                     hostLabel: hLabel,
                     source: item.kind == "sched" ? .wslSched : .wslAgent,
                     status: tStatus,
-                    project: Self.canonicalProjectName(item.project.isEmpty ? hLabel : item.project),
+                    project: Self.canonicalProjectName(item.project.isEmpty ? hLabel : item.project, hint: hintStr),
                     title: item.title,
                     agentOrModel: [item.agent, item.model].filter { !$0.isEmpty }.joined(separator: " · "),
                     phaseText: item.childStep,
@@ -3002,6 +3083,26 @@ extension OrcaMonitor {
             for st in liveStatuses {
                 let phase = st.progress.isEmpty ? st.summary : "\(st.summary) · \(st.progress)"
                 let model = st.model.isEmpty ? st.source : st.model
+                if st.state != .done {
+                    let stKey = Self.canonicalProjectKey(st.project)
+                    let stLane = st.lane.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let stStem = Self.jobStem(st.lane).lowercased()
+                    if let idx = out.tasks.firstIndex(where: { t in
+                        guard t.status == .running || t.status == .blocked else { return false }
+                        if let spid = st.pid, let tpid = t.pid, spid == tpid { return true }
+                        guard !stKey.isEmpty, Self.canonicalProjectKey(t.project) == stKey, !stLane.isEmpty else { return false }
+                        let tTitle = t.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        return tTitle == stLane || (!stStem.isEmpty && Self.jobStem(t.title).lowercased() == stStem)
+                    }) {
+                        if !phase.isEmpty { out.tasks[idx].phaseText = phase }
+                        out.tasks[idx].lastActivityAt = max(out.tasks[idx].lastActivityAt ?? 0, st.updatedAt)
+                        if out.tasks[idx].logPath == nil, let fp = st.filePath, !fp.isEmpty { out.tasks[idx].logPath = fp }
+                        if out.tasks[idx].terminalHandle == nil, let th = st.terminalHandle, !th.isEmpty { out.tasks[idx].terminalHandle = th }
+                        if out.tasks[idx].worktreeId == nil, let wid = st.worktreeId, !wid.isEmpty { out.tasks[idx].worktreeId = wid }
+                        if out.tasks[idx].paneKey == nil, let pk = st.paneKey, !pk.isEmpty { out.tasks[idx].paneKey = pk }
+                        continue
+                    }
+                }
                 let mt = MonitoredTask(
                     id: "report:\(st.id)",
                     host: st.host,

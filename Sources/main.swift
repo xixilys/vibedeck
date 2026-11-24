@@ -128,9 +128,10 @@ if CommandLine.arguments.contains("--debug-board") {
     exit(0)
 }
 
-// `VibeDeck --debug-hud [--render-dir DIR]`: render capsule & expanded HUD states (issues + merged projects) as PNGs.
+// `VibeDeck --debug-hud [--live] [--render-dir DIR]`: render capsule & expanded HUD states (real live data with `--live`).
 if CommandLine.arguments.contains("--debug-hud") {
     let args = CommandLine.arguments
+    let isLive = args.contains("--live")
     func opt(_ name: String) -> String? { args.firstIndex(of: name).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } }
     let outDir = opt("--render-dir") ?? "/tmp/vibedeck-hud-shots"
     try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
@@ -142,6 +143,164 @@ if CommandLine.arguments.contains("--debug-hud") {
         let (out, _) = MainlineMonitor.runPython(script: script, args: ["--stdin"], stdin: inputs, timeout: 25)
         return out.flatMap { try? MainlineMonitor.decodeRoot($0) }
     }()
+
+    if isLive {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let dSem = DispatchSemaphore(value: 0)
+        RemoteCollector.refreshDiscoveryIfDue(force: true) { dSem.signal() }
+        _ = dSem.wait(timeout: .now() + 6)
+
+        UsageHistory.shared.refreshNow()
+        let history = UsageHistory.shared.snapshot()
+        let report = ProcessScanner.shared.scan(panelVisible: true, forceSlow: true)
+        AccountMonitor.shared.record(report: report)
+        let health = NerfDetector.shared.refreshNow(history: history)
+        let liveOrca = OrcaMonitor.collectLiveSnapshotSync()
+        let paused = NotchHoldReader.load()
+
+        let vmHosts = VM2APIQuota.configuredHosts()
+        let vmCodexPath = VM2APIQuota.configuredCodexPath()
+        let vmDbPath = VM2APIQuota.configuredDBPath()
+        var vmAccounts: [VM2APIQuota.Account] = []
+        for host in vmHosts {
+            if case .success(let env) = VM2APIQuota.fetch(host: host, codexPath: vmCodexPath, dbPath: vmDbPath) {
+                vmAccounts += env.accounts
+            }
+        }
+
+        let effQuotas = AccountMonitor.shared.snapshot().isEmpty ? AccountUsage.quotaObservations(report: report) : AccountMonitor.shared.snapshot()
+        let accountCards = AccountPresentation.currentCards(
+            usage: history.accountUsage, quotas: effQuotas, presence: report.accountPresence, now: now
+        )
+        let plans = PlanQuota.collect(local: report.detectedLLMs, remote: report.remoteLLMs, now: now)
+        let monitored = UserDefaults.standard.string(forKey: "vg.monitoredSubs") ?? ""
+        let mode = DisplayCurrency(rawValue: UserDefaults.standard.string(forKey: DisplayCurrency.defaultsKey) ?? "usd") ?? .usd
+        let quote = ExchangeQuote.cached(home: home, now: now)
+
+        let quotaSummary = NotchQuotaSummary.build(
+            accountCards: accountCards, plans: plans, vmAccounts: vmAccounts,
+            history: history, monitoredSubsRaw: monitored, currencyMode: mode, quote: quote, now: now
+        )
+        let unconfirmed = AccountPresentation.latestPresence(report.accountPresence).filter {
+            if !AccountPresentation.isCurrent($0, now: now) { return true }
+            if $0.state == .unknown { return true }
+            return $0.state == .loggedIn && !$0.isIdentifiedLogin && $0.method != "apiKey" && $0.method != "external"
+        }
+        let grouped = NotchIssue.collectGrouped(
+            orca: liveOrca, quota: quotaSummary, mainline: mbRoot, health: health,
+            unconfirmedLogins: unconfirmed, pausedProjects: paused, dismissedIDs: [], now: now
+        )
+
+        _ = NSApplication.shared
+        MainActor.assumeIsolated {
+            let cfg = NotchConfig.shared
+            cfg.style = .menuBar
+            cfg.surface = .lightPaper
+            if let mbRoot { MainlineMonitor.shared.inject(mbRoot) }
+
+            let liveRunning = NotchHUDController.liveRunningTasks(from: liveOrca)
+            let capModel = NotchHUDController.capsuleModel(
+                decisions: grouped.decisions,
+                problems: grouped.problems,
+                runningCount: liveRunning.count,
+                acknowledgedCount: grouped.acknowledged.count,
+                hasInitialScan: true,
+                orca: liveOrca
+            )
+            let capLayout = NotchHUDController.capsuleLayout(model: capModel, hasToast: false)
+            print("LIVE CAPSULE MODEL: dot=\(capModel.dot) running=\(capModel.runningCount) decisions=\(capModel.decisionCount) criticalPhrase=\"\(capModel.criticalPhrase ?? "")\" width=\(capLayout.totalWidth)")
+            print("LIVE RUNNING ITEMS (\(liveRunning.count)):")
+            for (idx, t) in liveRunning.enumerated() {
+                let plain = NotchPlainText.plainRunningTaskTitle(t)
+                print("  [\(idx + 1)] proj=\(t.project) host=\(t.host.rawValue) source=\(t.source.rawValue) id=\(t.id) pane=\(t.paneKey ?? "-") pid=\(t.pid.map(String.init) ?? "-") plain=\"\(plain.label): \(plain.detail)\" rawTitle=\"\(t.title)\"")
+            }
+            print("LIVE DECISION ITEMS (\(grouped.decisions.count)):")
+            for (idx, d) in grouped.decisions.enumerated() {
+                print("  [\(idx + 1)] proj=\(d.projectOrSource) cat=\(d.categoryLabel) id=\(d.id) title=\"\(d.title)\" since=\(d.sinceAt.map { String(Int($0)) } ?? "-")")
+            }
+            print("LIVE PROBLEM ITEMS (\(grouped.problems.count)):")
+            for (idx, p) in grouped.problems.enumerated() {
+                print("  [\(idx + 1)] [\(p.severity == .critical ? "CRIT" : "WARN")/\(p.categoryLabel)] proj=\(p.projectOrSource) short=\"\(NotchPlainText.shortCriticalCapsulePhrase(for: p))\" title=\"\(p.title)\" time=\(p.timeNote ?? "-")")
+            }
+            print("LIVE PAUSED ITEMS (\(grouped.paused.count)):")
+            for p in grouped.paused {
+                print("  [\(p.categoryLabel)] \(p.projectOrSource) | \(p.title)")
+            }
+            print("LIVE EXPIRED DECISIONS (\(grouped.expired.count)):")
+            for e in grouped.expired {
+                print("  [EXPIRED] \(e.projectOrSource) | \(e.title)")
+            }
+            print("LIVE QUOTA POOLS (\(quotaSummary.pools.count)):")
+            for p in quotaSummary.pools {
+                print("  \(NotchPlainText.poolDisplayName(p)): 7d=\(p.remaining7d.map(String.init) ?? "-")% 5h=\(p.remaining5h.map(String.init) ?? "-")% reset=\(p.resetText)")
+            }
+            print("LIVE SPEND: cost=\(quotaSummary.todayCostText) tokens=\(quotaSummary.todayTokensText) turns=\(quotaSummary.todayTurns)")
+
+            @MainActor func writePNG<V: View>(_ view: V, name: String) {
+                let renderer = ImageRenderer(content: view.environment(\.colorScheme, .light))
+                renderer.scale = 2
+                guard let img = renderer.nsImage,
+                      let tiff = img.tiffRepresentation,
+                      let rep = NSBitmapImageRep(data: tiff),
+                      let png = rep.representation(using: .png, properties: [:]) else {
+                    print("failed to render \(name)")
+                    return
+                }
+                let dest = URL(fileURLWithPath: outDir).appendingPathComponent(name)
+                try? png.write(to: dest)
+                print("rendered \(dest.path)")
+            }
+
+            let placement = NotchGeometry.Placement(
+                frame: NSRect(x: 0, y: 0, width: 680, height: 440),
+                collapsedWidth: 200, collapsedHeight: 30,
+                expandedWidth: 680, expandedHeight: 440,
+                hasHardwareNotch: false, usesConcaveNotch: false,
+                notchWidth: 0, notchHeight: 30, leftWingWidth: 0, rightWingWidth: 0, topClearance: 0
+            )
+            let liveState = NotchHUDState()
+            liveState.visualExpandedScreenID = 1
+            liveState.panelExpandedScreenID = 1
+            liveState.placements[1] = placement
+            liveState.mainline = mbRoot
+            liveState.orca = liveOrca
+            liveState.quota = quotaSummary
+            liveState.health = health
+            liveState.unconfirmedLogins = unconfirmed
+            liveState.scanReport = report
+            liveState.pausedProjects = paused
+            liveState.hasInitialScan = true
+            liveState.runningTasks = liveRunning
+            liveState.decisions = grouped.decisions
+            liveState.problems = grouped.problems
+            liveState.issues = grouped.active
+            liveState.acknowledgedIssues = grouped.acknowledged
+            liveState.pausedIssues = grouped.paused
+
+            let vitals = NotchVitalsStore()
+            vitals.vitals = NotchSystemVitals(
+                cpuPct: SystemMonitor.shared.latest.cpu.map { max(0, min(100, Int(round($0 * 100)))) },
+                freeMemPct: report.freePercentage,
+                diskFreeGB: report.diskFreeGB
+            )
+
+            liveState.activeTab = NotchHUDController.defaultTab(decisionsCount: grouped.decisions.count, problemsCount: grouped.problems.count)
+            writePNG(NotchHUDController.makePreviewCapsuleView(state: liveState, config: cfg), name: "live_capsule.png")
+
+            liveState.activeTab = .decisions
+            writePNG(NotchHUDController.makePreviewHubView(state: liveState, vitals: vitals, config: cfg), name: "live_panel_decisions.png")
+
+            liveState.activeTab = .projects
+            writePNG(NotchHUDController.makePreviewHubView(state: liveState, vitals: vitals, config: cfg), name: "live_panel_running.png")
+
+            liveState.activeTab = .issues
+            writePNG(NotchHUDController.makePreviewHubView(state: liveState, vitals: vitals, config: cfg), name: "live_panel_issues.png")
+
+            liveState.activeTab = .quotas
+            writePNG(NotchHUDController.makePreviewHubView(state: liveState, vitals: vitals, config: cfg), name: "live_panel_quotas.png")
+        }
+        exit(0)
+    }
 
     _ = NSApplication.shared
     MainActor.assumeIsolated {
@@ -260,10 +419,15 @@ if CommandLine.arguments.contains("--debug-hud") {
             AccountPresence(deviceID: "local", tool: "Claude", state: .unknown, account: nil, sampledAt: now - 600, basis: .statusUnavailable, method: nil),
             AccountPresence(deviceID: "wsl", tool: "Codex", state: .loggedIn, account: nil, sampledAt: now - 900, basis: .identityUnavailable, method: "chatgpt"),
         ]
-        issueState.issues = NotchIssue.collect(
+        let issueGrouped = NotchIssue.collectGrouped(
             orca: issueState.orca, quota: issueState.quota, mainline: issueState.mainline,
             health: issueState.health, unconfirmedLogins: issueState.unconfirmedLogins, now: now
         )
+        issueState.hasInitialScan = true
+        issueState.runningTasks = NotchHUDController.liveRunningTasks(from: issueState.orca)
+        issueState.decisions = issueGrouped.decisions
+        issueState.problems = issueGrouped.problems
+        issueState.issues = issueGrouped.active
 
         let vitals = NotchVitalsStore()
         vitals.vitals = NotchSystemVitals(cpuPct: 34, freeMemPct: 42, diskFreeGB: 120)
@@ -282,10 +446,15 @@ if CommandLine.arguments.contains("--debug-hud") {
         quotaEmptyState.quota = issueState.quota
         quotaEmptyState.health = nerf
         quotaEmptyState.unconfirmedLogins = issueState.unconfirmedLogins
-        quotaEmptyState.issues = NotchIssue.collect(
+        let quotaGrouped = NotchIssue.collectGrouped(
             orca: quotaEmptyState.orca, quota: quotaEmptyState.quota, mainline: nil,
             health: quotaEmptyState.health, unconfirmedLogins: quotaEmptyState.unconfirmedLogins, now: now
         )
+        quotaEmptyState.hasInitialScan = true
+        quotaEmptyState.runningTasks = NotchHUDController.liveRunningTasks(from: quotaEmptyState.orca)
+        quotaEmptyState.decisions = quotaGrouped.decisions
+        quotaEmptyState.problems = quotaGrouped.problems
+        quotaEmptyState.issues = quotaGrouped.active
         writePNG(NotchHUDController.makePreviewCapsuleView(state: quotaEmptyState, config: cfg), name: "capsule_quota_empty.png")
 
         // 3) Healthy state capsule
@@ -293,6 +462,8 @@ if CommandLine.arguments.contains("--debug-hud") {
         okState.orca = snapIssue
         okState.orca.pending = []
         okState.quota = NotchQuotaSummary(overallRemainingPct: 78, tightestPool: pGlm, pools: [pGlm, pCodex], deviceRows: [], todayTokensText: "8200 万", todayCostText: "$18")
+        okState.hasInitialScan = true
+        okState.runningTasks = NotchHUDController.liveRunningTasks(from: okState.orca)
         okState.issues = []
         writePNG(NotchHUDController.makePreviewCapsuleView(state: okState, config: cfg), name: "capsule_ok.png")
     }
@@ -2920,6 +3091,176 @@ if CommandLine.arguments.contains("--selftest") {
         precondition(capIssue.isIssue && !capIssue.primaryText.contains("Splic") && (capIssue.secondaryText?.contains("另有") ?? false))
         let capOK = NotchHUDController.capsuleSummary(issues: [], orca: snap, quota: quota, config: NotchConfig.shared)
         precondition(!capOK.isIssue && capOK.primaryText == "正常" && (capOK.secondaryText?.contains("额度余") ?? false))
+
+        // 5b) Owner hold.json pause filtering, acknowledged capsule consistency, plain-Chinese sanitizer, bot filtering & WSL hint mapping
+        let holdJSON = """
+        {
+          "DiagRTL": "2026-11-24 主人决定暂停推进（R4 结果看着奇怪），只汇报不续接不派活",
+          "DSE": "2026-11-24 21:40 主人给 DSE 开了 Carbon 会话负责完整调度；巡检只汇报不续接",
+          "SpliceKV": "2026-11-24 21:40 主人给 SpliceKV 开了 Carbon 会话负责完整调度；巡检只汇报不续接"
+        }
+        """.data(using: .utf8)
+        let pausedMap = NotchHoldReader.pausedProjects(from: holdJSON)
+        precondition(pausedMap["diagrtl"] != nil && pausedMap["dse-rsi"] == nil && pausedMap["splicekv"] == nil, "only DiagRTL is paused in hold.json")
+
+        let groupedPaused = NotchIssue.collectGrouped(
+            orca: snap, quota: quota, mainline: mbRoot, health: nerf, unconfirmedLogins: logins,
+            pausedProjects: pausedMap, dismissedIDs: ["quota-empty:plan:Antigravity:3p:7d:2d"], now: nowTS
+        )
+        precondition(!groupedPaused.active.contains { $0.projectOrSource == "DiagRTL" }, "paused DiagRTL must not rank in active issues")
+        precondition(groupedPaused.paused.contains { $0.projectOrSource == "DiagRTL" }, "paused DiagRTL goes to paused list")
+        precondition(groupedPaused.acknowledged.contains { $0.id == "quota-empty:plan:Antigravity:3p:7d:2d" }, "dismissed issue moves to acknowledged list")
+
+        let capAck = NotchHUDController.capsuleSummary(
+            issues: [], acknowledgedCount: groupedPaused.acknowledged.count, hasInitialScan: true, orca: snap, quota: quota, config: NotchConfig.shared
+        )
+        precondition(!capAck.isIssue && capAck.primaryText == "正常（1 条已知晓）")
+        let capChecking = NotchHUDController.capsuleSummary(
+            issues: [], acknowledgedCount: 0, hasInitialScan: false, orca: snap, quota: quota, config: NotchConfig.shared
+        )
+        precondition(!capChecking.isIssue && capChecking.primaryText == "检测中…")
+
+        let bugAlertData = try! JSONSerialization.data(withJSONObject: [
+            "version": 1, "updated_at": nowTS,
+            "items": [
+                ["id": "bug1", "dedup_key": "skv-lock", "source": "agy", "source_label": "AGY", "priority": "urgent", "kind": "blocked", "project": "SpliceKV", "badge": "Splic·卡住", "title": "信号锁自锁退出码异常", "body": "信号处理函数重入文件锁，程序退出时自己把自己锁死，在修", "created_at": nowTS - 120]
+            ]
+        ])
+        let bugAlerts = OrcaMonitor.parseBotAlerts(alertsData: bugAlertData, ackData: nil, now: nowTS)
+        var bugSnap = OrcaSnapshot(); bugSnap.reachable = true; bugSnap.pending = bugAlerts
+        let bugGrouped = NotchIssue.collectGrouped(orca: bugSnap, quota: NotchQuotaSummary(), mainline: nil, health: NerfReport(), unconfirmedLogins: [], now: nowTS)
+        precondition(bugGrouped.active.count == 1 && bugGrouped.active[0].severity == .warning, "internal tool lock bug downgrades to warning")
+
+        let dirtyText = "唯一调度子代理（flash Hydrogen）：统筹盯跑 skv-struct-r1-colab-run（arm3..6 + deletion_consistency --fp32 + wave2-r4-dag-v2 + t1 done/PASS + r1_author + 6f5f025）"
+        let cleanOwner = NotchPlainText.plainOwnerText(dirtyText, maxLen: 200)
+        for forbidden in ["flash", "Hydrogen", "arm3", "deletion_consistency", "--fp32", "wave2", "PASS", "r1_author", "6f5f025", "skv-struct"] {
+            precondition(!cleanOwner.contains(forbidden), "forbidden token leaked: \(forbidden) in \(cleanOwner)")
+        }
+
+        precondition(NotchPlainText.countdownChinese(to: nowTS + (2 * 86400 + 4 * 3600), now: nowTS) == "2 天 4 小时")
+        precondition(NotchPlainText.countdownChinese(to: nowTS + 3300, now: nowTS) == "55 分钟")
+        precondition(NotchPlainText.countdownChinese(to: nowTS + 30, now: nowTS) == "不足 1 分钟")
+        precondition(NotchPlainText.countdownChinese(to: nowTS - 5, now: nowTS) == "已重置")
+
+        precondition(OrcaMonitor.isResidentBotProject("Orca 机器人") && OrcaMonitor.isResidentBotProject("常驻助手") && !OrcaMonitor.isResidentBotProject("DSE-RSI"))
+        precondition(OrcaMonitor.canonicalProjectName("xixilys", repo: nil, hint: "gem5.fast --outdir=/mnt/wsl/wsl-scratch/dse-tmp/ablation") == "DSE-RSI")
+
+        // 5c) Authoritative msg_80380945cf1a capsule/tab routing, 48h decision expiry, and 1:1 count reconciliation
+        precondition(NotchHUDController.defaultTab(decisionsCount: 2, problemsCount: 1) == .decisions)
+        precondition(NotchHUDController.defaultTab(decisionsCount: 0, problemsCount: 1) == .issues)
+        precondition(NotchHUDController.defaultTab(decisionsCount: 0, problemsCount: 0) == .projects)
+
+        let mQuotaEmpty = NotchHUDController.capsuleModel(
+            decisions: [], problems: groupedPaused.problems, runningCount: 5, acknowledgedCount: 0, hasInitialScan: true, orca: snap
+        )
+        precondition(mQuotaEmpty.dot == .orange || mQuotaEmpty.dot == .red)
+
+        let quotaOnlyProblem = NotchIssue(
+            id: "quota-empty:plan:Antigravity:3p:7d:2d",
+            severity: .critical, priorityRank: 2, isDecision: false,
+            categoryLabel: "额度用完", projectOrSource: "Antigravity 三方",
+            pillHeadline: "Antigravity 三方周额度用完", title: "Antigravity 三方周额度已用完（剩余 0%）",
+            detail: "", sinceAt: nowTS - 60, timeNote: nil,
+            actionLabel: "查看额度", action: .openTab(.quotas)
+        )
+        let warnOnlyProblem = NotchIssue(
+            id: "health:watch:1", severity: .warning, priorityRank: 4, isDecision: false,
+            categoryLabel: "模型提醒", projectOrSource: "模型检查",
+            pillHeadline: "模型检查有提醒", title: "模型检查有提醒",
+            detail: "", sinceAt: nowTS - 60, timeNote: nil,
+            actionLabel: "查看", action: .openTab(.tools)
+        )
+        let sampleDecision1 = NotchIssue(
+            id: "dec-1", severity: .critical, priorityRank: 0, isDecision: true,
+            categoryLabel: "需拍板", projectOrSource: "DSE-RSI",
+            pillHeadline: "DSE-RSI 等你拍板", title: "是否切换基线", detail: "",
+            sinceAt: nowTS - 100, timeNote: nil, actionLabel: "去讨论", action: .openTab(.decisions)
+        )
+        let sampleDecision2 = NotchIssue(
+            id: "dec-2", severity: .critical, priorityRank: 0, isDecision: true,
+            categoryLabel: "需拍板", projectOrSource: "SpliceKV",
+            pillHeadline: "SpliceKV 等你拍板", title: "确认上卡方案", detail: "",
+            sinceAt: nowTS - 200, timeNote: nil, actionLabel: "去讨论", action: .openTab(.decisions)
+        )
+
+        let mCritOnly = NotchHUDController.capsuleModel(
+            decisions: [], problems: [quotaOnlyProblem], runningCount: 5, hasInitialScan: true, orca: snap
+        )
+        precondition(mCritOnly.dot == .red && mCritOnly.decisionCount == 0 && mCritOnly.criticalPhrase == "三方额度用完" && (mCritOnly.criticalPhrase?.count ?? 99) <= 10)
+        let layoutCrit = NotchHUDController.capsuleLayout(model: mCritOnly)
+        precondition(NotchHUDController.tabForCapsuleClick(x: layoutCrit.runningRange.lowerBound + 2, layout: layoutCrit, model: mCritOnly, problemsCount: 1) == .projects)
+        precondition(NotchHUDController.tabForCapsuleClick(x: layoutCrit.decisionRange.lowerBound + 2, layout: layoutCrit, model: mCritOnly, problemsCount: 1) == .decisions)
+        precondition(NotchHUDController.tabForCapsuleClick(x: 4, layout: layoutCrit, model: mCritOnly, problemsCount: 1) == .issues)
+
+        let mWarnOnly = NotchHUDController.capsuleModel(
+            decisions: [], problems: [warnOnlyProblem], runningCount: 3, hasInitialScan: true, orca: snap
+        )
+        precondition(mWarnOnly.dot == .orange && mWarnOnly.criticalPhrase == nil)
+
+        let mGreen = NotchHUDController.capsuleModel(
+            decisions: [], problems: [], runningCount: 2, hasInitialScan: true, orca: snap
+        )
+        precondition(mGreen.dot == .green && mGreen.criticalPhrase == nil)
+
+        let mTwoDec = NotchHUDController.capsuleModel(
+            decisions: [sampleDecision1, sampleDecision2], problems: [], runningCount: 4, hasInitialScan: true, orca: snap
+        )
+        precondition(mTwoDec.dot == .red && mTwoDec.decisionCount == 2 && mTwoDec.criticalPhrase != nil && (mTwoDec.criticalPhrase?.count ?? 99) <= 10)
+        let layoutDec = NotchHUDController.capsuleLayout(model: mTwoDec)
+        precondition(NotchHUDController.tabForCapsuleClick(x: 4, layout: layoutDec, model: mTwoDec, problemsCount: 0) == .decisions)
+
+        // 48h decision expiry check
+        let expiredMBJSON = """
+        {"generated_at":1800000000,"board":[{"key":"dseharness","name":"DSE-RSI","status_kind":"owner","worktree_count":1,"lane_count":0,"active_agents":0,"model_mix":[],"counts":{},"lanes":[],"shell":{"name":"DSE-RSI","status_kind":"owner","board":{"owner":"49小时前的旧待办","status":"等主人","status_kind":"owner","progress_at":1799823600}}}]}
+        """.data(using: .utf8)!
+        let expiredMB = try! MainlineMonitor.decodeRoot(expiredMBJSON)
+        let expGroup = NotchIssue.collectGrouped(orca: snap, quota: NotchQuotaSummary(), mainline: expiredMB, health: NerfReport(), unconfirmedLogins: [], now: nowTS)
+        precondition(expGroup.decisions.isEmpty && expGroup.expired.count == 1, ">48h stale owner decision must expire out of active decisions")
+
+        // Stale working wrapper in agentListJSON vs mainAgent done in worktreePSJSON
+        let staleWrapAgents = """
+        {"ok":true,"result":{"agents":[
+          {"orcaSessionId":"s_stale","agent":"antigravity","state":"working","worktreeId":"wt_dse","paneKey":"tab1:pane_stale","workspace":"科研｜DSE RSI","repo":"dse_harness","title":"old","updatedAt":1795400000000},
+          {"orcaSessionId":"s_live","agent":"antigravity","state":"working","worktreeId":"wt_dse","paneKey":"tab1:pane_live","workspace":"科研｜DSE RSI","repo":"dse_harness","title":"active","updatedAt":1795400010000}
+        ]}}
+        """.data(using: .utf8)
+        let staleWrapWT = """
+        {"ok":true,"result":{"worktrees":[
+          {"worktreeId":"wt_dse","displayName":"科研｜DSE RSI","repo":"dse_harness","isArchived":false,"unread":false,"agents":[
+            {"paneKey":"tab1:pane_stale","orcaSessionId":"s_stale","state":"working","mainAgent":{"state":"done"},"children":[],"activity":{"status":"unverifiable"}},
+            {"paneKey":"tab1:pane_live","orcaSessionId":"s_live","state":"working","mainAgent":null,"children":[],"activity":{"status":"working"}}
+          ]}
+        ]}}
+        """.data(using: .utf8)
+        let staleWrapParsed = OrcaMonitor.parseSnapshot(agentListJSON: staleWrapAgents, worktreePSJSON: staleWrapWT, inboxJSON: nil, dismissed: [:], now: nowTS)
+        precondition(staleWrapParsed.running.count == 1 && staleWrapParsed.running[0].id == "s_live", "done mainAgent wrapper must not count as running")
+
+        // withBotAlertsAndStatuses deduplication against matching agyJob + liveRunningTasks filtering resident bots
+        var baseDedupSnap = OrcaSnapshot(); baseDedupSnap.reachable = true
+        baseDedupSnap.tasks = [
+            MonitoredTask(
+                id: "agy-job:SpliceKV:skv-struct-r1-colab-run", host: .mac, hostLabel: "Mac", source: .agyJob, status: .running,
+                project: "SpliceKV", title: "skv-struct-r1-colab-run", agentOrModel: "python", phaseText: "running",
+                logTail: "", startedAt: nowTS - 100, lastActivityAt: nowTS - 50, pid: 1234, rssMB: nil,
+                cwd: nil, logPath: nil, terminalHandle: nil, worktreeId: nil, paneKey: nil, environment: nil, commandPreview: nil
+            ),
+            MonitoredTask(
+                id: "orca-mac:bot1", host: .mac, hostLabel: "Mac", source: .orcaAgent, status: .running,
+                project: "小雪｜常驻助手", title: "xixi", agentOrModel: "claude", phaseText: "chat",
+                logTail: "", startedAt: nowTS - 10, lastActivityAt: nowTS - 10, pid: nil, rssMB: nil,
+                cwd: nil, logPath: nil, terminalHandle: nil, worktreeId: nil, paneKey: nil, environment: nil, commandPreview: nil
+            )
+        ]
+        let reportStatus = AgentStatusItem(
+            id: "splicekv:skv-struct-r1-colab-run", project: "SpliceKV", lane: "skv-struct-r1-colab-run",
+            state: .running, summary: "首轮门禁全绿通过", progress: "", source: "Colab", model: "", host: .mac,
+            pid: nil, filePath: nil, cwd: nil, terminalHandle: nil, paneKey: nil, worktreeId: nil, environment: nil,
+            updatedAt: nowTS - 5, expiresAt: nowTS + 300
+        )
+        let mergedReportSnap = OrcaMonitor.withBotAlertsAndStatuses(baseDedupSnap, alerts: [], statuses: [reportStatus], now: nowTS)
+        precondition(mergedReportSnap.tasks.count == 2 && mergedReportSnap.tasks[0].phaseText.contains("首轮门禁全绿通过"), "matching status must enrich existing job instead of duplicating")
+        let filteredLive = NotchHUDController.liveRunningTasks(from: mergedReportSnap)
+        precondition(filteredLive.count == 1 && filteredLive[0].project == "SpliceKV", "liveRunningTasks excludes resident bots")
     }
 
     print("新增纯函数、Tab 迁移、Agy/Orca/NotchHUD 自测通过")
