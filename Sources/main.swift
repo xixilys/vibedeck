@@ -128,7 +128,176 @@ if CommandLine.arguments.contains("--debug-board") {
     exit(0)
 }
 
-// `VibeDeck --debug-remote`：排查远程用量拉取（脚本是否找到 / 主机列表 / 每台的结果或失败原因）
+// `VibeDeck --debug-hud [--render-dir DIR]`: render capsule & expanded HUD states (issues + merged projects) as PNGs.
+if CommandLine.arguments.contains("--debug-hud") {
+    let args = CommandLine.arguments
+    func opt(_ name: String) -> String? { args.firstIndex(of: name).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } }
+    let outDir = opt("--render-dir") ?? "/tmp/vibedeck-hud-shots"
+    try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+
+    let now = Date().timeIntervalSince1970
+    let inputs = OrcaMonitor.liveBoardInputsSync()
+    let mbRoot: MBRoot? = {
+        guard let script = MainlineMonitor.scriptPath() else { return nil }
+        let (out, _) = MainlineMonitor.runPython(script: script, args: ["--stdin"], stdin: inputs, timeout: 25)
+        return out.flatMap { try? MainlineMonitor.decodeRoot($0) }
+    }()
+
+    _ = NSApplication.shared
+    MainActor.assumeIsolated {
+        let cfg = NotchConfig.shared
+        cfg.style = .menuBar
+        cfg.surface = .lightPaper
+        if let mbRoot { MainlineMonitor.shared.inject(mbRoot) }
+
+        @MainActor func writePNG<V: View>(_ view: V, name: String) {
+            let renderer = ImageRenderer(content: view.environment(\.colorScheme, .light))
+            renderer.scale = 2
+            guard let img = renderer.nsImage,
+                  let tiff = img.tiffRepresentation,
+                  let rep = NSBitmapImageRep(data: tiff),
+                  let png = rep.representation(using: .png, properties: [:]) else {
+                print("failed to render \(name)")
+                return
+            }
+            let dest = URL(fileURLWithPath: outDir).appendingPathComponent(name)
+            try? png.write(to: dest)
+            print("rendered \(dest.path)")
+        }
+
+        let placement = NotchGeometry.Placement(
+            frame: NSRect(x: 0, y: 0, width: 680, height: 440),
+            collapsedWidth: 200, collapsedHeight: 30,
+            expandedWidth: 680, expandedHeight: 440,
+            hasHardwareNotch: false, usesConcaveNotch: false,
+            notchWidth: 0, notchHeight: 30, leftWingWidth: 0, rightWingWidth: 0, topClearance: 0
+        )
+
+        // 1) Issue state (blocked project + exhausted pool + model check + unconfirmed logins + merged DSE-RSI)
+        let issueState = NotchHUDState()
+        issueState.visualExpandedScreenID = 1
+        issueState.panelExpandedScreenID = 1
+        issueState.placements[1] = placement
+        issueState.mainline = mbRoot
+
+        let alertInfo = BotAlertInfo(
+            dedupKey: "skv-sol-pregpu-audit-r7",
+            source: "agy",
+            sourceLabel: "AGY",
+            urgent: true,
+            badge: "Splice卡住",
+            createdAt: now - (72 * 60),
+            expiresAt: now + 3600,
+            stickyPillSec: 0,
+            target: BotAlertTarget(kind: "orca_pane", cwd: "/Volumes/remote/project/SpliceKV"),
+            kind: "blocked",
+            project: "SpliceKV",
+            options: [],
+            sound: "alert",
+            filePath: nil
+        )
+        let botItem = OrcaPendingItem(
+            id: "bot:skv-1",
+            kind: .botAlert,
+            title: "SpliceKV 上卡前盲审发现信号锁自锁问题",
+            subtitle: "SpliceKV · AGY",
+            preview: "信号处理函数重入同一把文件锁导致无法清收租约，需要调整退出时序。",
+            worktreeId: nil, paneKey: nil, orcaSessionId: nil, messageId: nil,
+            updatedAt: now - (72 * 60),
+            environment: nil,
+            botAlert: alertInfo
+        )
+        var snapIssue = OrcaSnapshot()
+        snapIssue.reachable = true
+        snapIssue.pending = [botItem]
+        snapIssue.collectors = [
+            CollectorHealth(id: "mac-orca", label: "Mac Orca", reachable: true, latencyMs: 120, updatedAt: now, activeCount: 3, detail: "运行 3", warning: nil),
+            CollectorHealth(id: "wsl-tasks", label: "WSL 运行态", reachable: true, latencyMs: 280, updatedAt: now, activeCount: 1, detail: "运行 1", warning: nil),
+        ]
+        let mergedDseName = OrcaMonitor.canonicalProjectName("科研｜DSE RSI", repo: "dse_harness")
+        snapIssue.tasks = [
+            MonitoredTask(
+                id: "orca-mac:dse1", host: .mac, hostLabel: "Mac", source: .orcaAgent, status: .running,
+                project: mergedDseName, title: mergedDseName, agentOrModel: "antigravity",
+                phaseText: "", logTail: "",
+                startedAt: now - 1200, lastActivityAt: now - 40,
+                pid: nil, rssMB: nil, cwd: nil, logPath: nil,
+                terminalHandle: nil, worktreeId: nil, paneKey: nil, environment: nil, commandPreview: nil
+            ),
+            MonitoredTask(
+                id: "orca-mac:dse2", host: .wsl, hostLabel: "WSL", source: .wslAgent, status: .running,
+                project: OrcaMonitor.canonicalProjectName("DSE-RSI"), title: "DSE-RSI", agentOrModel: "claude",
+                phaseText: "双线主干底座联测与开发集消融对照进行中", logTail: "",
+                startedAt: now - 900, lastActivityAt: now - 20,
+                pid: nil, rssMB: nil, cwd: nil, logPath: nil,
+                terminalHandle: nil, worktreeId: nil, paneKey: nil, environment: nil, commandPreview: nil
+            ),
+            MonitoredTask(
+                id: "orca-mac:skv1", host: .mac, hostLabel: "Mac", source: .orcaAgent, status: .running,
+                project: "SpliceKV", title: "SpliceKV", agentOrModel: "claude",
+                phaseText: "A100 首批基线已完成并同步，正推进下一组实验", logTail: "",
+                startedAt: now - 1800, lastActivityAt: now - 120,
+                pid: nil, rssMB: nil, cwd: nil, logPath: nil,
+                terminalHandle: nil, worktreeId: nil, paneKey: nil, environment: nil, commandPreview: nil
+            ),
+        ]
+        issueState.orca = snapIssue
+
+        let pAgy3p = NotchPoolQuota(id: "plan:Antigravity:3p", shortName: "Agy·3P", fullName: "Antigravity 3P", remaining7d: 0, remaining5h: 0, resetText: "2d 4h", tint: .red, capturedAt: now - 60)
+        let pGlm = NotchPoolQuota(id: "plan:GLM:", shortName: "GLM", fullName: "GLM Coding Pro", remaining7d: 55, remaining5h: 38, resetText: "4d", tint: .green, capturedAt: now - 60)
+        let pCodex = NotchPoolQuota(id: "acct:codex", shortName: "Codex", fullName: "Codex Pro", remaining7d: 82, remaining5h: 90, resetText: "5d", tint: .blue, capturedAt: now - 60)
+        issueState.quota = NotchQuotaSummary(overallRemainingPct: 46, tightestPool: pAgy3p, pools: [pAgy3p, pGlm, pCodex], deviceRows: [], todayTokensText: "1.2 亿", todayCostText: "$42")
+
+        var nerf = NerfReport()
+        nerf.status = .watch
+        nerf.headline = "检测到推理档位波动"
+        nerf.capturedAt = now - 300
+        nerf.findings = [
+            NerfFinding(id: "f1", source: "Codex", severity: .soft, title: "未改设置，推理级别变了", detail: "high → medium", timestamp: now - 300, session: "SpliceKV")
+        ]
+        issueState.health = nerf
+        issueState.unconfirmedLogins = [
+            AccountPresence(deviceID: "local", tool: "Claude", state: .unknown, account: nil, sampledAt: now - 600, basis: .statusUnavailable, method: nil),
+            AccountPresence(deviceID: "wsl", tool: "Codex", state: .loggedIn, account: nil, sampledAt: now - 900, basis: .identityUnavailable, method: "chatgpt"),
+        ]
+        issueState.issues = NotchIssue.collect(
+            orca: issueState.orca, quota: issueState.quota, mainline: issueState.mainline,
+            health: issueState.health, unconfirmedLogins: issueState.unconfirmedLogins, now: now
+        )
+
+        let vitals = NotchVitalsStore()
+        vitals.vitals = NotchSystemVitals(cpuPct: 34, freeMemPct: 42, diskFreeGB: 120)
+
+        issueState.activeTab = .issues
+        writePNG(NotchHUDController.makePreviewCapsuleView(state: issueState, config: cfg), name: "capsule_issue.png")
+        writePNG(NotchHUDController.makePreviewHubView(state: issueState, vitals: vitals, config: cfg), name: "panel_issues.png")
+
+        issueState.activeTab = .projects
+        writePNG(NotchHUDController.makePreviewHubView(state: issueState, vitals: vitals, config: cfg), name: "panel_projects.png")
+
+        // 2) Quota-empty state capsule (no project blocked, Antigravity 3P exhausted is top issue)
+        let quotaEmptyState = NotchHUDState()
+        quotaEmptyState.orca = snapIssue
+        quotaEmptyState.orca.pending = []
+        quotaEmptyState.quota = issueState.quota
+        quotaEmptyState.health = nerf
+        quotaEmptyState.unconfirmedLogins = issueState.unconfirmedLogins
+        quotaEmptyState.issues = NotchIssue.collect(
+            orca: quotaEmptyState.orca, quota: quotaEmptyState.quota, mainline: nil,
+            health: quotaEmptyState.health, unconfirmedLogins: quotaEmptyState.unconfirmedLogins, now: now
+        )
+        writePNG(NotchHUDController.makePreviewCapsuleView(state: quotaEmptyState, config: cfg), name: "capsule_quota_empty.png")
+
+        // 3) Healthy state capsule
+        let okState = NotchHUDState()
+        okState.orca = snapIssue
+        okState.orca.pending = []
+        okState.quota = NotchQuotaSummary(overallRemainingPct: 78, tightestPool: pGlm, pools: [pGlm, pCodex], deviceRows: [], todayTokensText: "8200 万", todayCostText: "$18")
+        okState.issues = []
+        writePNG(NotchHUDController.makePreviewCapsuleView(state: okState, config: cfg), name: "capsule_ok.png")
+    }
+    exit(0)
+}
 if CommandLine.arguments.contains("--debug-remote") {
     var lines: [String] = []
     lines.append("采集脚本: " + (RemoteCollector.script() == nil ? "读不到" : "已找到"))
@@ -2680,6 +2849,77 @@ if CommandLine.arguments.contains("--selftest") {
         precondition(NotchHotkey.isValidCustom(keyCode: UInt32(kVK_ANSI_Q), modifiers: UInt32(optionKey)))
         precondition(!NotchHotkey.isValidCustom(keyCode: UInt32(kVK_ANSI_S), modifiers: 0))
         precondition(!NotchHotkey.isValidCustom(keyCode: UInt32(kVK_ANSI_S), modifiers: UInt32(shiftKey)))
+    }
+
+    // 5) Canonical project merging, stem-based alert superseding, plain-Chinese capsule & issue aggregator
+    do {
+        precondition(OrcaMonitor.canonicalProjectKey("科研｜DSE RSI", repo: nil) == "dse-rsi")
+        precondition(OrcaMonitor.canonicalProjectName("科研｜DSE RSI", repo: "dse_harness") == "DSE-RSI")
+        precondition(OrcaMonitor.canonicalProjectName("DSE-RSI") == "DSE-RSI")
+        precondition(OrcaMonitor.canonicalProjectName("开发｜DSE 前端", repo: "dse_harness") == "DSE-RSI")
+        precondition(OrcaMonitor.canonicalProjectName("SpliceKV") == "SpliceKV")
+        precondition(OrcaMonitor.canonicalProjectName("DiagRTL") == "DiagRTL")
+
+        let nowTS: TimeInterval = 1_800_000_000
+        let rawAlerts: [String: Any] = [
+            "version": 1, "updated_at": nowTS,
+            "items": [
+                ["id": "a1", "dedup_key": "skv-sol-pregpu-audit", "source": "agy", "source_label": "AGY", "priority": "urgent", "kind": "blocked", "project": "SpliceKV", "badge": "Splic·卡住", "title": "R1 需关注", "body": "VERDICT: NEEDS_FIX old", "created_at": nowTS - 500],
+                ["id": "a2", "dedup_key": "skv-sol-pregpu-audit-r2", "source": "agy", "source_label": "AGY", "priority": "urgent", "kind": "blocked", "project": "SpliceKV", "badge": "Splic·卡住", "title": "R2 需关注", "body": "VERDICT: NEEDS_FIX r2", "created_at": nowTS - 300],
+                ["id": "a7", "dedup_key": "skv-sol-pregpu-audit-r7", "source": "agy", "source_label": "AGY", "priority": "urgent", "kind": "blocked", "project": "SpliceKV", "badge": "Splic·卡住", "title": "R7 需关注", "body": "VERDICT: NEEDS_FIX r7", "created_at": nowTS - 100],
+                ["id": "h2", "dedup_key": "skv-sol-hwceil-audit-r2", "source": "agy", "source_label": "AGY", "priority": "urgent", "kind": "blocked", "project": "SpliceKV", "badge": "Splic·卡住", "title": "硬件上限 R2", "body": "old", "created_at": nowTS - 400],
+                ["id": "h3", "dedup_key": "skv-sol-hwceil-audit-r3", "source": "agy", "source_label": "AGY", "priority": "normal", "kind": "done", "project": "SpliceKV", "badge": "Splic·完成", "title": "硬件上限 R3 已完成", "body": "VERDICT: PASS", "created_at": nowTS - 200],
+            ]
+        ]
+        let alertData = try! JSONSerialization.data(withJSONObject: rawAlerts)
+        let deduped = OrcaMonitor.parseBotAlerts(alertsData: alertData, ackData: nil, now: nowTS)
+        precondition(deduped.count == 2, "superseded rounds collapse to newest r7 and done h3")
+        precondition(deduped.contains { $0.id == "bot:a7" } && !deduped.contains { $0.id == "bot:a1" || $0.id == "bot:a2" || $0.id == "bot:h2" })
+
+        precondition(NotchPlainText.elapsedChinese(30) == "刚刚")
+        precondition(NotchPlainText.elapsedChinese(5 * 60) == "5 分钟")
+        precondition(NotchPlainText.elapsedChinese(72 * 60) == "1 小时 12 分")
+        precondition(NotchPlainText.elapsedChinese(25 * 3600) == "1 天 1 小时")
+
+        let sanitized = NotchPlainText.sanitize("VERDICT: NEEDS_FIX 7002f279 /Volumes/remote/project/.agy_ops/runs/a.md 1.5B 7.0× 6/8")
+        precondition(!sanitized.contains("NEEDS_FIX") && !sanitized.contains("7002f279") && !sanitized.contains("/Volumes/"))
+        precondition(sanitized.contains("1.5B") && sanitized.contains("7.0×") && sanitized.contains("6/8"))
+
+        let poolEmpty = NotchPoolQuota(id: "plan:Antigravity:3p", shortName: "Agy·3P", fullName: "Antigravity 3P", remaining7d: 0, remaining5h: 0, resetText: "2d", tint: .red, capturedAt: nowTS - 120)
+        let quota = NotchQuotaSummary(overallRemainingPct: 50, tightestPool: poolEmpty, pools: [poolEmpty], deviceRows: [], todayTokensText: "100", todayCostText: "")
+        var nerf = NerfReport(); nerf.status = .watch; nerf.headline = "模型波动"; nerf.capturedAt = nowTS - 60
+        let logins = [
+            AccountPresence(deviceID: "local", tool: "Claude", state: .unknown, account: nil, sampledAt: nowTS - 50, basis: .statusUnavailable, method: nil),
+            AccountPresence(deviceID: "wsl", tool: "Codex", state: .loggedIn, account: nil, sampledAt: nowTS - 40, basis: .identityUnavailable, method: "chatgpt"),
+        ]
+        let mbJSON = """
+        {"generated_at":1800000000,"board":[{"key":"diagrtl","name":"DiagRTL","status_kind":"owner","worktree_count":1,"lane_count":0,"active_agents":0,"model_mix":[],"counts":{},"lanes":[],"shell":{"name":"DiagRTL","status_kind":"owner","board":{"owner":"本周指标二选一","status":"等主人","status_kind":"owner","progress_at":1799999000}}}]}
+        """.data(using: .utf8)!
+        let mbRoot = try! MainlineMonitor.decodeRoot(mbJSON)
+        var snap = OrcaSnapshot(); snap.reachable = true
+        let blockerTask = MonitoredTask(
+            id: "t-blk", host: .mac, hostLabel: "Mac", source: .agyJob, status: .blocked,
+            project: "SpliceKV", title: "SpliceKV 卡住", agentOrModel: "agy", phaseText: "锁死", logTail: "",
+            startedAt: nowTS - 4000, lastActivityAt: nowTS - 4000, pid: nil, rssMB: nil, cwd: nil,
+            logPath: nil, terminalHandle: nil, worktreeId: nil, paneKey: nil, environment: nil, commandPreview: nil
+        )
+        snap.tasks = [blockerTask]
+        let issues = NotchIssue.collect(orca: snap, quota: quota, mainline: mbRoot, health: nerf, unconfirmedLogins: logins, now: nowTS)
+        precondition(issues.contains { $0.severity == .critical && $0.pillHeadline == "Antigravity 三方周额度用完" })
+        precondition(issues.contains { $0.severity == .critical && $0.action == .openMainlineProject("diagrtl") })
+        precondition(issues.contains { $0.severity == .warning && $0.action == .openDashboardDetail(DashboardView.healthPage) })
+        let ownerIdx = issues.firstIndex { $0.action == .openMainlineProject("diagrtl") }!
+        let blockerIdx = issues.firstIndex { $0.id == "task:t-blk" }!
+        let quotaIdx = issues.firstIndex { $0.pillHeadline == "Antigravity 三方周额度用完" }!
+        precondition(ownerIdx < blockerIdx && blockerIdx < quotaIdx, "owner decision -> project blocker -> exhausted quota even when quota capturedAt is newer")
+        let loginIssues = issues.filter { $0.action == .openDashboardDetail(DashboardView.accountsPage) }
+        precondition(loginIssues.count == 1 && loginIssues[0].pillHeadline == "2 个账号登录待确认")
+        precondition(issues.first?.severity == .critical)
+
+        let capIssue = NotchHUDController.capsuleSummary(issues: issues, orca: snap, quota: quota, config: NotchConfig.shared)
+        precondition(capIssue.isIssue && !capIssue.primaryText.contains("Splic") && (capIssue.secondaryText?.contains("另有") ?? false))
+        let capOK = NotchHUDController.capsuleSummary(issues: [], orca: snap, quota: quota, config: NotchConfig.shared)
+        precondition(!capOK.isIssue && capOK.primaryText == "正常" && (capOK.secondaryText?.contains("额度余") ?? false))
     }
 
     print("新增纯函数、Tab 迁移、Agy/Orca/NotchHUD 自测通过")

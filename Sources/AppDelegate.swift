@@ -116,8 +116,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         NerfDetector.shared.start()
         OrcaMonitor.shared.start()
         MainlineMonitor.shared.start()
-        NotchHUDController.shared.start { [weak self] in
-            self?.showPanelFromNotch()
+        NotchHUDController.shared.start { [weak self] detailPage in
+            self?.showPanelFromNotch(detailPage: detailPage)
         }
         syncStandaloneStatusItemVisibility()
         notchMergeObserver = NotchConfig.shared.objectWillChange
@@ -247,7 +247,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         else { showPanel() }
     }
 
-    func showPanelFromNotch() {
+    func showPanelFromNotch(detailPage: String? = nil) {
+        if let page = detailPage, !page.isEmpty {
+            NSApp.activate(ignoringOtherApps: true)
+            if panelPopover.isShown {
+                NotificationCenter.default.post(name: .openVibeDeckDetail, object: page)
+            } else {
+                showPanel(initialDetailPage: page)
+            }
+            return
+        }
         if panelPopover.isShown {
             closePanel()
         } else {
@@ -256,7 +265,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    private func showPanel() {
+    private func showPanel(initialDetailPage: String? = nil) {
         guard !panelPopover.isShown else { return }
         let anchorButton: NSStatusBarButton?
         let anchorBounds: NSRect
@@ -290,7 +299,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         hostingView?.window?.makeKey()
         installSwipeMonitor()
         relayoutPanel()
-        if reused { NotificationCenter.default.post(name: .vibeDeckPanelReopened, object: nil) }
+        if reused {
+            NotificationCenter.default.post(name: .vibeDeckPanelReopened, object: initialDetailPage)
+        } else if let page = initialDetailPage, !page.isEmpty {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .openVibeDeckDetail, object: page)
+            }
+        }
         updateStatus()
         // Open timing for diagnosis (`log show --predicate 'subsystem == "io.github.xixilys.vibedeck"'`):
         // build, show (first layout), and until the main loop is free again (first frame committed).
@@ -501,9 +516,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// pressure signals only go to threshold notifications and the hover tooltip.
     private func renderStatusButton(report: ScanReport) {
         evaluateExitChanges()
-        NotchHUDController.shared.update(report: report)
         let signals = report.pressures
         let health = NerfDetector.shared.snapshot()
+        NotchHUDController.shared.update(report: report, health: health)
         if statusItem.isVisible, let button = statusItem.button {
             let alert = health.status == .alert
             // Free memory appears beside the pup only when it is getting tight; the tooltip always has it.

@@ -125,6 +125,7 @@ extension Notification.Name {
     static let refreshVibeDeckPanel = Notification.Name("VibeDeck.refreshPanel")
     static let selectVibeDeckTab = Notification.Name("VibeDeck.selectTab")
     static let vibeDeckPanelReopened = Notification.Name("VibeDeck.panelReopened")
+    static let openVibeDeckDetail = Notification.Name("VibeDeck.openDetail")
 }
 
 struct SwipeScroll<Content: View>: NSViewRepresentable {
@@ -1001,14 +1002,30 @@ public struct DashboardView: View {
             refreshLive()
         }
         .onReceive(NotificationCenter.default.publisher(for: .refreshVibeDeckPanel)) { _ in rescanAll() }
-        .onReceive(NotificationCenter.default.publisher(for: .vibeDeckPanelReopened)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .vibeDeckPanelReopened)) { note in
             // A kept panel reopens on its top page with fresh snapshots, like a newly built one. Only real changes
             // are assigned, so an unchanged panel isn't re-rendered while it appears.
-            if drillDown != nil { drillDown = nil }
+            if let page = note.object as? String, !page.isEmpty {
+                detailBackStack.removeAll()
+                drillDown = page
+                if page == Self.healthPage {
+                    actions.refreshHealth { report in self.health = report }
+                }
+            } else if drillDown != nil {
+                drillDown = nil
+            }
             let now = Date()
             if Int(now.timeIntervalSince1970 / 30) != Int(liveNow.timeIntervalSince1970 / 30) { liveNow = now }
             seedVMSelectionIfNeeded()
             refreshLive()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openVibeDeckDetail)) { note in
+            guard let page = note.object as? String, !page.isEmpty else { return }
+            detailBackStack.removeAll()
+            drillDown = page
+            if page == Self.healthPage {
+                actions.refreshHealth { report in self.health = report }
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .selectVibeDeckTab)) { note in
             guard let selected = note.object as? Int, (0..<5).contains(selected) else { return }
@@ -1677,7 +1694,7 @@ public struct DashboardView: View {
     }
 
     static let vm2apiPage = "__vm2api_quota__"
-    private static let accountsPage = "__accounts__"
+    static let accountsPage = "__accounts__"
     private static let accountHistoryPage = "__account_history__"
     private var currencyPicker: some View {
         Menu {

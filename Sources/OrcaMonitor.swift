@@ -1253,6 +1253,85 @@ final class OrcaMonitor: ObservableObject {
         return stripped.isEmpty ? tag : stripped
     }
 
+    private static func stripProjectPrefix(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let idx = trimmed.lastIndex(where: { $0 == "｜" || $0 == "|" }) {
+            let suffix = trimmed[trimmed.index(after: idx)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !suffix.isEmpty { return suffix }
+        }
+        return trimmed
+    }
+
+    private static func compactProjectToken(_ raw: String) -> String {
+        raw.lowercased().filter { $0 != " " && $0 != "\t" && $0 != "-" && $0 != "_" && $0 != "·" && $0 != "/" }
+    }
+
+    private static func canonicalProjectInfo(_ raw: String, repo: String? = nil) -> (key: String, name: String) {
+        var candidates: [String] = []
+        if let r = repo?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty, r != "." {
+            candidates.append(r)
+            candidates.append(stripProjectPrefix(r))
+        }
+        let strippedRaw = stripProjectPrefix(raw)
+        if !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            candidates.append(raw)
+            candidates.append(strippedRaw)
+        }
+        for c in candidates {
+            let tok = compactProjectToken(c)
+            let low = c.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if tok == "dsersi" || tok == "dseharness" || tok == "dse" || tok == "dsebe" || tok == "dsefe"
+                || tok == "dse前端" || tok == "dse后端" || tok == "dse总控" || tok == "dserouter"
+                || low.hasPrefix("dse-") || low.hasPrefix("dse ") || low.hasPrefix("dse_") || low.hasPrefix("dse/") {
+                return ("dse-rsi", "DSE-RSI")
+            }
+            if tok == "splicekv" || tok == "splice" || tok == "splic" {
+                return ("splicekv", "SpliceKV")
+            }
+            if tok == "diagrtl" || tok == "diag" {
+                return ("diagrtl", "DiagRTL")
+            }
+            if tok == "vibedeck" || tok == "vibe" {
+                return ("vibedeck", "VibeDeck")
+            }
+        }
+        if !strippedRaw.isEmpty {
+            return (strippedRaw.lowercased(), strippedRaw)
+        }
+        if let r = repo?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty, r != "." {
+            let sr = stripProjectPrefix(r)
+            return (sr.lowercased(), sr)
+        }
+        return ("", "")
+    }
+
+    static func canonicalProjectKey(_ raw: String, repo: String? = nil) -> String {
+        canonicalProjectInfo(raw, repo: repo).key
+    }
+
+    static func canonicalProjectName(_ raw: String, repo: String? = nil) -> String {
+        canonicalProjectInfo(raw, repo: repo).name
+    }
+
+    private static func agentPhaseText(lastMessage: String?, termTitle: String?, agentTitle: String?, projectName: String) -> String {
+        let msg = compactText(lastMessage, limit: 120)
+        if !msg.isEmpty { return msg }
+        let shells: Set<String> = ["zsh", "-zsh", "bash", "-bash", "sh", "-sh", "fish", "login", "tmux"]
+        if let t = termTitle {
+            let clean = compactText(t, limit: 120)
+            if !clean.isEmpty, !shells.contains(clean.lowercased()), clean != projectName {
+                return clean
+            }
+        }
+        if let a = agentTitle {
+            let clean = compactText(a, limit: 120)
+            if !clean.isEmpty, clean != projectName, canonicalProjectName(clean) != projectName {
+                return clean
+            }
+        }
+        return ""
+    }
+
     static func parseSnapshot(
         agentListJSON: Data?,
         worktreePSJSON: Data?,
@@ -1831,7 +1910,7 @@ final class OrcaMonitor: ObservableObject {
                     hostLabel: "Mac",
                     source: .agyRound,
                     status: isTurnRunning ? .running : .waiting,
-                    project: proj,
+                    project: Self.canonicalProjectName(proj),
                     title: "轮次主控",
                     agentOrModel: cfgModel,
                     phaseText: phaseText,
@@ -1906,7 +1985,7 @@ final class OrcaMonitor: ObservableObject {
                                 hostLabel: "Mac",
                                 source: swarmDir != nil ? .swarm : .agyJob,
                                 status: .failed,
-                                project: proj,
+                                project: Self.canonicalProjectName(proj),
                                 title: tag,
                                 agentOrModel: inferJobAgentAndModel(tokens: tokens, tag: tag),
                                 phaseText: "进程已丢失 (lost)",
@@ -1976,7 +2055,7 @@ final class OrcaMonitor: ObservableObject {
                             hostLabel: "Mac",
                             source: .swarm,
                             status: taskStatus,
-                            project: proj,
+                            project: Self.canonicalProjectName(proj),
                             title: tag,
                             agentOrModel: memberLabels.isEmpty ? "Swarm" : memberLabels.prefix(2).joined(separator: ","),
                             phaseText: phase.isEmpty ? swarmStatus : phase,
@@ -2005,7 +2084,7 @@ final class OrcaMonitor: ObservableObject {
                             hostLabel: "Mac",
                             source: .agyJob,
                             status: .running,
-                            project: proj,
+                            project: Self.canonicalProjectName(proj),
                             title: tag,
                             agentOrModel: inferJobAgentAndModel(tokens: tokens, tag: tag),
                             phaseText: phase,
@@ -2061,7 +2140,7 @@ final class OrcaMonitor: ObservableObject {
                         hostLabel: "Mac",
                         source: swarmDir != nil ? .swarm : .agyJob,
                         status: finalStatus,
-                        project: proj,
+                        project: Self.canonicalProjectName(proj),
                         title: tag,
                         agentOrModel: inferJobAgentAndModel(tokens: tokens, tag: tag),
                         phaseText: phase,
@@ -2235,16 +2314,18 @@ final class OrcaMonitor: ObservableObject {
             }
             let term = termByPane[agent.paneKey]
             let tailLines = (term?.preview ?? "").split(separator: "\n", omittingEmptySubsequences: true).suffix(5).joined(separator: "\n")
+            let projName = Self.canonicalProjectName(agent.workspace, repo: agent.repo)
+            let cleanTitle = agent.title.isEmpty ? (agent.repo.isEmpty ? projName : agent.repo) : agent.title
             tasks.append(MonitoredTask(
                 id: "orca-mac:\(agent.id)",
                 host: .mac,
                 hostLabel: "Mac",
                 source: .orcaAgent,
                 status: .running,
-                project: agent.workspace,
-                title: agent.title.isEmpty ? agent.repo : agent.title,
+                project: projName.isEmpty ? agent.workspace : projName,
+                title: cleanTitle,
                 agentOrModel: agent.agentType,
-                phaseText: compactText(agent.lastAssistantMessage, limit: 80).isEmpty ? L("运行中", "Working") : compactText(agent.lastAssistantMessage, limit: 80),
+                phaseText: Self.agentPhaseText(lastMessage: agent.lastAssistantMessage, termTitle: term?.title, agentTitle: agent.title, projectName: projName),
                 logTail: tailLines,
                 startedAt: nil,
                 lastActivityAt: term?.lastOutputAt ?? agent.updatedAt,
@@ -2271,16 +2352,17 @@ final class OrcaMonitor: ObservableObject {
         // WSL Orca agents + workers
         if wslOrcaSnap.reachable {
             for agent in wslOrcaSnap.running {
+                let wslProj = Self.canonicalProjectName(agent.workspace, repo: agent.repo)
                 tasks.append(MonitoredTask(
                     id: "orca-wsl:\(agent.id)",
                     host: .wsl,
                     hostLabel: "WSL",
                     source: .wslAgent,
                     status: .running,
-                    project: agent.workspace,
+                    project: wslProj.isEmpty ? agent.workspace : wslProj,
                     title: agent.title.isEmpty ? agent.repo : agent.title,
                     agentOrModel: agent.agentType,
-                    phaseText: compactText(agent.lastAssistantMessage, limit: 80).isEmpty ? L("WSL Orca 运行中", "WSL Orca active") : compactText(agent.lastAssistantMessage, limit: 80),
+                    phaseText: Self.agentPhaseText(lastMessage: agent.lastAssistantMessage, termTitle: nil, agentTitle: agent.title, projectName: wslProj),
                     logTail: "",
                     startedAt: nil,
                     lastActivityAt: agent.updatedAt,
@@ -2320,13 +2402,14 @@ final class OrcaMonitor: ObservableObject {
                         ? L("输出 \(item.outBytes) B", "Output \(item.outBytes) B")
                         : L("等待首段输出", "Awaiting output")
                 }()
+                let projName = Self.canonicalProjectName(item.project.isEmpty ? hLabel : item.project)
                 tasks.append(MonitoredTask(
                     id: "ssh:\(host):\(item.id)",
                     host: tHost,
                     hostLabel: hLabel,
                     source: .wslAgent,
                     status: .running,
-                    project: item.project.isEmpty ? hLabel : item.project,
+                    project: projName,
                     title: item.title,
                     agentOrModel: modelStr.isEmpty ? item.kind : modelStr,
                     phaseText: phase,
@@ -2353,7 +2436,7 @@ final class OrcaMonitor: ObservableObject {
                     hostLabel: hLabel,
                     source: .wslSched,
                     status: .running,
-                    project: r.project,
+                    project: Self.canonicalProjectName(r.project),
                     title: r.title,
                     agentOrModel: modelStr.isEmpty ? "sched" : modelStr,
                     phaseText: r.childStep.isEmpty ? "sched running" : r.childStep,
@@ -2380,7 +2463,7 @@ final class OrcaMonitor: ObservableObject {
                     hostLabel: hLabel,
                     source: item.kind == "sched" ? .wslSched : .wslAgent,
                     status: tStatus,
-                    project: item.project.isEmpty ? hLabel : item.project,
+                    project: Self.canonicalProjectName(item.project.isEmpty ? hLabel : item.project),
                     title: item.title,
                     agentOrModel: [item.agent, item.model].filter { !$0.isEmpty }.joined(separator: " · "),
                     phaseText: item.childStep,
@@ -2739,7 +2822,7 @@ extension OrcaMonitor {
             let badge = String((str(raw, "badge") ?? (urgent ? L("重要", "Alert") : L("通知", "Note"))).prefix(8))
             let sticky = max(0, min(3600, num(raw, "sticky_pill_sec") ?? 45))
             let kind = str(raw, "kind") ?? (urgent ? "decision" : "info")
-            let project = str(raw, "project")
+            let project = str(raw, "project").map { Self.canonicalProjectName($0) }
             let options = (raw["options"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } ?? []
             let sound = str(raw, "sound") ?? "auto"
             let filePath = str(raw, "file_path") ?? target.filePath
@@ -2763,6 +2846,46 @@ extension OrcaMonitor {
                 environment: target.environment,
                 botAlert: info
             ))
+        }
+        // Collapse superseded rounds sharing `(canonicalProjectKey, jobStem(dedupKey))`:
+        // 1) A newer `done` alert supersedes older `blocked`/`error` alerts of the same stem.
+        // 2) Multiple urgent alerts of the same stem keep only the newest round.
+        var newestDoneByStem: [String: TimeInterval] = [:]
+        var newestUrgentByStem: [String: (createdAt: TimeInterval, id: String)] = [:]
+        for item in out {
+            guard let info = item.botAlert else { continue }
+            let stem = jobStem(info.dedupKey)
+            guard !stem.isEmpty else { continue }
+            let pKey = canonicalProjectKey(info.project ?? item.title)
+            let groupKey = "\(pKey)\u{0}\(stem)"
+            if info.kind.lowercased() == "done" {
+                newestDoneByStem[groupKey] = max(newestDoneByStem[groupKey] ?? -Double.infinity, info.createdAt)
+            }
+            if info.urgent {
+                if let prev = newestUrgentByStem[groupKey] {
+                    if info.createdAt > prev.createdAt || (info.createdAt == prev.createdAt && item.id > prev.id) {
+                        newestUrgentByStem[groupKey] = (info.createdAt, item.id)
+                    }
+                } else {
+                    newestUrgentByStem[groupKey] = (info.createdAt, item.id)
+                }
+            }
+        }
+        out = out.filter { item in
+            guard let info = item.botAlert else { return true }
+            let stem = jobStem(info.dedupKey)
+            guard !stem.isEmpty else { return true }
+            let pKey = canonicalProjectKey(info.project ?? item.title)
+            let groupKey = "\(pKey)\u{0}\(stem)"
+            let lowerKind = info.kind.lowercased()
+            if (lowerKind == "blocked" || lowerKind == "error"),
+               let doneAt = newestDoneByStem[groupKey], doneAt > info.createdAt {
+                return false
+            }
+            if info.urgent, let winner = newestUrgentByStem[groupKey], winner.id != item.id {
+                return false
+            }
+            return true
         }
         out.sort { a, b in
             let ua = a.isUrgentBotAlert, ub = b.isUrgentBotAlert
@@ -2812,7 +2935,7 @@ extension OrcaMonitor {
             let t = raw["target"] as? [String: Any] ?? [:]
             out.append(AgentStatusItem(
                 id: id,
-                project: str(raw, "project") ?? "General",
+                project: Self.canonicalProjectName(str(raw, "project") ?? "General"),
                 lane: str(raw, "lane") ?? "main",
                 state: state,
                 summary: str(raw, "summary") ?? "",

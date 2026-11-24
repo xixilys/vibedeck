@@ -288,16 +288,16 @@ struct NotchHotkey: Equatable {
 }
 
 enum NotchHubTab: String, CaseIterable, Identifiable {
-    case overview
-    case tasks
+    case issues
+    case projects
     case quotas
     case settings
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .overview: return L("总览", "Overview")
-        case .tasks: return L("任务观测", "Tasks")
-        case .quotas: return L("额度 & 用量", "Quotas")
+        case .issues: return L("问题", "Issues")
+        case .projects: return L("项目", "Projects")
+        case .quotas: return L("额度与花费", "Quotas & Spend")
         case .settings: return L("设置", "Settings")
         }
     }
@@ -339,7 +339,7 @@ final class NotchConfig: ObservableObject {
         static let showRunning = "vg.notch.showRunning"
         static let showPending = "vg.notch.showPending"
         static let showQuota = "vg.notch.showQuota"
-        static let showPoolDots = "vg.notch.showPoolDots"
+        static let showPoolDots = "vg.notch.showPoolDots.v2"
         static let showTokens = "vg.notch.showTokens"
         static let quotaStyle = "vg.notch.quotaStyle"
         static let hotkeyEnabled = "vg.notch.hotkeyEnabled"
@@ -453,7 +453,7 @@ final class NotchConfig: ObservableObject {
         self.showRunning = boolDefault(Keys.showRunning, true)
         self.showPending = boolDefault(Keys.showPending, true)
         self.showQuota = boolDefault(Keys.showQuota, true)
-        self.showPoolDots = boolDefault(Keys.showPoolDots, true)
+        self.showPoolDots = boolDefault(Keys.showPoolDots, false)
         self.showTokens = boolDefault(Keys.showTokens, false)
         self.quotaStyle = NotchQuotaStyle(rawValue: defaults.string(forKey: Keys.quotaStyle) ?? "") ?? .overall
         self.hotkeyEnabled = boolDefault(Keys.hotkeyEnabled, true)
@@ -1263,6 +1263,380 @@ private final class MenuBarHoverProxy: NSResponder {
 
 // MARK: - HUD State & Controller
 
+/// Plain-Chinese text helpers for the capsule & direct problem list.
+enum NotchPlainText {
+    private static let mdLinkRegex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\([^)]+\)"#)
+    private static let verdictRegex = try? NSRegularExpression(pattern: #"VERDICT\s*[:：]\s*(?:NEEDS_FIX|PASS|REJECT|CONDITIONAL_PASS)\s*"#, options: [.caseInsensitive])
+    private static let absPathRegex = try? NSRegularExpression(pattern: #"/(?:Volumes|Users|home|tmp|var|etc)/[^\s，。；、）)"']+"#)
+    private static let subagentHashParenRegex = try? NSRegularExpression(pattern: #"[（(]\s*(?:子代理|commit|提交)\s*[0-9a-fA-F]{6,40}[^）)]*[）)]"#)
+    private static let internalTagRegex = try? NSRegularExpression(pattern: #"\b(?:wave\d+-[a-z0-9-]+|skv-[a-z0-9-]+)\b"#, options: [.caseInsensitive])
+    private static let hexHashRegex = try? NSRegularExpression(pattern: #"\b(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-f])[0-9a-f]{7,40}\b"#)
+    private static let emptyParensRegex = try? NSRegularExpression(pattern: #"[（(]\s*[）)]"#)
+    private static let trailingCommaParenRegex = try? NSRegularExpression(pattern: #"[,，]\s*([）)])"#)
+
+    static func elapsedChinese(_ seconds: TimeInterval) -> String {
+        let s = max(0, Int(seconds.isFinite ? seconds : 0))
+        if s < 60 { return L("刚刚", "just now") }
+        if s < 3600 { return L("\(s / 60) 分钟", "\(s / 60)m") }
+        if s < 86400 {
+            let h = s / 3600
+            let m = (s % 3600) / 60
+            return m == 0 ? L("\(h) 小时", "\(h)h") : L("\(h) 小时 \(m) 分", "\(h)h \(m)m")
+        }
+        let d = s / 86400
+        let h = (s % 86400) / 3600
+        return h == 0 ? L("\(d) 天", "\(d)d") : L("\(d) 天 \(h) 小时", "\(d)d \(h)h")
+    }
+
+    static func poolDisplayName(_ pool: NotchPoolQuota) -> String {
+        switch pool.shortName {
+        case "Agy·3P": return L("Antigravity 三方", "Antigravity 3P")
+        case "Gemini": return "Antigravity Gemini"
+        case "Claude VM": return L("Claude 共享池", "Claude Shared")
+        case "DS·Go": return "OpenDesign"
+        default: return pool.shortName
+        }
+    }
+
+    static func sanitize(_ raw: String, maxLen: Int = 360) -> String {
+        var s = raw
+        if let r = mdLinkRegex {
+            s = r.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s), withTemplate: "$1")
+        }
+        s = s.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
+        for regex in [verdictRegex, absPathRegex, subagentHashParenRegex, internalTagRegex, hexHashRegex, emptyParensRegex] {
+            if let r = regex {
+                s = r.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s), withTemplate: " ")
+            }
+        }
+        if let r = trailingCommaParenRegex {
+            s = r.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s), withTemplate: "$1")
+        }
+        s = s.replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+            .trimmingCharacters(in: CharacterSet(charactersIn: " ·:：;；"))
+        guard s.count > maxLen else { return s }
+        return String(s.prefix(maxLen)) + "…"
+    }
+}
+
+enum NotchIssueSeverity: Int, Comparable {
+    case critical = 0
+    case warning = 1
+    static func < (lhs: NotchIssueSeverity, rhs: NotchIssueSeverity) -> Bool { lhs.rawValue < rhs.rawValue }
+}
+
+enum NotchIssueAction: Equatable {
+    case focusBotAlert(OrcaPendingItem)
+    case focusOrcaPending(OrcaPendingItem)
+    case focusTask(MonitoredTask)
+    case openMainlineProject(String)
+    case openTab(NotchHubTab)
+    case openDashboardDetail(String)
+}
+
+struct NotchIssue: Identifiable, Equatable {
+    var id: String
+    var severity: NotchIssueSeverity
+    var priorityRank: Int = 0
+    var categoryLabel: String
+    var projectOrSource: String
+    var pillHeadline: String
+    var title: String
+    var detail: String
+    var sinceAt: TimeInterval?
+    var timeNote: String? = nil
+    var actionLabel: String
+    var action: NotchIssueAction
+    var docPath: String? = nil
+    var botAlertItem: OrcaPendingItem? = nil
+    var orcaPendingItem: OrcaPendingItem? = nil
+    var options: [String] = []
+
+    static func collect(
+        orca: OrcaSnapshot,
+        quota: NotchQuotaSummary,
+        mainline: MBRoot?,
+        health: NerfReport,
+        unconfirmedLogins: [AccountPresence],
+        dismissedIDs: Set<String> = [],
+        now: TimeInterval
+    ) -> [NotchIssue] {
+        var out: [NotchIssue] = []
+        var coveredUrgentProjects = Set<String>()
+
+        func durSuffix(_ ts: TimeInterval?) -> String {
+            guard let ts, ts > 0, now - ts >= 60 else { return "" }
+            return " " + NotchPlainText.elapsedChinese(now - ts)
+        }
+
+        // 1) Urgent bot alerts
+        for item in orca.urgentBotAlerts {
+            guard let info = item.botAlert else { continue }
+            let proj = OrcaMonitor.canonicalProjectName(info.project ?? item.title)
+            let pKey = OrcaMonitor.canonicalProjectKey(proj)
+            if !pKey.isEmpty { coveredUrgentProjects.insert(pKey) }
+            let isDecision = ["discuss", "decision"].contains(info.kind.lowercased())
+            let dur = durSuffix(info.createdAt)
+            let headline = isDecision
+                ? L("\(proj) 等你拍板\(dur)", "\(proj) needs decision\(dur)")
+                : L("\(proj) 卡住\(dur)", "\(proj) blocked\(dur)")
+            let cleanTitle = NotchPlainText.sanitize(item.title, maxLen: 120)
+            let cleanDetail = NotchPlainText.sanitize(item.preview, maxLen: 360)
+            out.append(NotchIssue(
+                id: item.id,
+                severity: .critical,
+                priorityRank: isDecision ? 0 : 1,
+                categoryLabel: isDecision ? L("需拍板", "Decision") : L("卡住", "Blocked"),
+                projectOrSource: proj.isEmpty ? info.sourceLabel : proj,
+                pillHeadline: headline,
+                title: cleanTitle.isEmpty ? headline : cleanTitle,
+                detail: cleanDetail,
+                sinceAt: info.createdAt,
+                actionLabel: isDecision ? L("去讨论", "Discuss") : L("打开会话", "Open"),
+                action: .focusBotAlert(item),
+                docPath: info.filePath,
+                botAlertItem: item,
+                options: info.options
+            ))
+        }
+
+        // 2) Orca approvals & inbox questions
+        for item in orca.orcaUrgentPending {
+            let subLast = item.subtitle.split(separator: "·").last.map { String($0).trimmingCharacters(in: .whitespaces) }
+            let rawProj = (subLast?.isEmpty == false ? subLast! : item.title)
+            let proj = OrcaMonitor.canonicalProjectName(rawProj)
+            let pKey = OrcaMonitor.canonicalProjectKey(proj)
+            if !pKey.isEmpty { coveredUrgentProjects.insert(pKey) }
+            let dur = durSuffix(item.updatedAt)
+            let headline = L("\(proj) 等你确认\(dur)", "\(proj) to confirm\(dur)")
+            out.append(NotchIssue(
+                id: item.id,
+                severity: .critical,
+                priorityRank: 0,
+                categoryLabel: item.kind == .approval ? L("待批准", "Approval") : L("待回复", "Inbox"),
+                projectOrSource: proj.isEmpty ? "Orca" : proj,
+                pillHeadline: headline,
+                title: NotchPlainText.sanitize(item.title, maxLen: 120),
+                detail: NotchPlainText.sanitize(item.preview, maxLen: 360),
+                sinceAt: item.updatedAt,
+                actionLabel: L("打开会话", "Open"),
+                action: .focusOrcaPending(item),
+                orcaPendingItem: item
+            ))
+        }
+
+        // 3) Mainline anchor owner decisions
+        for p in mainline?.projects ?? [] where p.statusKind == "owner" {
+            let pKey = OrcaMonitor.canonicalProjectKey(p.name)
+            if coveredUrgentProjects.contains(pKey) { continue }
+            guard let rawOwner = p.shell?.board?.owner?.trimmingCharacters(in: .whitespacesAndNewlines), !rawOwner.isEmpty else { continue }
+            let proj = OrcaMonitor.canonicalProjectName(p.name)
+            let since = p.shell?.pendingSince ?? p.shell?.board?.progressAt
+            let dur = durSuffix(since)
+            let headline = L("\(proj) 等你拍板\(dur)", "\(proj) needs decision\(dur)")
+            out.append(NotchIssue(
+                id: "mainline-owner:\(pKey)",
+                severity: .critical,
+                priorityRank: 0,
+                categoryLabel: L("需拍板", "Decision"),
+                projectOrSource: proj,
+                pillHeadline: headline,
+                title: L("\(proj) 有事项等你拍板", "\(proj) awaits your decision"),
+                detail: NotchPlainText.sanitize(rawOwner, maxLen: 360),
+                sinceAt: since,
+                actionLabel: L("查看项目", "View Project"),
+                action: .openMainlineProject(p.key)
+            ))
+        }
+
+        // 4) Quota exhausted (0%) -> critical; quota tight (1...15%) -> warning
+        for pool in quota.pools {
+            let name = NotchPlainText.poolDisplayName(pool)
+            let checkWindow: (pct: Int, label: String, idSuffix: String)? = {
+                if let r7 = pool.remaining7d {
+                    if r7 != 0, let r5 = pool.remaining5h, r5 == 0 {
+                        return (0, L("5 小时额度", "5h quota"), "5h")
+                    }
+                    return (r7, L("周额度", "7d quota"), "7d")
+                }
+                if let r5 = pool.remaining5h {
+                    return (r5, L("5 小时额度", "5h quota"), "5h")
+                }
+                return nil
+            }()
+            guard let win = checkWindow else { continue }
+            if win.pct == 0 {
+                let resetMsg = pool.resetText.isEmpty
+                    ? L("当前已无可用额度，请先改用其他可用模型池。", "Quota exhausted; switch to another pool.")
+                    : L("当前已无可用额度，预计 \(pool.resetText) 后重置。", "Exhausted; resets in \(pool.resetText).")
+                out.append(NotchIssue(
+                    id: "quota-empty:\(pool.id):\(win.idSuffix):\(pool.resetText)",
+                    severity: .critical,
+                    priorityRank: 2,
+                    categoryLabel: L("额度用完", "Exhausted"),
+                    projectOrSource: name,
+                    pillHeadline: L("\(name)\(win.label)用完", "\(name) \(win.label) empty"),
+                    title: L("\(name)\(win.label)已用完（剩余 0%）", "\(name) \(win.label) exhausted (0% left)"),
+                    detail: resetMsg,
+                    sinceAt: pool.capturedAt,
+                    timeNote: pool.resetText.isEmpty ? nil : L("\(pool.resetText) 后重置", "Resets in \(pool.resetText)"),
+                    actionLabel: L("查看额度", "View Quotas"),
+                    action: .openTab(.quotas)
+                ))
+            } else if win.pct <= 15 {
+                let resetMsg = pool.resetText.isEmpty
+                    ? L("余量偏低，建议留意切换模型池。", "Low remaining quota; consider switching pools.")
+                    : L("余量偏低，预计 \(pool.resetText) 后重置。", "Low remaining quota; resets in \(pool.resetText).")
+                out.append(NotchIssue(
+                    id: "quota-low:\(pool.id):\(win.idSuffix):\(pool.resetText)",
+                    severity: .warning,
+                    priorityRank: 3,
+                    categoryLabel: L("额度紧张", "Low Quota"),
+                    projectOrSource: name,
+                    pillHeadline: L("\(name)\(win.label)仅剩 \(win.pct)%", "\(name) \(win.label) \(win.pct)% left"),
+                    title: L("\(name)\(win.label)仅剩 \(win.pct)%", "\(name) \(win.label) only \(win.pct)% left"),
+                    detail: resetMsg,
+                    sinceAt: pool.capturedAt,
+                    timeNote: pool.resetText.isEmpty ? nil : L("\(pool.resetText) 后重置", "Resets in \(pool.resetText)"),
+                    actionLabel: L("查看额度", "View Quotas"),
+                    action: .openTab(.quotas)
+                ))
+            }
+        }
+
+        // 5) Active blocked / failed tasks
+        for task in orca.tasks where task.status == .blocked || task.status == .failed {
+            let proj = OrcaMonitor.canonicalProjectName(task.project)
+            let pKey = OrcaMonitor.canonicalProjectKey(proj)
+            if coveredUrgentProjects.contains(pKey) { continue }
+            let since = task.lastActivityAt ?? task.startedAt
+            let dur = durSuffix(since)
+            let isFail = task.status == .failed
+            let headline = isFail ? L("\(proj) 出错\(dur)", "\(proj) failed\(dur)") : L("\(proj) 卡住\(dur)", "\(proj) blocked\(dur)")
+            let detail = NotchPlainText.sanitize(task.phaseText.isEmpty ? task.title : task.phaseText, maxLen: 300)
+            out.append(NotchIssue(
+                id: "task:\(task.id)",
+                severity: .critical,
+                priorityRank: 1,
+                categoryLabel: isFail ? L("运行失败", "Failed") : L("任务卡住", "Blocked"),
+                projectOrSource: proj.isEmpty ? task.hostLabel : proj,
+                pillHeadline: headline,
+                title: NotchPlainText.sanitize(task.title.isEmpty ? headline : task.title, maxLen: 120),
+                detail: detail,
+                sinceAt: since,
+                actionLabel: L("打开终端", "Open Terminal"),
+                action: .focusTask(task)
+            ))
+        }
+
+        // 6) Model health check (.watch or .alert)
+        if health.status >= .watch {
+            let latestTs = health.findings.map(\.timestamp).max() ?? (health.capturedAt > 0 ? health.capturedAt : nil)
+            let topFindings = health.findings
+                .filter { $0.severity >= .soft }
+                .sorted { a, b in
+                    if a.severity != b.severity { return a.severity > b.severity }
+                    return a.timestamp > b.timestamp
+                }
+                .prefix(2)
+            let findingSummary = topFindings.map { f in
+                let d = NotchPlainText.sanitize(f.detail, maxLen: 80)
+                let t = NotchPlainText.sanitize(f.title, maxLen: 80)
+                return d.isEmpty ? "\(f.source)：\(t)" : "\(f.source)：\(t)（\(d)）"
+            }.joined(separator: "；")
+            let isAlert = health.status == .alert
+            let headline = isAlert ? L("模型检查发现异常", "Model check alert") : L("模型检查有提醒", "Model checks need attention")
+            let titleText = NotchPlainText.sanitize(health.headline, maxLen: 140)
+            out.append(NotchIssue(
+                id: "health:\(health.status.rawValue):\(Int(latestTs ?? 0))",
+                severity: .warning,
+                priorityRank: 4,
+                categoryLabel: isAlert ? L("模型异常", "Model Alert") : L("模型提醒", "Model Check"),
+                projectOrSource: L("模型检查", "Model Check"),
+                pillHeadline: headline,
+                title: titleText.isEmpty ? headline : titleText,
+                detail: findingSummary.isEmpty ? L("检测到模型或推理档位波动，点右侧查看完整记录。", "Model or reasoning-tier drift detected; open details to inspect.") : findingSummary,
+                sinceAt: latestTs,
+                actionLabel: L("查看检查详情", "Open Details"),
+                action: .openDashboardDetail(DashboardView.healthPage)
+            ))
+        }
+
+        // 7) Unconfirmed account logins (grouped into ONE warning)
+        if !unconfirmedLogins.isEmpty {
+            let count = unconfirmedLogins.count
+            let names = Array(Set(unconfirmedLogins.map { login in
+                let dev = login.deviceID == "local" ? L("本机", "Local") : RemoteCollector.displayName(for: login.deviceID)
+                return "\(login.tool)（\(dev)）"
+            })).sorted()
+            let sig = names.joined(separator: ",")
+            let shown = names.prefix(4).joined(separator: "、")
+            let extra = names.count > 4 ? L(" 等 \(names.count) 处", " +\(names.count - 4) more") : ""
+            out.append(NotchIssue(
+                id: "unconfirmed-logins:\(count):\(sig)",
+                severity: .warning,
+                priorityRank: 5,
+                categoryLabel: L("登录待确认", "Unconfirmed"),
+                projectOrSource: L("账号状态", "Accounts"),
+                pillHeadline: L("\(count) 个账号登录待确认", "\(count) sign-ins unconfirmed"),
+                title: L("有 \(count) 个账号登录状态未确认", "\(count) account sign-ins unconfirmed"),
+                detail: L("涉及：\(shown)\(extra)。未确认登录可能影响额度统计。", "Affects: \(shown)\(extra). Unconfirmed sign-ins may affect quota tracking."),
+                sinceAt: unconfirmedLogins.map(\.sampledAt).filter { $0 > 0 }.max(),
+                actionLabel: L("去核对账号", "Check Accounts"),
+                action: .openDashboardDetail(DashboardView.accountsPage)
+            ))
+        }
+
+        // 8) Collector offline & WSL warnings
+        for col in orca.collectors where !col.reachable {
+            out.append(NotchIssue(
+                id: "collector-offline:\(col.id)",
+                severity: .warning,
+                priorityRank: 6,
+                categoryLabel: L("连接断开", "Offline"),
+                projectOrSource: col.label,
+                pillHeadline: L("\(col.label) 已离线", "\(col.label) offline"),
+                title: L("\(col.label) 无法连接", "\(col.label) unreachable"),
+                detail: NotchPlainText.sanitize(col.warning ?? col.detail, maxLen: 260),
+                sinceAt: col.updatedAt,
+                actionLabel: L("查看项目", "View Projects"),
+                action: .openTab(.projects)
+            ))
+        }
+        var seenWSLWarns = Set<String>()
+        for w in orca.wslSummary?.warnings ?? [] where !w.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let clean = NotchPlainText.sanitize(w, maxLen: 260)
+            guard !clean.isEmpty, seenWSLWarns.insert(clean).inserted else { continue }
+            out.append(NotchIssue(
+                id: "wsl-warn:\(clean)",
+                severity: .warning,
+                priorityRank: 6,
+                categoryLabel: L("环境提醒", "WSL Notice"),
+                projectOrSource: "WSL",
+                pillHeadline: L("WSL 有环境提醒", "WSL warning"),
+                title: NotchPlainText.sanitize(w, maxLen: 120),
+                detail: clean,
+                sinceAt: orca.wslSummary?.updatedAt,
+                actionLabel: L("查看状态", "View Status"),
+                action: .openTab(.quotas)
+            ))
+        }
+
+        return out
+            .filter { !dismissedIDs.contains($0.id) }
+            .sorted { a, b in
+                if a.severity != b.severity { return a.severity < b.severity }
+                if a.priorityRank != b.priorityRank { return a.priorityRank < b.priorityRank }
+                let ta = a.sinceAt ?? 0, tb = b.sinceAt ?? 0
+                if ta != tb { return ta > tb }
+                return a.id < b.id
+            }
+    }
+}
+
 /// High-frequency CPU / memory / disk readings live apart from `NotchHUDState`, so a 1 Hz CPU tick only re-renders
 /// the small vitals footer and never the menu bar pill or the whole hub tree.
 final class NotchVitalsStore: ObservableObject {
@@ -1283,6 +1657,11 @@ struct NotchPillAlert: Equatable {
 final class NotchHUDState: ObservableObject {
     @Published var orca = OrcaSnapshot()
     @Published var quota = NotchQuotaSummary()
+    @Published var issues: [NotchIssue] = []
+    @Published var mainline: MBRoot? = nil
+    @Published var health = NerfReport()
+    @Published var unconfirmedLogins: [AccountPresence] = []
+    @Published var dismissedIssueIDs: Set<String> = []
     @Published var pillAlert: NotchPillAlert? = nil
     @Published var placements: [UInt32: NotchGeometry.Placement] = [:]
     @Published var panelExpandedScreenID: UInt32? = nil
@@ -1291,7 +1670,7 @@ final class NotchHUDState: ObservableObject {
     @Published var hoveredScreenID: UInt32? = nil
     @Published var menuBarAnchorFractionX: CGFloat = 0.5
     @Published var menuBarPillWidth: CGFloat = 186
-    @Published var activeTab: NotchHubTab = .overview
+    @Published var activeTab: NotchHubTab = .issues
     @Published var activeReplyOpen: Bool = false
     @Published var toastByScreen: [UInt32: String] = [:]
     @Published var screenCount: Int = 1
@@ -1332,23 +1711,24 @@ final class NotchHUDController: NSObject {
     private var globalMouseMonitor: Any?
     private var localKeyMonitor: Any?
     private var activeScreenTimer: Timer?
+    private var pillClockTimer: Timer?
     private var hoverExpandWork: DispatchWorkItem?
     private var hoverLeaveWork: DispatchWorkItem?
     private var hoverCollapseWork: DispatchWorkItem?
     private var panelShrinkWork: DispatchWorkItem?
     private var toastClearWork: DispatchWorkItem?
     private var latestReport = ScanReport()
-    private var openDashboardAction: (() -> Void)?
+    private var openDashboardAction: ((String?) -> Void)?
     private var started = false
 
     private override init() { super.init() }
 
-    func start(openDashboard: @escaping () -> Void) {
+    func start(openDashboard: @escaping (String?) -> Void) {
         guard !started else { return }
         started = true
         self.openDashboardAction = openDashboard
 
-        // `io.github.xixilys.vibedeck.openTasks` (distributed notification): open the hub on the 任务观测 tab of the
+        // `io.github.xixilys.vibedeck.openTasks` (distributed notification): open the hub on the 项目 tab of the
         // screen under the pointer. Lets scripts and the owner's bots jump straight to the board without a hotkey.
         let dnc = DistributedNotificationCenter.default()
         distributedObservers.forEach { dnc.removeObserver($0) }
@@ -1356,7 +1736,7 @@ final class NotchHUDController: NSObject {
         distributedObservers.append(dnc.addObserver(forName: Notification.Name("io.github.xixilys.vibedeck.openTasks"),
                                                     object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
-            self.state.activeTab = .tasks
+            self.state.activeTab = .projects
             if self.state.visualExpandedScreenID == nil { self.toggleDrawerOnActiveScreen() }
         })
 
@@ -1388,7 +1768,18 @@ final class NotchHUDController: NSObject {
                 self.state.orca = snap
                 self.evaluateAttention(snapshot: snap)
                 self.syncPillAlert()
+                self.rebuildIssues()
                 self.rescheduleSnoozeTimer()
+                self.reconcileAllPanels()
+            }
+            .store(in: &cancellables)
+
+        MainlineMonitor.shared.$root
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] root in
+                guard let self else { return }
+                self.state.mainline = root
+                self.rebuildIssues()
                 self.reconcileAllPanels()
             }
             .store(in: &cancellables)
@@ -1473,7 +1864,7 @@ final class NotchHUDController: NSObject {
                 visibleMaxY: screen.visibleFrame.maxY,
                 anchorRect: anchorRect(for: screen),
                 verticalGap: CGFloat(cfg.verticalGap),
-                expandedSize: NSSize(width: 680, height: 400)
+                expandedSize: NSSize(width: 680, height: 440)
             )
             state.placements[sid] = placement
         } else {
@@ -1536,6 +1927,10 @@ final class NotchHUDController: NSObject {
     func jumpToTopAttention() {
         let targetScreen = menuBarStatusItem?.button?.window?.screen ?? NSScreen.main ?? NotchGeometry.sortedScreens().first
         let targetSID = state.visualExpandedScreenID ?? state.hoveredScreenID ?? targetScreen.map { NotchGeometry.screenID(for: $0) }
+        if let top = state.issues.first {
+            executeIssueAction(top, onScreenID: targetSID)
+            return
+        }
         if let top = state.orca.urgentBotAlerts.first {
             if let hint = OrcaMonitor.shared.focusBotAlert(top), let targetSID {
                 showToast(hint, on: targetSID)
@@ -1546,10 +1941,46 @@ final class NotchHUDController: NSObject {
             OrcaMonitor.shared.focusItem(first)
             return
         }
-        state.activeTab = .overview
+        state.activeTab = .issues
         if state.visualExpandedScreenID == nil {
             toggleDrawerOnActiveScreen()
         }
+    }
+
+    func executeIssueAction(_ issue: NotchIssue, onScreenID: UInt32? = nil) {
+        let sid = onScreenID ?? state.visualExpandedScreenID ?? state.hoveredScreenID
+        switch issue.action {
+        case .focusBotAlert(let item):
+            if let hint = OrcaMonitor.shared.focusBotAlert(item), let sid {
+                showToast(hint, on: sid)
+            }
+            collapseDrawer()
+        case .focusOrcaPending(let item):
+            OrcaMonitor.shared.focusItem(item)
+            collapseDrawer()
+        case .focusTask(let task):
+            OrcaMonitor.shared.focusTask(task)
+            collapseDrawer()
+        case .openMainlineProject:
+            state.activeTab = .projects
+            if state.visualExpandedScreenID == nil {
+                toggleDrawerOnActiveScreen()
+            }
+        case .openTab(let tab):
+            state.activeTab = tab
+            if state.visualExpandedScreenID == nil {
+                toggleDrawerOnActiveScreen()
+            }
+        case .openDashboardDetail(let page):
+            collapseDrawer()
+            openDashboardAction?(page)
+        }
+    }
+
+    func dismissLocalIssue(_ issue: NotchIssue) {
+        state.dismissedIssueIDs.insert(issue.id)
+        rebuildIssues()
+        reconcileAllPanels()
     }
 
     /// Pill badge for the newest unread urgent bot alert; schedules its own shrink-back when `sticky_pill_sec` ends.
@@ -1604,6 +2035,8 @@ final class NotchHUDController: NSObject {
         removeMenuBarStatusItem()
         activeScreenTimer?.invalidate()
         activeScreenTimer = nil
+        pillClockTimer?.invalidate()
+        pillClockTimer = nil
         hoverExpandWork?.cancel()
         hoverLeaveWork?.cancel()
         hoverCollapseWork?.cancel()
@@ -1623,7 +2056,7 @@ final class NotchHUDController: NSObject {
         started = false
     }
 
-    func update(report: ScanReport) {
+    func update(report: ScanReport, health: NerfReport = NerfDetector.shared.snapshot()) {
         latestReport = report
         let nextVitals = NotchSystemVitals(
             cpuPct: vitalsStore.vitals.cpuPct ?? SystemMonitor.shared.latest.cpu.map { max(0, min(100, Int(round($0 * 100)))) },
@@ -1633,7 +2066,53 @@ final class NotchHUDController: NSObject {
         if vitalsStore.vitals != nextVitals {
             vitalsStore.vitals = nextVitals
         }
+        if state.health != health {
+            state.health = health
+        }
+        let now = Date().timeIntervalSince1970
+        let unconfirmed = AccountPresentation.latestPresence(report.accountPresence).filter {
+            if !AccountPresentation.isCurrent($0, now: now) { return true }
+            if $0.state == .unknown { return true }
+            return $0.state == .loggedIn && !$0.isIdentifiedLogin && $0.method != "apiKey" && $0.method != "external"
+        }
+        if state.unconfirmedLogins != unconfirmed {
+            state.unconfirmedLogins = unconfirmed
+        }
         rebuildQuotaSummary()
+        rebuildIssues()
+        reconcileAllPanels()
+    }
+
+    func rebuildIssues(now: TimeInterval = Date().timeIntervalSince1970) {
+        let next = NotchIssue.collect(
+            orca: state.orca,
+            quota: state.quota,
+            mainline: state.mainline,
+            health: state.health,
+            unconfirmedLogins: state.unconfirmedLogins,
+            dismissedIDs: state.dismissedIssueIDs,
+            now: now
+        )
+        if state.issues != next {
+            state.issues = next
+        }
+        syncPillClockTimer()
+    }
+
+    private func syncPillClockTimer() {
+        let needsClock = !state.issues.isEmpty
+        if needsClock {
+            if pillClockTimer == nil {
+                pillClockTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
+                    guard let self else { return }
+                    self.rebuildIssues()
+                    self.reconcileAllPanels()
+                }
+            }
+        } else {
+            pillClockTimer?.invalidate()
+            pillClockTimer = nil
+        }
     }
 
     func rebuildQuotaSummary() {
@@ -1678,6 +2157,7 @@ final class NotchHUDController: NSObject {
         )
         if state.quota != summary {
             state.quota = summary
+            rebuildIssues(now: now)
             reconcileAllPanels()
         }
     }
@@ -1758,68 +2238,68 @@ final class NotchHUDController: NSObject {
         }
     }
 
+    static func capsuleSummary(
+        issues: [NotchIssue],
+        orca: OrcaSnapshot,
+        quota: NotchQuotaSummary,
+        config: NotchConfig
+    ) -> (isIssue: Bool, isCritical: Bool, primaryText: String, secondaryText: String?) {
+        if let top = issues.first {
+            let extra = issues.count > 1 ? L("另有 \(issues.count - 1) 条", "+\(issues.count - 1) more") : nil
+            return (true, top.severity == .critical, top.pillHeadline, extra)
+        }
+        var parts: [String] = []
+        if config.showRunning && orca.activeTaskCount > 0 {
+            parts.append(L("运行 \(orca.activeTaskCount) 项", "\(orca.activeTaskCount) active"))
+        }
+        if config.showQuota {
+            if config.quotaStyle == .tightest, let tight = quota.tightestPool, let pct = tight.primaryRemaining {
+                parts.append("\(NotchPlainText.poolDisplayName(tight))余 \(pct)%")
+            } else if let pct = quota.overallRemainingPct {
+                parts.append(L("额度余 \(pct)%", "Quota \(pct)%"))
+            }
+        }
+        if config.showTokens && quota.todayTokensText != "0" {
+            parts.append(quota.todayTokensText)
+        }
+        return (false, false, L("正常", "OK"), parts.isEmpty ? nil : parts.joined(separator: " · "))
+    }
+
     private func collapsedDimensions(hasToast: Bool) -> (wingWidth: CGFloat, noNotchWidth: CGFloat) {
         let cfg = NotchConfig.shared
-        var noNotch: CGFloat = 24
-        if cfg.showRunning {
-            noNotch += 42
-            if state.orca.wslActiveCount > 0 { noNotch += 26 }
-            if state.orca.blockedTaskCount > 0 { noNotch += 14 }
+        let summary = Self.capsuleSummary(issues: state.issues, orca: state.orca, quota: state.quota, config: cfg)
+        let primaryW = (summary.primaryText as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11, weight: .bold)]).width
+        let secondaryW = summary.secondaryText.map {
+            (" · " + $0 as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10.5, weight: .medium)]).width
+        } ?? 0
+        var noNotch = ceil(primaryW + secondaryW + 46)
+        if !summary.isIssue && cfg.showPoolDots && !state.quota.pools.isEmpty {
+            noNotch += CGFloat(min(6, state.quota.pools.count)) * 7 + 8
         }
-        if cfg.showPending { noNotch += 42 }
-        if cfg.showQuota {
-            noNotch += (cfg.quotaStyle == .tightest ? 96 : 62)
-        }
-        if cfg.showPoolDots && !state.quota.pools.isEmpty {
-            noNotch += CGFloat(min(6, state.quota.pools.count)) * 8 + 8
-        }
-        if cfg.showTokens { noNotch += 56 }
-        noNotch = max(112, noNotch)
+        noNotch = min(380, max(112, noNotch))
         if hasToast {
             noNotch = max(noNotch, 196)
         }
 
-        var leftChips = (cfg.showRunning ? 1 : 0) + (cfg.showPending ? 1 : 0)
-        var rightChips = (cfg.showQuota ? 1 : 0) + (cfg.showTokens ? 1 : 0)
-        if cfg.showPoolDots && !state.quota.pools.isEmpty { rightChips += 1 }
-        leftChips = max(1, leftChips)
-        rightChips = max(1, rightChips)
-        let wing: CGFloat = max(leftChips, rightChips) <= 1 ? 68 : (max(leftChips, rightChips) == 2 ? 96 : 122)
+        let wing: CGFloat = summary.isIssue ? 116 : 96
         return (wing, noNotch)
     }
 
     private func menuBarLength(hasToast: Bool) -> CGFloat {
         let cfg = NotchConfig.shared
-        var w: CGFloat = 28
-        if cfg.showRunning {
-            w += 30
-            if state.orca.wslActiveCount > 0 { w += 26 }
-            if state.orca.blockedTaskCount > 0 || state.orca.collectors.contains(where: { !$0.reachable }) {
-                w += 10
-            }
-        }
-        if cfg.showPending { w += 32 }
-        if let alert = state.pillAlert, alert.showsBadge {
-            let font = NSFont.systemFont(ofSize: 10.5, weight: .bold)
-            let extra = alert.urgentCount > 1 ? " +\(alert.urgentCount - 1)" : ""
-            let textW = ((alert.badge + extra) as NSString).size(withAttributes: [.font: font]).width
-            w += ceil(textW) + 32
-        }
-        let hasLeft = cfg.showRunning || cfg.showPending
-        let hasRight = cfg.showQuota || (cfg.showPoolDots && !state.quota.pools.isEmpty) || cfg.showTokens
-        if hasLeft && hasRight { w += 9 }
-        if cfg.showQuota {
-            w += (cfg.quotaStyle == .tightest ? 94 : 52)
-        }
-        if cfg.showPoolDots && !state.quota.pools.isEmpty {
-            w += CGFloat(min(6, state.quota.pools.count)) * 7 + 5
-        }
-        if cfg.showTokens { w += 52 }
-        w = max(90, w)
         if hasToast {
-            w = max(w, 164)
+            return 196
         }
-        return ceil(min(w, 320))
+        let summary = Self.capsuleSummary(issues: state.issues, orca: state.orca, quota: state.quota, config: cfg)
+        let primaryW = (summary.primaryText as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11, weight: .bold)]).width
+        let secondaryW = summary.secondaryText.map {
+            (" · " + $0 as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10.5, weight: .medium)]).width
+        } ?? 0
+        var w: CGFloat = primaryW + secondaryW + 44
+        if !summary.isIssue && cfg.showPoolDots && !state.quota.pools.isEmpty {
+            w += CGFloat(min(6, state.quota.pools.count)) * 7 + 6
+        }
+        return ceil(min(380, max(104, w)))
     }
 
     private func ensureMenuBarStatusItem(hasToast: Bool) {
@@ -2038,7 +2518,7 @@ final class NotchHUDController: NSObject {
         if isRightClick {
             if NotchConfig.shared.mergeMenuBarIcon {
                 collapseDrawer()
-                openDashboardAction?()
+                openDashboardAction?(nil)
                 return
             }
             state.activeTab = .settings
@@ -2051,7 +2531,7 @@ final class NotchHUDController: NSObject {
         }
 
         if mainPopoverVisible {
-            openDashboardAction?()
+            openDashboardAction?(nil)
             expandDrawer(screenID: sid, pinned: true)
             return
         }
@@ -2085,16 +2565,22 @@ final class NotchHUDController: NSObject {
             onTogglePin: { [weak self] in self?.togglePin(screenID: screenID) },
             onHoverChanged: { [weak self] inside in self?.handleHover(screenID: screenID, inside: inside) },
             onSwitchScreen: { [weak self] idx in self?.switchToScreen(index: idx) },
-            onOpenDashboard: { [weak self] in
+            onOpenDashboard: { [weak self] page in
                 self?.collapseDrawer()
-                self?.openDashboardAction?()
+                self?.openDashboardAction?(page)
+            },
+            onExecuteIssue: { [weak self] issue in
+                self?.executeIssueAction(issue, onScreenID: screenID)
+            },
+            onDismissLocalIssue: { [weak self] issue in
+                self?.dismissLocalIssue(issue)
             },
             onFocusDone: { [weak self] in self?.collapseDrawer() },
             onActionToast: { [weak self] text in self?.showToast(text, on: screenID) },
             vitals: vitalsStore
         )
         let host = NSHostingView(rootView: root)
-        // The panel frame is driven by `reconcileAllPanels`; don't let SwiftUI re-measure the 680x400 tree for
+        // The panel frame is driven by `reconcileAllPanels`; don't let SwiftUI re-measure the 680x440 tree for
         // intrinsic size / min-max constraints on every state change (that showed up as dropped frames on hover).
         host.sizingOptions = []
         host.frame = NSRect(origin: .zero, size: placement.frame.size)
@@ -2107,7 +2593,7 @@ final class NotchHUDController: NSObject {
     func reconcileAllPanels() {
         let targets = targetScreens()
         let cfg = NotchConfig.shared
-        let expSize = NSSize(width: 680, height: 400)
+        let expSize = NSSize(width: 680, height: 440)
 
         guard cfg.enabled, !targets.isEmpty else {
             removeMenuBarStatusItem()
@@ -2279,6 +2765,9 @@ final class NotchHUDController: NSObject {
 
         if pinned {
             state.pinnedScreenID = screenID
+        }
+        if !state.issues.isEmpty {
+            state.activeTab = .issues
         }
         if NotchConfig.shared.style == .menuBar,
            let targetScreen = NotchGeometry.sortedScreens().first(where: { NotchGeometry.screenID(for: $0) == screenID }) {
@@ -2594,30 +3083,28 @@ private struct MenuBarPillView: View {
     }
 
     private var accentColor: Color {
-        if hasUrgentBotAlert { return alertInk }
-        if state.orca.urgentCount > 0 { return isDarkChrome ? .orange : Color(red: 0.88, green: 0.45, blue: 0.05) }
-        if state.orca.blockedTaskCount > 0 { return isDarkChrome ? Color(red: 1.0, green: 0.42, blue: 0.35) : Color(red: 0.84, green: 0.18, blue: 0.18) }
-        if state.orca.pendingCount > 0 { return isDarkChrome ? Color(red: 0.36, green: 0.72, blue: 1.0) : Color(red: 0.08, green: 0.44, blue: 0.90) }
+        if let top = state.issues.first {
+            return top.severity == .critical ? alertInk : (isDarkChrome ? .orange : Color(red: 0.88, green: 0.45, blue: 0.05))
+        }
         if state.orca.activeTaskCount > 0 { return isDarkChrome ? Color(red: 0.30, green: 0.85, blue: 0.56) : Color(red: 0.08, green: 0.62, blue: 0.34) }
         return isDarkChrome ? .white : .black
     }
 
-    private var wslCyan: Color {
-        isDarkChrome ? Color(red: 0.36, green: 0.86, blue: 0.98) : Color(red: 0.04, green: 0.52, blue: 0.78)
+    private var warningInk: Color {
+        isDarkChrome ? Color(red: 1.0, green: 0.68, blue: 0.24) : Color(red: 0.84, green: 0.44, blue: 0.02)
     }
 
     private var pillTooltipText: String {
+        if !state.issues.isEmpty {
+            return state.issues.prefix(5).map { "[\($0.categoryLabel)] \($0.pillHeadline)" }.joined(separator: "\n")
+        }
         var parts = [
             "Mac \(state.orca.macActiveCount)",
             "WSL \(state.orca.wslActiveCount)",
-            L("待确认 \(state.orca.urgentCount) · 未读 \(state.orca.pendingCount - state.orca.urgentCount)", "To confirm \(state.orca.urgentCount) · unread \(state.orca.pendingCount - state.orca.urgentCount)")
+            L("运行 \(state.orca.activeTaskCount) 项", "\(state.orca.activeTaskCount) active")
         ]
-        if state.orca.blockedTaskCount > 0 {
-            parts.append(L("异常 \(state.orca.blockedTaskCount)", "Alert \(state.orca.blockedTaskCount)"))
-        }
-        let offline = state.orca.collectors.filter { !$0.reachable }.map(\.label)
-        if !offline.isEmpty {
-            parts.append(L("离线: ", "Offline: ") + offline.joined(separator: ","))
+        if let pct = state.quota.overallRemainingPct {
+            parts.append(L("额度剩余 \(pct)%", "Quota \(pct)%"))
         }
         return parts.joined(separator: " · ")
     }
@@ -2683,7 +3170,13 @@ private struct MenuBarPillView: View {
     }
 
     private var pillCapsule: some View {
-        HStack(spacing: 6) {
+        let summary = NotchHUDController.capsuleSummary(
+            issues: state.issues,
+            orca: state.orca,
+            quota: state.quota,
+            config: config
+        )
+        return HStack(spacing: 6) {
             if let toast = activeToast {
                 Image(systemName: "display")
                     .font(.system(size: 10, weight: .semibold))
@@ -2692,87 +3185,40 @@ private struct MenuBarPillView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(primaryInk)
                     .lineLimit(1)
+            } else if summary.isIssue {
+                if summary.isCritical {
+                    NotchBreathingDot(color: alertInk)
+                } else {
+                    Circle().fill(warningInk).frame(width: 6, height: 6)
+                }
+                Text(summary.primaryText)
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(summary.isCritical ? alertInk : warningInk)
+                    .lineLimit(1)
+                    .fixedSize()
+                if let sec = summary.secondaryText {
+                    Text("· " + sec)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(mutedInk)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
             } else {
-                if let alert = state.pillAlert, alert.showsBadge {
-                    // 一抬头直显: unread urgent bot alert shows its short badge right in the menu bar.
-                    let icon = (alert.kind == "discuss" || alert.kind == "decision") ? "💬 " : ((alert.kind == "blocked" || alert.kind == "error") ? "⚠️ " : "⚡ ")
-                    let suffix = alert.urgentCount > 1 ? " +\(alert.urgentCount - 1)" : ""
-                    HStack(spacing: 4) {
-                        NotchBreathingDot(color: alertInk)
-                        Text(icon + alert.badge + suffix)
-                            .font(.system(size: 10.5, weight: .bold))
-                            .foregroundStyle(alertInk)
-                            .lineLimit(1)
-                            .fixedSize()
-                    }
-                    .transition(.opacity.combined(with: .scale(scale: 0.85, anchor: .leading)))
+                Circle()
+                    .fill(state.orca.anyReachable ? runningGreen : Color.gray.opacity(0.5))
+                    .frame(width: 6, height: 6)
+                Text(summary.primaryText)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(primaryInk)
+                    .lineLimit(1)
+                    .fixedSize()
+                if let sec = summary.secondaryText {
+                    Text("· " + sec)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(mutedInk)
+                        .lineLimit(1)
+                        .fixedSize()
                 }
-                if config.showRunning {
-                    HStack(spacing: 3.5) {
-                        Circle()
-                            .fill(state.orca.blockedTaskCount > 0 ? Color(red: 1.0, green: 0.42, blue: 0.35) : (state.orca.anyReachable ? (state.orca.activeTaskCount > 0 ? runningGreen : mutedInk.opacity(0.45)) : Color.gray.opacity(0.5)))
-                            .frame(width: 6, height: 6)
-                        Text(state.orca.anyReachable ? "\(state.orca.activeTaskCount)" : "—")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(state.orca.activeTaskCount > 0 ? primaryInk : mutedInk)
-                        if state.orca.wslActiveCount > 0 {
-                            Text("W\(state.orca.wslActiveCount)")
-                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                .foregroundStyle(wslCyan)
-                        }
-                        if state.orca.blockedTaskCount > 0 || hasCollectorOffline {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 8.5, weight: .bold))
-                                .foregroundStyle(isDarkChrome ? .orange : Color(red: 0.86, green: 0.42, blue: 0.04))
-                        }
-                    }
-                }
-
-                if config.showPending {
-                    let count = state.orca.pendingCount
-                    let tint: Color = count == 0 ? mutedInk : (hasUrgentBotAlert ? alertInk : (state.orca.urgentCount > 0 ? (isDarkChrome ? .orange : Color(red: 0.88, green: 0.45, blue: 0.05)) : pendingBlue))
-                    HStack(spacing: 2.5) {
-                        Image(systemName: count > 0 ? "bell.badge.fill" : "checkmark.circle")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(tint)
-                        Text("\(count)")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(count > 0 ? tint : mutedInk)
-                    }
-                }
-
-                let hasLeft = config.showRunning || config.showPending
-                let hasRight = config.showQuota || (config.showPoolDots && !state.quota.pools.isEmpty) || config.showTokens
-                if hasLeft && hasRight {
-                    Rectangle()
-                        .fill(isDarkChrome ? Color.white.opacity(0.18) : Color.black.opacity(0.14))
-                        .frame(width: 1, height: 11)
-                }
-
-                if config.showQuota {
-                    if config.quotaStyle == .tightest, let tight = state.quota.tightestPool, let pct = tight.primaryRemaining {
-                        HStack(spacing: 3) {
-                            Text(tight.shortName)
-                                .font(.system(size: 9.5, weight: .medium))
-                                .foregroundStyle(mutedInk)
-                                .lineLimit(1)
-                            Text("\(pct)%")
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .foregroundStyle(quotaColor(pct))
-                        }
-                    } else {
-                        let pct = state.quota.overallRemainingPct
-                        HStack(spacing: 2.5) {
-                            Text(L("余", "Rem"))
-                                .font(.system(size: 9.5, weight: .medium))
-                                .foregroundStyle(mutedInk)
-                            Text(pct.map { "\($0)%" } ?? "—")
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .foregroundStyle(quotaColor(pct))
-                        }
-                    }
-                }
-
                 if config.showPoolDots && !state.quota.pools.isEmpty {
                     HStack(spacing: 2.5) {
                         ForEach(state.quota.pools.prefix(6)) { pool in
@@ -2781,19 +3227,6 @@ private struct MenuBarPillView: View {
                                 .frame(width: 4.5, height: 4.5)
                         }
                     }
-                }
-
-                if config.showTokens {
-                    Text(state.quota.todayTokensText)
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundStyle(primaryInk.opacity(0.82))
-                        .lineLimit(1)
-                }
-
-                if !hasLeft && !hasRight {
-                    Image(systemName: "circle.grid.2x2")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(primaryInk)
                 }
             }
         }
@@ -2851,11 +3284,14 @@ private struct NotchPillContainerView: View {
     let onTogglePin: () -> Void
     let onHoverChanged: (Bool) -> Void
     let onSwitchScreen: (Int) -> Void
-    let onOpenDashboard: () -> Void
+    let onOpenDashboard: (String?) -> Void
+    let onExecuteIssue: (NotchIssue) -> Void
+    let onDismissLocalIssue: (NotchIssue) -> Void
     let onFocusDone: () -> Void
     let onActionToast: (String) -> Void
     /// Not observed here: only `NotchVitalsFooter` subscribes, so CPU ticks don't diff the whole hub.
     let vitals: NotchVitalsStore
+    var isStaticPreview: Bool = false
 
     @State private var replyingMessageId: String? = nil
     @State private var replyText: String = ""
@@ -2864,6 +3300,7 @@ private struct NotchPillContainerView: View {
     @State private var expandedTaskIDs: Set<String> = []
     @State private var taskFilter: NotchTaskFilter = .all
     @State private var showTaskDetails = false
+    @State private var showUnreadDone = false
     @State private var actionToast: String? = nil
 
     private var placement: NotchGeometry.Placement {
@@ -2872,7 +3309,7 @@ private struct NotchPillContainerView: View {
             collapsedWidth: 236,
             collapsedHeight: 24,
             expandedWidth: 680,
-            expandedHeight: 400,
+            expandedHeight: 440,
             hasHardwareNotch: false,
             usesConcaveNotch: false,
             notchWidth: 0,
@@ -3108,85 +3545,38 @@ private struct NotchPillContainerView: View {
 
     @ViewBuilder
     private var collapsedClusterLeft: some View {
-        if config.showRunning {
-            HStack(spacing: 3.5) {
-                Circle()
-                    .fill(state.orca.blockedTaskCount > 0 ? Color(red: 1.0, green: 0.42, blue: 0.35) : (state.orca.anyReachable ? (state.orca.activeTaskCount > 0 ? Color(red: 0.30, green: 0.88, blue: 0.56) : Color.white.opacity(0.28)) : Color.gray.opacity(0.45)))
-                    .frame(width: 6, height: 6)
-                Text(state.orca.anyReachable ? "\(state.orca.activeTaskCount)" : "—")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(state.orca.activeTaskCount > 0 ? 0.96 : 0.65))
-                if state.orca.wslActiveCount > 0 {
-                    Text("W\(state.orca.wslActiveCount)")
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(Color(red: 0.36, green: 0.86, blue: 0.98))
-                }
-                if state.orca.blockedTaskCount > 0 || state.orca.collectors.contains(where: { !$0.reachable }) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 8.5, weight: .bold))
-                        .foregroundStyle(.orange)
-                }
-            }
-        }
-        if config.showPending {
-            let count = state.orca.pendingCount
-            let tint: Color = count == 0 ? .white.opacity(0.55) : (state.orca.urgentCount > 0 ? .orange : Color(red: 0.36, green: 0.72, blue: 1.0))
-            HStack(spacing: 2.5) {
-                Image(systemName: count > 0 ? "bell.badge.fill" : "checkmark.circle")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(tint)
-                Text("\(count)")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(count > 0 ? tint : .white.opacity(0.65))
-            }
+        let summary = NotchHUDController.capsuleSummary(
+            issues: state.issues,
+            orca: state.orca,
+            quota: state.quota,
+            config: config
+        )
+        HStack(spacing: 5) {
+            Circle()
+                .fill(summary.isIssue
+                      ? (summary.isCritical ? Color(red: 1.0, green: 0.42, blue: 0.35) : .orange)
+                      : (state.orca.anyReachable ? Color(red: 0.30, green: 0.88, blue: 0.56) : Color.gray.opacity(0.45)))
+                .frame(width: 6, height: 6)
+            Text(summary.primaryText)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(summary.isIssue ? (summary.isCritical ? Color(red: 1.0, green: 0.52, blue: 0.28) : .orange) : .white.opacity(0.95))
+                .lineLimit(1)
         }
     }
 
     @ViewBuilder
     private var collapsedClusterRight: some View {
-        if config.showQuota {
-            if config.quotaStyle == .tightest, let tight = state.quota.tightestPool, let pct = tight.primaryRemaining {
-                HStack(spacing: 3) {
-                    Text(tight.shortName)
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.68))
-                        .lineLimit(1)
-                    Text("\(pct)%")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundStyle(quotaColor(pct))
-                }
-            } else {
-                let pct = state.quota.overallRemainingPct
-                HStack(spacing: 3) {
-                    Text(L("余", "Rem"))
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.62))
-                    Text(pct.map { "\($0)%" } ?? "—")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundStyle(quotaColor(pct))
-                }
-            }
-        }
-        if config.showPoolDots && !state.quota.pools.isEmpty {
-            HStack(spacing: 2.5) {
-                ForEach(state.quota.pools.prefix(6)) { pool in
-                    Circle()
-                        .fill(quotaColor(pool.primaryRemaining))
-                        .frame(width: 4.5, height: 4.5)
-                        .help("\(pool.shortName): \(pool.primaryRemaining.map { "\($0)%" } ?? "—")")
-                }
-            }
-        }
-        if config.showTokens {
-            Text(state.quota.todayTokensText)
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
+        let summary = NotchHUDController.capsuleSummary(
+            issues: state.issues,
+            orca: state.orca,
+            quota: state.quota,
+            config: config
+        )
+        if let sec = summary.secondaryText {
+            Text(sec)
+                .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(.white.opacity(0.75))
                 .lineLimit(1)
-        }
-        if !config.showRunning && !config.showPending && !config.showQuota && !config.showPoolDots && !config.showTokens {
-            Image(systemName: "circle.grid.2x2")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.75))
         }
     }
 
@@ -3207,10 +3597,10 @@ private struct NotchPillContainerView: View {
             hubTopBar
             Group {
                 switch state.activeTab {
-                case .overview:
-                    overviewTab
-                case .tasks:
-                    tasksTab
+                case .issues:
+                    issuesTab
+                case .projects:
+                    projectsTab
                 case .quotas:
                     quotasTab
                 case .settings:
@@ -3228,23 +3618,34 @@ private struct NotchPillContainerView: View {
 
     private var hubTopBar: some View {
         HStack(spacing: 6) {
-            // 3 Hub Tabs
+            // 4 Hub Tabs
             HStack(spacing: 3) {
                 ForEach(NotchHubTab.allCases) { tab in
                     let selected = state.activeTab == tab
+                    let issueCount = (tab == .issues) ? state.issues.count : 0
+                    let hasCrit = (tab == .issues) && state.issues.contains { $0.severity == .critical }
                     Button {
                         withAnimation(.easeInOut(duration: 0.16)) {
                             state.activeTab = tab
                         }
                     } label: {
-                        Text(tab.label)
-                            .font(.system(size: 11, weight: selected ? .semibold : .medium))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(
-                                Capsule().fill(selected ? palette.selectedFill(0.18) : Color.clear)
-                            )
-                            .foregroundStyle(selected ? palette.selectedInk : palette.ink(0.62))
+                        HStack(spacing: 4) {
+                            Text(tab.label)
+                            if issueCount > 0 {
+                                Text("\(issueCount)")
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                    .background(Capsule().fill(hasCrit ? palette.red : palette.orange))
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                        .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule().fill(selected ? palette.selectedFill(0.18) : Color.clear)
+                        )
+                        .foregroundStyle(selected ? palette.selectedInk : palette.ink(0.62))
                     }
                     .buttonStyle(.plain)
                 }
@@ -3275,61 +3676,74 @@ private struct NotchPillContainerView: View {
             }
 
             // Quick sound mode switch (All cues / Important-only / Muted).
-            Menu {
-                Section(L("提示音模式", "Sound Mode")) {
-                    ForEach(NotchSoundMode.allCases) { mode in
-                        Button { config.soundMode = mode } label: {
-                            Text((config.soundMode == mode ? "✓ " : "   ") + mode.label)
-                        }
-                    }
-                }
-                Divider()
-                Button(L("更多声音设置…", "Sound settings…")) {
-                    withAnimation(.easeInOut(duration: 0.16)) { state.activeTab = .settings }
-                }
-            } label: {
+            if isStaticPreview {
                 Image(systemName: config.soundMode.iconName)
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(config.soundMode == .muted ? palette.ink(0.42) : palette.ink(0.75))
                     .frame(width: 24, height: 24)
                     .background(Circle().fill(palette.ink(0.07)))
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help(L("提示音模式：\(config.soundMode.label)", "Sound mode: \(config.soundMode.label)"))
-
-            // Quick theme switch (persisted via NotchConfig, applies immediately).
-            Menu {
-                Section(L("主题", "Theme")) {
-                    ForEach(NotchSurface.allCases) { sf in
-                        Button { config.surface = sf } label: {
-                            Text((config.surface == sf ? "✓ " : "   ") + sf.label)
-                        }
-                    }
-                }
-                Section(L("强调色", "Accent")) {
-                    ForEach(NotchAccent.allCases.filter { $0 != .custom }) { ac in
-                        Button { config.accent = ac } label: {
-                            Text((config.accent == ac ? "✓ " : "   ") + ac.label)
-                        }
-                    }
-                }
-                Divider()
-                Button(L("更多外观设置…", "More appearance…")) {
-                    withAnimation(.easeInOut(duration: 0.16)) { state.activeTab = .settings }
-                }
-            } label: {
                 Image(systemName: "paintpalette")
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(palette.ink(0.70))
                     .frame(width: 24, height: 24)
                     .background(Circle().fill(palette.ink(0.07)))
+            } else {
+                Menu {
+                    Section(L("提示音模式", "Sound Mode")) {
+                        ForEach(NotchSoundMode.allCases) { mode in
+                            Button { config.soundMode = mode } label: {
+                                Text((config.soundMode == mode ? "✓ " : "   ") + mode.label)
+                            }
+                        }
+                    }
+                    Divider()
+                    Button(L("更多声音设置…", "Sound settings…")) {
+                        withAnimation(.easeInOut(duration: 0.16)) { state.activeTab = .settings }
+                    }
+                } label: {
+                    Image(systemName: config.soundMode.iconName)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(config.soundMode == .muted ? palette.ink(0.42) : palette.ink(0.75))
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(palette.ink(0.07)))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(L("提示音模式：\(config.soundMode.label)", "Sound mode: \(config.soundMode.label)"))
+
+                // Quick theme switch (persisted via NotchConfig, applies immediately).
+                Menu {
+                    Section(L("主题", "Theme")) {
+                        ForEach(NotchSurface.allCases) { sf in
+                            Button { config.surface = sf } label: {
+                                Text((config.surface == sf ? "✓ " : "   ") + sf.label)
+                            }
+                        }
+                    }
+                    Section(L("强调色", "Accent")) {
+                        ForEach(NotchAccent.allCases.filter { $0 != .custom }) { ac in
+                            Button { config.accent = ac } label: {
+                                Text((config.accent == ac ? "✓ " : "   ") + ac.label)
+                            }
+                        }
+                    }
+                    Divider()
+                    Button(L("更多外观设置…", "More appearance…")) {
+                        withAnimation(.easeInOut(duration: 0.16)) { state.activeTab = .settings }
+                    }
+                } label: {
+                    Image(systemName: "paintpalette")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(palette.ink(0.70))
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(palette.ink(0.07)))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(L("切换主题 / 强调色", "Theme & accent"))
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help(L("切换主题 / 强调色", "Theme & accent"))
 
             Button(action: onTogglePin) {
                 Image(systemName: isPinned ? "pin.fill" : "pin")
@@ -3341,75 +3755,371 @@ private struct NotchPillContainerView: View {
             .buttonStyle(.plain)
             .help(isPinned ? L("已固定展开（点击取消）", "Pinned (click to unpin)") : L("固定展开（移开不收起）", "Pin open"))
 
-            Button(action: onOpenDashboard) {
+            Button { onOpenDashboard(nil) } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: "rectangle.grid.2x2")
+                    Image(systemName: "wrench.and.screwdriver")
                         .font(.system(size: 10, weight: .semibold))
-                    Text(L("主面板", "App"))
+                    Text(L("工具箱", "Toolbox"))
                         .font(.system(size: 10.5, weight: .semibold))
                 }
-                .foregroundStyle(palette.ink(0.88))
+                .foregroundStyle(palette.ink(0.84))
                 .padding(.horizontal, 8)
                 .frame(height: 24)
-                .background(Capsule().fill(palette.ink(0.11)))
+                .background(Capsule().fill(palette.ink(0.09)))
             }
             .buttonStyle(.plain)
-            .help(L("打开 VibeDeck 完整面板（右键胶囊也可打开）", "Open full VibeDeck panel (or right-click capsule)"))
+            .help(L("打开完整工具面板（风扇、网络、账号、模型检查）", "Open full utility panel (fan, network, accounts, model checks)"))
         }
     }
 
-    // MARK: Tab 1 — Overview (重要待看 strip + 4 project cards + 7d quota bars)
+    // MARK: Tab 1 — Issues (Direct Problem List)
 
     /// Pauses the 5 s relative-time ticker while the dropdown is hidden (orderOut / collapsed).
     private var liveTicker: PeriodicTimelineSchedule {
         .periodic(from: .now, by: isVisuallyExpanded ? 5 : 86_400)
     }
 
-    private var overviewTab: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if !state.orca.urgentBotAlerts.isEmpty || !state.orca.orcaUrgentPending.isEmpty {
-                needsAttentionStrip
-            }
-            HStack(alignment: .top, spacing: 10) {
-                projectsColumn
-                quotaColumn
+    @ViewBuilder
+    private var issuesTab: some View {
+        if isStaticPreview {
+            issuesTabContent(now: Date().timeIntervalSince1970)
+        } else {
+            TimelineView(liveTicker) { ctx in
+                issuesTabContent(now: ctx.date.timeIntervalSince1970)
             }
         }
     }
 
-    // Zone ①: Unified "需要我讨论 / 拍板" strip (bot urgent/discuss + Orca approval/inbox), collapses away when empty.
-    private var needsAttentionStrip: some View {
-        let bots = state.orca.urgentBotAlerts
-        let orca = state.orca.orcaUrgentPending
-        let total = bots.count + orca.count
-        let visibleBots = Array(bots.prefix(3))
-        let remainingSlots = max(0, 3 - visibleBots.count)
-        let visibleOrca = Array(orca.prefix(remainingSlots))
-        let overflow = max(0, total - visibleBots.count - visibleOrca.count)
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 5) {
-                Image(systemName: "bolt.fill")
-                    .font(.system(size: 10, weight: .bold))
-                Text(L("需要我讨论 / 拍板 \(total)", "Needs my decision \(total)"))
-                    .font(.system(size: 11, weight: .semibold))
+    private func issuesTabContent(now: TimeInterval) -> some View {
+        let issues = state.issues
+        let critCount = issues.filter { $0.severity == .critical }.count
+        let warnCount = issues.count - critCount
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 7) {
+                if issues.isEmpty {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.green)
+                    Text(L("一切正常，当前无异常问题", "All clear — no active issues"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(palette.ink(0.9))
+                } else {
+                    if critCount > 0 {
+                        Text(L("\(critCount) 项需处理", "\(critCount) critical"))
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(palette.red)
+                    }
+                    if warnCount > 0 {
+                        if critCount > 0 {
+                            Text("·").foregroundStyle(palette.ink(0.35))
+                        }
+                        Text(L("\(warnCount) 项提醒", "\(warnCount) warnings"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(palette.orange)
+                    }
+                }
                 Spacer()
-                if overflow > 0 {
-                    Text(L("另有 \(overflow) 条", "+\(overflow) more"))
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(palette.ink(0.55))
+                Button { OrcaMonitor.shared.refreshNow(includeRemote: true) } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.clockwise")
+                        Text(L("刷新", "Refresh"))
+                    }
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(palette.ink(0.65))
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(Capsule().fill(palette.ink(0.07)))
+                }
+                .buttonStyle(.plain)
+                .help(L("立即刷新任务、额度与健康状态", "Refresh tasks, quotas and health"))
+            }
+
+            if isStaticPreview {
+                VStack(alignment: .leading, spacing: 7) {
+                    issuesListRows(issues: Array(issues.prefix(4)), now: now)
+                }
+                .frame(maxWidth: .infinity, maxHeight: 344, alignment: .topLeading)
+                .clipped()
+            } else {
+                ScrollView(.vertical, showsIndicators: false) {
+                    LazyVStack(alignment: .leading, spacing: 7) {
+                        issuesListRows(issues: issues, now: now)
+                    }
                 }
             }
-            .foregroundStyle(palette.alert)
-            ForEach(visibleBots) { item in
-                botAlertRow(item)
+        }
+    }
+
+    @ViewBuilder
+    private func issuesListRows(issues: [NotchIssue], now: TimeInterval) -> some View {
+        if issues.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(L("所有项目推进正常，订阅额度与登录状态均无阻塞。", "All projects running smoothly with no blockers or exhausted quotas."))
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.ink(0.66))
+                    .fixedSize(horizontal: false, vertical: true)
+                let cards = projectCards()
+                if !cards.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack {
+                            Text(L("当前项目速览", "Active projects"))
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(palette.ink(0.65))
+                            Spacer()
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.16)) { state.activeTab = .projects }
+                            } label: {
+                                Text(L("查看全部项目 →", "All projects →"))
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(palette.accent)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        ForEach(cards.prefix(2)) { card in
+                            projectCardRow(card, now: now)
+                        }
+                    }
+                }
             }
-            ForEach(visibleOrca) { item in
-                pendingRow(item)
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(palette.card))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(palette.cardStroke, lineWidth: 0.75))
+        } else {
+            ForEach(issues) { issue in
+                issueCard(issue, now: now)
             }
         }
-        .padding(8)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.alert.opacity(palette.isLight ? 0.07 : 0.13)))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(palette.alert.opacity(0.28), lineWidth: 0.75))
+
+        let others = state.orca.unreadPending
+        if !others.isEmpty {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.15)) { showUnreadDone.toggle() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: showUnreadDone ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text(L("近期已完成 / 未读 (\(others.count))", "Recent completions / unread (\(others.count))"))
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundStyle(palette.ink(0.6))
+                    }
+                    .buttonStyle(.plain)
+                    Spacer()
+                    Button {
+                        OrcaMonitor.shared.dismissAllUnread()
+                    } label: {
+                        Text(L("全部已读", "Dismiss all"))
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(palette.ink(0.65))
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background(Capsule().fill(palette.ink(0.07)))
+                    }
+                    .buttonStyle(.plain)
+                }
+                if showUnreadDone {
+                    ForEach(others.prefix(5)) { item in
+                        if item.kind == .botAlert {
+                            botAlertRow(item)
+                        } else {
+                            pendingRow(item)
+                        }
+                    }
+                }
+            }
+            .padding(.top, 4)
+        }
+    }
+
+    private func issueCard(_ issue: NotchIssue, now: TimeInterval) -> some View {
+        let isCrit = issue.severity == .critical
+        let accent = isCrit ? palette.red : palette.orange
+        let timeLabel: String = {
+            if let note = issue.timeNote, !note.isEmpty { return note }
+            if let since = issue.sinceAt, since > 0 {
+                return L("已持续 ", "For ") + NotchPlainText.elapsedChinese(now - since)
+            }
+            return ""
+        }()
+        return HStack(alignment: .top, spacing: 0) {
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill(accent)
+                .frame(width: 3.5)
+                .padding(.vertical, 6)
+                .padding(.leading, 6)
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Text(issue.categoryLabel)
+                        .font(.system(size: 9.5, weight: .bold))
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Capsule().fill(accent.opacity(0.14)))
+                        .foregroundStyle(accent)
+                    Text(issue.projectOrSource)
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(palette.ink(0.92))
+                    Spacer(minLength: 4)
+                    if !timeLabel.isEmpty {
+                        Text(timeLabel)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(palette.ink(0.54))
+                    }
+                }
+
+                Text(issue.title)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(palette.ink(0.95))
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if !issue.detail.isEmpty {
+                    Text(issue.detail)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(palette.ink(0.68))
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if !issue.options.isEmpty {
+                    HStack(spacing: 5) {
+                        ForEach(Array(issue.options.prefix(3).enumerated()), id: \.offset) { _, opt in
+                            Text(opt)
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(palette.ink(0.75))
+                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                .background(Capsule().fill(palette.ink(0.06)))
+                                .lineLimit(1)
+                        }
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    if let pending = issue.orcaPendingItem, pending.kind == .inbox, let msgId = pending.messageId {
+                        Button {
+                            sendingMessageId = msgId
+                            replyErrorMessageId = nil
+                            OrcaMonitor.shared.quickConfirmInbox(messageId: msgId, reply: "确认，按此方案继续", environment: pending.environment) { ok in
+                                sendingMessageId = nil
+                                if !ok { replyErrorMessageId = msgId }
+                            }
+                        } label: {
+                            Text(sendingMessageId == msgId ? "…" : L("确认继续", "Confirm"))
+                                .font(.system(size: 10, weight: .semibold))
+                                .padding(.horizontal, 8).padding(.vertical, 3.5)
+                                .background(Capsule().fill(palette.green.opacity(0.20)))
+                                .foregroundStyle(palette.green)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(sendingMessageId == msgId)
+
+                        Button {
+                            if replyingMessageId == msgId {
+                                replyingMessageId = nil
+                                state.activeReplyOpen = false
+                            } else {
+                                replyingMessageId = msgId
+                                replyText = ""
+                                replyErrorMessageId = nil
+                                state.activeReplyOpen = true
+                            }
+                        } label: {
+                            Text(L("回复", "Reply"))
+                                .font(.system(size: 10, weight: .medium))
+                                .padding(.horizontal, 8).padding(.vertical, 3.5)
+                                .background(Capsule().fill(palette.ink(0.08)))
+                                .foregroundStyle(palette.ink(0.78))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button { onExecuteIssue(issue) } label: {
+                        Text(issue.actionLabel)
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 9).padding(.vertical, 3.5)
+                            .background(Capsule().fill(accent.opacity(0.15)))
+                            .foregroundStyle(accent)
+                    }
+                    .buttonStyle(.plain)
+
+                    if let docPath = issue.docPath, !docPath.isEmpty {
+                        Button {
+                            OrcaMonitor.shared.openFilePath(docPath)
+                        } label: {
+                            Text(L("打开文档", "Doc"))
+                                .font(.system(size: 10, weight: .medium))
+                                .padding(.horizontal, 7).padding(.vertical, 3.5)
+                                .background(Capsule().fill(palette.ink(0.07)))
+                                .foregroundStyle(palette.ink(0.75))
+                        }
+                        .buttonStyle(.plain)
+                        .help(docPath)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if let botItem = issue.botAlertItem {
+                        Button { OrcaMonitor.shared.snoozePending(botItem, duration: 900) } label: {
+                            Text(L("15 分钟后提醒", "Snooze 15m"))
+                                .font(.system(size: 9.5, weight: .medium))
+                                .padding(.horizontal, 7).padding(.vertical, 3.5)
+                                .background(Capsule().fill(palette.ink(0.07)))
+                                .foregroundStyle(palette.ink(0.68))
+                        }
+                        .buttonStyle(.plain)
+
+                        Button { OrcaMonitor.shared.ackBotAlert(botItem) } label: {
+                            Text(L("已读", "Read"))
+                                .font(.system(size: 9.5, weight: .medium))
+                                .padding(.horizontal, 7).padding(.vertical, 3.5)
+                                .background(Capsule().fill(palette.ink(0.07)))
+                                .foregroundStyle(palette.ink(0.72))
+                        }
+                        .buttonStyle(.plain)
+                    } else if let pending = issue.orcaPendingItem {
+                        Button { OrcaMonitor.shared.dismissPending(pending) } label: {
+                            Text(L("已读", "Ack"))
+                                .font(.system(size: 9.5, weight: .medium))
+                                .padding(.horizontal, 7).padding(.vertical, 3.5)
+                                .background(Capsule().fill(palette.ink(0.07)))
+                                .foregroundStyle(palette.ink(0.72))
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Button { onDismissLocalIssue(issue) } label: {
+                            Text(L("已知晓", "Dismiss"))
+                                .font(.system(size: 9.5, weight: .medium))
+                                .padding(.horizontal, 7).padding(.vertical, 3.5)
+                                .background(Capsule().fill(palette.ink(0.07)))
+                                .foregroundStyle(palette.ink(0.72))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                if let pending = issue.orcaPendingItem, let msgId = pending.messageId, replyingMessageId == msgId {
+                    HStack(spacing: 5) {
+                        TextField(L("输入回复并回车…", "Type reply & Enter…"), text: $replyText)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 10.5))
+                            .onSubmit { submitReply(msgId: msgId, environment: pending.environment) }
+                        Button(L("发送", "Send")) { submitReply(msgId: msgId, environment: pending.environment) }
+                            .font(.system(size: 10, weight: .semibold))
+                            .buttonStyle(.plain)
+                    }
+                    if replyErrorMessageId == msgId {
+                        Text(L("发送失败", "Send failed"))
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(palette.red)
+                    }
+                }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 8)
+        }
+        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(palette.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(isCrit ? accent.opacity(0.28) : palette.cardStroke, lineWidth: 0.75)
+        )
     }
 
     private func botSourceTint(_ info: BotAlertInfo?) -> Color {
@@ -3543,7 +4253,7 @@ private struct NotchPillContainerView: View {
         .help((info.map { "\($0.sourceLabel) · " } ?? "") + item.title + (item.preview.isEmpty ? "" : "\n" + item.preview))
     }
 
-    // Core projects: one card per project (fuses MainlineMonitor .agy_ops anchors + OrcaMonitor tasks / agent reports), at most 4.
+    // Core projects: one card per project (fuses MainlineMonitor .agy_ops anchors + OrcaMonitor tasks / agent reports).
     private struct ProjectCard: Identifiable {
         var id: String
         var name: String
@@ -3556,13 +4266,9 @@ private struct NotchPillContainerView: View {
         var focus: MonitoredTask?
     }
 
-    private func normalizedProjectKey(_ raw: String) -> String {
-        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower == "dse-rsi" || lower == "dse" || lower == "dsersi" || lower == "dseharness" { return "dse-rsi" }
-        if lower == "splicekv" || lower == "splice" { return "splicekv" }
-        if lower == "diagrtl" || lower == "diag" { return "diagrtl" }
-        if lower == "vibedeck" || lower == "vibe" { return "vibedeck" }
-        return lower
+    private func isGenericPhaseText(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty || t == "运行中" || t == "Working" || t == "WSL Orca 运行中" || t == "WSL Orca active"
     }
 
     private func projectCards() -> [ProjectCard] {
@@ -3573,21 +4279,25 @@ private struct NotchPillContainerView: View {
         var groups: [String: [MonitoredTask]] = [:]
         for t in live + recent {
             let rawName = t.project.trimmingCharacters(in: .whitespaces).isEmpty ? L("其他", "Other") : t.project
-            let key = normalizedProjectKey(rawName)
+            let key = OrcaMonitor.canonicalProjectKey(rawName)
+            let cname = OrcaMonitor.canonicalProjectName(rawName)
             if groups[key] == nil {
                 order.append(key)
-                displayName[key] = rawName
+                displayName[key] = cname.isEmpty ? rawName : cname
             }
             groups[key, default: []].append(t)
         }
         var mbByKey: [String: MBProject] = [:]
-        for p in MainlineMonitor.shared.root?.projects ?? [] {
-            let key = normalizedProjectKey(p.name)
+        for p in (state.mainline?.projects ?? MainlineMonitor.shared.root?.projects ?? []) {
+            let key = OrcaMonitor.canonicalProjectKey(p.name)
+            let cname = OrcaMonitor.canonicalProjectName(p.name)
             mbByKey[key] = p
             if groups[key] == nil && p.hasActivity {
                 order.append(key)
-                displayName[key] = p.name
+                displayName[key] = cname.isEmpty ? p.name : cname
                 groups[key] = []
+            } else if !cname.isEmpty {
+                displayName[key] = cname
             }
         }
         let liveIDs = Set(live.map(\.id))
@@ -3595,7 +4305,7 @@ private struct NotchPillContainerView: View {
             let ts = groups[key] ?? []
             let mb = mbByKey[key]
             if ts.isEmpty && mb == nil { return nil }
-            let name = mb?.name ?? displayName[key] ?? key
+            let name = mb.map { OrcaMonitor.canonicalProjectName($0.name) } ?? displayName[key] ?? key
             let current = ts.filter { liveIDs.contains($0.id) }
             let blocked = ts.first { $0.status == .blocked || ($0.status == .failed && liveIDs.contains($0.id)) }
             let running = current.filter { $0.status == .running }
@@ -3606,22 +4316,39 @@ private struct NotchPillContainerView: View {
                 return current.first?.status ?? ts.first?.status ?? .waiting
             }()
             let reportLead = current.first { $0.source == .agentReport }
-            let lead = reportLead ?? running.max { ($0.lastActivityAt ?? 0) < ($1.lastActivityAt ?? 0) } ?? current.first ?? ts.first
-            let reportSummary = reportLead.map { ($0.phaseText.isEmpty ? $0.title : $0.phaseText).replacingOccurrences(of: "\n", with: " ") }
-            let mbNow = mb?.shell?.board?.now?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let fallbackSummary = lead.map { ($0.phaseText.isEmpty ? $0.title : $0.phaseText).replacingOccurrences(of: "\n", with: " ") } ?? ""
-            let action = (reportSummary?.isEmpty == false ? reportSummary! : ((mbNow?.isEmpty == false ? mbNow! : fallbackSummary)))
-            let blockerText = blocked.map { ($0.phaseText.isEmpty ? $0.title : $0.phaseText).replacingOccurrences(of: "\n", with: " ") }
-                ?? mb?.shell?.board?.blocker
+            let informativeLead = running.first(where: { !isGenericPhaseText($0.phaseText) })
+                ?? running.max { ($0.lastActivityAt ?? 0) < ($1.lastActivityAt ?? 0) }
+                ?? current.first
+                ?? ts.first
+            let lead = reportLead ?? informativeLead
+            let reportSummary = reportLead.map { NotchPlainText.sanitize($0.phaseText.isEmpty ? $0.title : $0.phaseText, maxLen: 220) }
+            let mbNow = mb?.shell?.board?.now.map { NotchPlainText.sanitize($0, maxLen: 220) }
+            let rawFallback = informativeLead.map {
+                let txt = isGenericPhaseText($0.phaseText) ? "" : $0.phaseText
+                return NotchPlainText.sanitize(txt, maxLen: 220)
+            } ?? ""
             let macCount = max(running.filter { $0.host == .mac }.count, mb?.laneList.filter { $0.status == "running" && $0.host == "mac" }.count ?? 0)
             let wslCount = max(running.filter { $0.host != .mac }.count, mb?.laneList.filter { $0.status == "running" && $0.host == "wsl" }.count ?? 0)
+            let action: String = {
+                if let r = reportSummary, !r.isEmpty { return r }
+                if let n = mbNow, !n.isEmpty { return n }
+                if !rawFallback.isEmpty { return rawFallback }
+                let totalActive = macCount + wslCount
+                if totalActive > 0 {
+                    return L("正在推进（Mac \(macCount) 项" + (wslCount > 0 ? " · WSL \(wslCount) 项" : "") + "）",
+                             "Active (Mac \(macCount)" + (wslCount > 0 ? " · WSL \(wslCount)" : "") + ")")
+                }
+                return L("等待下一轮", "Waiting for next round")
+            }()
+            let rawBlocker = blocked.map { NotchPlainText.sanitize($0.phaseText.isEmpty ? $0.title : $0.phaseText, maxLen: 260) }
+                ?? mb?.shell?.board?.blocker.map { NotchPlainText.sanitize($0, maxLen: 260) }
             let lastAt = [ts.compactMap(\.lastActivityAt).max(), mb?.shell?.board?.progressAt].compactMap { $0 }.max()
             return ProjectCard(
                 id: key,
-                name: name,
+                name: name.isEmpty ? (displayName[key] ?? key) : name,
                 status: status,
                 action: action,
-                blocker: blockerText?.isEmpty == true ? nil : blockerText,
+                blocker: rawBlocker?.isEmpty == true ? nil : rawBlocker,
                 mac: macCount,
                 wsl: wslCount,
                 lastAt: lastAt,
@@ -3642,7 +4369,7 @@ private struct NotchPillContainerView: View {
             if $0.mac + $0.wsl != $1.mac + $1.wsl { return $0.mac + $0.wsl > $1.mac + $1.wsl }
             return ($0.lastAt ?? 0) > ($1.lastAt ?? 0)
         }
-        return Array(cards.prefix(4))
+        return Array(cards.prefix(6))
     }
 
     private func projectStatusText(_ s: TaskStatus) -> (String, Color) {
@@ -3657,9 +4384,10 @@ private struct NotchPillContainerView: View {
 
     private func projectCardRow(_ c: ProjectCard, now: TimeInterval) -> some View {
         let (label, tint) = projectStatusText(c.status)
+        let isRealBlocker = (c.status == .blocked || c.status == .failed)
         return HStack(alignment: .top, spacing: 8) {
             Circle().fill(tint).frame(width: 7, height: 7).padding(.top, 4.5)
-            VStack(alignment: .leading, spacing: 2.5) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
                     Text(c.name)
                         .font(.system(size: 11.5, weight: .semibold))
@@ -3687,247 +4415,145 @@ private struct NotchPillContainerView: View {
                         .font(.system(size: 9, design: .monospaced))
                         .foregroundStyle(palette.ink(0.42))
                 }
-                Text(c.action.isEmpty ? L("暂无动作描述", "No current action") : c.action)
+                Text(c.action)
                     .font(.system(size: 10.5))
-                    .foregroundStyle(palette.ink(0.64))
-                    .lineLimit(1)
+                    .foregroundStyle(palette.ink(0.70))
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
                 if let b = c.blocker, !b.isEmpty {
-                    HStack(spacing: 4) {
-                        Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 8.5, weight: .bold))
-                        Text(b).lineLimit(1)
+                    HStack(alignment: .top, spacing: 4) {
+                        if isRealBlocker {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .padding(.top, 2)
+                        }
+                        Text(isRealBlocker ? b : L("当前瓶颈：", "Bottleneck: ") + b)
+                            .lineLimit(nil)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(palette.red)
+                    .font(.system(size: 10, weight: isRealBlocker ? .medium : .regular))
+                    .foregroundStyle(isRealBlocker ? palette.red : palette.ink(0.58))
                 }
             }
         }
         .padding(.horizontal, 9).padding(.vertical, 7)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.card))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(palette.cardStroke, lineWidth: 0.75))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(isRealBlocker ? palette.red.opacity(0.28) : palette.cardStroke, lineWidth: 0.75))
         .contentShape(Rectangle())
         .onTapGesture {
             if let t = c.focus {
                 OrcaMonitor.shared.focusTask(t)
                 onFocusDone()
             } else {
-                withAnimation(.easeInOut(duration: 0.16)) { state.activeTab = .tasks }
+                withAnimation(.easeInOut(duration: 0.16)) { state.activeTab = .projects }
             }
         }
     }
 
-    private var projectsColumn: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Text(L("核心项目", "Projects"))
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(palette.ink(0.9))
-                Text(L("运行 \(state.orca.activeTaskCount)", "\(state.orca.activeTaskCount) running"))
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(state.orca.activeTaskCount > 0 ? palette.green : palette.ink(0.5))
-                if state.orca.blockedTaskCount > 0 {
-                    Text(L("卡点 \(state.orca.blockedTaskCount)", "\(state.orca.blockedTaskCount) blocked"))
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(palette.red)
-                }
-                if !state.orca.orcaUrgentPending.isEmpty {
-                    Text(L("待确认 \(state.orca.orcaUrgentPending.count)", "\(state.orca.orcaUrgentPending.count) to confirm"))
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(palette.orange)
-                }
-                Spacer()
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) { state.activeTab = .tasks }
-                } label: {
-                    Text(L("观测台 →", "Console →"))
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(palette.ink(0.6))
-                }
-                .buttonStyle(.plain)
-                Button { OrcaMonitor.shared.refreshNow(includeRemote: true) } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(palette.ink(0.5))
-                }
-                .buttonStyle(.plain)
-                .help(L("立即刷新 Mac + WSL 任务状态", "Refresh Mac + WSL tasks"))
-            }
+    // MARK: Tab 2 — Projects (Merged Cards + Collapsible Observability Console)
 
+    @ViewBuilder
+    private var projectsTab: some View {
+        if isStaticPreview {
+            projectsTabContent(now: Date().timeIntervalSince1970)
+        } else {
             TimelineView(liveTicker) { ctx in
-                let now = ctx.date.timeIntervalSince1970
-                let cards = projectCards()
-                ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        if !state.orca.anyReachable && cards.isEmpty {
-                            Text(L("Orca 与远端探针均离线", "Orca and remote probes offline"))
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(palette.orange)
-                                .padding(.vertical, 6)
-                        } else if cards.isEmpty && state.orca.pending.isEmpty {
-                            Text(L("全部任务已处理，暂无运行中或待确认项", "All clear — nothing pending or running"))
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(palette.ink(0.5))
-                                .padding(.vertical, 6)
-                        }
-                        ForEach(cards) { card in
-                            projectCardRow(card, now: now)
-                        }
-                        // Zone ③: Unread / completed items with one-click Dismiss All
-                        let others = state.orca.unreadPending
-                        if !others.isEmpty {
-                            HStack(spacing: 6) {
-                                Text(L("未读完成 \(others.count)", "Unread \(others.count)"))
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(palette.ink(0.55))
-                                Spacer()
-                                Button {
-                                    OrcaMonitor.shared.dismissAllUnread()
-                                } label: {
-                                    Text(L("全部已读", "Dismiss all"))
-                                        .font(.system(size: 9.5, weight: .medium))
-                                        .foregroundStyle(palette.ink(0.62))
-                                        .padding(.horizontal, 6).padding(.vertical, 1.5)
-                                        .background(Capsule().fill(palette.ink(0.07)))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .padding(.top, 2)
-                            ForEach(others.prefix(4)) { item in
-                                if item.kind == .botAlert {
-                                    botAlertRow(item)
-                                } else {
-                                    pendingRow(item)
-                                }
-                            }
-                        }
-                    }
-                }
+                projectsTabContent(now: ctx.date.timeIntervalSince1970)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    // Slim quota column: 7d first, red/green at a glance, Mac/WSL vitals at the bottom.
-    private var quotaColumn: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(L("额度", "Quota"))
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(palette.ink(0.9))
-                Text(L("7d 剩余", "7d left"))
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(palette.ink(0.45))
-                Spacer()
-                let pct = state.quota.overallRemainingPct
-                Text(pct.map { "\($0)%" } ?? "—")
-                    .font(.system(size: 15, weight: .bold, design: .rounded))
-                    .foregroundStyle(palette.quota(pct))
+    @ViewBuilder
+    private func projectsTabContent(now: TimeInterval) -> some View {
+        let cards = projectCards()
+        if isStaticPreview {
+            VStack(alignment: .leading, spacing: 7) {
+                projectsListBody(cards: Array(cards.prefix(4)), now: now)
             }
-            HStack(spacing: 5) {
-                Text(state.quota.todayTokensText)
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(palette.ink(0.75))
-                if !state.quota.todayCostText.isEmpty {
-                    Text(state.quota.todayCostText)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(palette.ink(0.5))
-                }
-                Spacer(minLength: 0)
-            }
-            .lineLimit(1)
-
-            ScrollView(.vertical, showsIndicators: false) {
-                LazyVStack(alignment: .leading, spacing: 6) {
-                    ForEach(state.quota.pools) { pool in
-                        compactPoolBar(pool)
-                    }
-                    if state.quota.pools.isEmpty {
-                        Text(L("暂无订阅额度读数", "No monitored quota readings"))
-                            .font(.system(size: 10))
-                            .foregroundStyle(palette.ink(0.45))
-                    }
-                }
-            }
-
-            Spacer(minLength: 0)
-
-            VStack(alignment: .leading, spacing: 2.5) {
-                NotchVitalsFooter(store: vitals, palette: palette)
-                if let wsl = state.orca.wslSummary {
-                    if wsl.reachable {
-                        HStack(spacing: 5) {
-                            Text("WSL").foregroundStyle(palette.cyan)
-                            if let mf = wsl.memFreeGB {
-                                Text(L("余\(String(format: "%.1fG", mf))", "\(String(format: "%.1fG", mf))"))
-                            }
-                            if let df = wsl.scratchDiskFreeGB ?? wsl.rootDiskFreeGB {
-                                Text("·").foregroundStyle(palette.ink(0.3))
-                                Text(L("盘\(String(format: "%.0fG", df))", "\(String(format: "%.0fG", df))"))
-                            }
-                            if let ld = wsl.load1m {
-                                Text("·").foregroundStyle(palette.ink(0.3))
-                                Text(String(format: "L%.1f", ld))
-                            }
-                        }
-                        .help(wslSummaryTooltip(wsl))
-                    } else {
-                        HStack(spacing: 4) {
-                            Text("WSL").foregroundStyle(palette.orange)
-                            Text(wsl.error ?? L("离线", "Offline")).foregroundStyle(palette.orange.opacity(0.85))
-                        }
-                        .help(wsl.error ?? L("WSL 连接失败", "WSL unreachable"))
-                    }
-                }
-            }
-            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-            .foregroundStyle(palette.ink(0.58))
-            .lineLimit(1)
-        }
-        .frame(width: 214, alignment: .topLeading)
-        .frame(maxHeight: .infinity)
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.card))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(palette.cardStroke, lineWidth: 0.75))
-    }
-
-    // MARK: Tab 2 — Tasks Observability Console
-
-    /// Mainline board first (project -> lanes -> lane detail); collector health, process counts and the raw task list
-    /// are kept in a collapsed "details" section.
-    private var tasksTab: some View {
-        ScrollView(.vertical, showsIndicators: true) {
-            VStack(alignment: .leading, spacing: 8) {
-                MainlineBoardView()
-                    .padding(6)
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.card))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(palette.cardStroke, lineWidth: 0.75))
+            .padding(.vertical, 2)
+            .frame(maxWidth: .infinity, maxHeight: 374, alignment: .topLeading)
+            .clipped()
+        } else {
+            ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 8) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.15)) { showTaskDetails.toggle() }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: showTaskDetails ? "chevron.down" : "chevron.right")
-                        Text(L("详情：数据来源、进程数和逐条任务", "Details: data sources, process counts and raw task list"))
-                        Spacer()
-                    }
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(palette.ink(0.78))
-                    .contentShape(Rectangle())
+                    projectsListBody(cards: cards, now: now)
                 }
-                .buttonStyle(.plain)
-                if showTaskDetails {
-                    collectorHealthStrip
-                    collectorAlertBanner
-                    taskFilterBar
-                    taskDetailList
-                }
-                }
-                .padding(8)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.card))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(palette.cardStroke, lineWidth: 0.75))
+                .padding(.vertical, 2)
             }
-            .padding(8)
         }
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.isLight ? Color.clear : Color(red: 0.07, green: 0.075, blue: 0.09)))
+    }
+
+    @ViewBuilder
+    private func projectsListBody(cards: [ProjectCard], now: TimeInterval) -> some View {
+        HStack(spacing: 6) {
+            Text(L("项目进展", "Project Status"))
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(palette.ink(0.9))
+            Text(L("运行 \(state.orca.activeTaskCount) 项", "\(state.orca.activeTaskCount) running"))
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(state.orca.activeTaskCount > 0 ? palette.green : palette.ink(0.5))
+            if state.orca.blockedTaskCount > 0 {
+                Text(L("卡住 \(state.orca.blockedTaskCount)", "\(state.orca.blockedTaskCount) blocked"))
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(palette.red)
+            }
+            Spacer()
+            Button { OrcaMonitor.shared.refreshNow(includeRemote: true) } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "arrow.clockwise")
+                    Text(L("刷新", "Refresh"))
+                }
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(palette.ink(0.65))
+                .padding(.horizontal, 7).padding(.vertical, 3)
+                .background(Capsule().fill(palette.ink(0.07)))
+            }
+            .buttonStyle(.plain)
+        }
+
+        if !state.orca.anyReachable && cards.isEmpty {
+            Text(L("Orca 与远端探针均离线", "Orca and remote probes offline"))
+                .font(.system(size: 10.5))
+                .foregroundStyle(palette.orange)
+                .padding(.vertical, 6)
+        } else if cards.isEmpty {
+            Text(L("暂无运行中或待确认项目", "No active projects right now"))
+                .font(.system(size: 10.5))
+                .foregroundStyle(palette.ink(0.5))
+                .padding(.vertical, 6)
+        } else {
+            ForEach(cards) { card in
+                projectCardRow(card, now: now)
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) { showTaskDetails.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: showTaskDetails ? "chevron.down" : "chevron.right")
+                    Text(L("任务观测台（车道详情与原始日志）", "Task Console (lanes & raw logs)"))
+                    Spacer()
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(palette.ink(0.78))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if showTaskDetails {
+                MainlineBoardView()
+                    .padding(4)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.ink(0.03)))
+                collectorHealthStrip
+                collectorAlertBanner
+                taskFilterBar
+                taskDetailList
+            }
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.card))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(palette.cardStroke, lineWidth: 0.75))
     }
 
     private var taskDetailList: some View {
@@ -4544,7 +5170,7 @@ private struct NotchPillContainerView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 5) {
                                     Circle().fill(pool.tint).frame(width: 5.5, height: 5.5)
-                                    Text(pool.fullName)
+                                    Text(NotchPlainText.poolDisplayName(pool))
                                         .font(.system(size: 10.5, weight: .semibold))
                                         .lineLimit(1)
                                     Spacer(minLength: 2)
@@ -4607,6 +5233,42 @@ private struct NotchPillContainerView: View {
                         }
                     }
                 }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L("本机与远程算力状态", "Host Vitals"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(palette.ink(0.72))
+                    HStack(spacing: 12) {
+                        NotchVitalsFooter(store: vitals, palette: palette)
+                        if let wsl = state.orca.wslSummary {
+                            if wsl.reachable {
+                                HStack(spacing: 5) {
+                                    Text("WSL").foregroundStyle(palette.cyan)
+                                    if let mf = wsl.memFreeGB {
+                                        Text(L("余\(String(format: "%.1fG", mf))", "\(String(format: "%.1fG", mf))"))
+                                    }
+                                    if let df = wsl.scratchDiskFreeGB ?? wsl.rootDiskFreeGB {
+                                        Text("·").foregroundStyle(palette.ink(0.3))
+                                        Text(L("盘\(String(format: "%.0fG", df))", "\(String(format: "%.0fG", df))"))
+                                    }
+                                    if let ld = wsl.load1m {
+                                        Text("·").foregroundStyle(palette.ink(0.3))
+                                        Text(String(format: "L%.1f", ld))
+                                    }
+                                }
+                                .help(wslSummaryTooltip(wsl))
+                            } else {
+                                HStack(spacing: 4) {
+                                    Text("WSL").foregroundStyle(palette.orange)
+                                    Text(wsl.error ?? L("离线", "Offline")).foregroundStyle(palette.orange.opacity(0.85))
+                                }
+                            }
+                        }
+                    }
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(palette.ink(0.60))
+                }
+                .padding(.top, 2)
             }
         }
     }
@@ -4758,7 +5420,7 @@ private struct NotchPillContainerView: View {
                             .foregroundStyle(palette.ink(0.68))
                             .frame(width: 28, alignment: .trailing)
                     }
-                    Text(L("按住 ⌘ 拖动胶囊可自由摆放 · 左键/悬停看状态 · 右键或点「主面板」开 VibeDeck", "Hold ⌘ + drag pill to position · Left-click/hover for status · Right-click or App for VibeDeck"))
+                    Text(L("按住 ⌘ 拖动胶囊可自由摆放 · 左键/悬停看状态 · 右键或点「工具箱」开完整面板", "Hold ⌘ + drag pill to position · Left-click/hover for status · Right-click or Toolbox for full panel"))
                         .font(.system(size: 9.5))
                         .foregroundStyle(palette.ink(0.46))
                         .lineLimit(1)
@@ -5045,5 +5707,40 @@ private struct NotchPillContainerView: View {
                     .foregroundStyle(palette.ink(0.45))
             }
         }
+    }
+}
+
+extension NotchHUDController {
+    /// Headless SwiftUI preview factory for `--debug-hud --render-dir`.
+    static func makePreviewCapsuleView(state: NotchHUDState, config: NotchConfig = .shared) -> some View {
+        let len = {
+            let summary = capsuleSummary(issues: state.issues, orca: state.orca, quota: state.quota, config: config)
+            let pW = (summary.primaryText as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11, weight: .bold)]).width
+            let sW = summary.secondaryText.map { (" · " + $0 as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10.5, weight: .medium)]).width } ?? 0
+            return ceil(min(380, max(104, pW + sW + 44)))
+        }()
+        return MenuBarPillView(state: state, config: config)
+            .frame(width: len, height: 28)
+            .padding(6)
+    }
+
+    static func makePreviewHubView(state: NotchHUDState, vitals: NotchVitalsStore, config: NotchConfig = .shared) -> some View {
+        NotchPillContainerView(
+            screenID: 1,
+            state: state,
+            config: config,
+            onTapCollapsed: {},
+            onTogglePin: {},
+            onHoverChanged: { _ in },
+            onSwitchScreen: { _ in },
+            onOpenDashboard: { _ in },
+            onExecuteIssue: { _ in },
+            onDismissLocalIssue: { _ in },
+            onFocusDone: {},
+            onActionToast: { _ in },
+            vitals: vitals,
+            isStaticPreview: true
+        )
+        .frame(width: 680, height: 440)
     }
 }
