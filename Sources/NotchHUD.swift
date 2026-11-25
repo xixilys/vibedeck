@@ -718,6 +718,8 @@ struct NotchPoolQuota: Identifiable, Equatable {
     var resetText: String
     var tint: Color
     var capturedAt: TimeInterval? = nil
+    var resetAt7d: TimeInterval? = nil
+    var resetAt5h: TimeInterval? = nil
 
     var primaryRemaining: Int? { remaining7d ?? remaining5h }
 }
@@ -813,7 +815,9 @@ struct NotchQuotaSummary: Equatable {
                 remaining5h: rem5h,
                 resetText: reset,
                 tint: Brand.color(tool),
-                capturedAt: (weekQ ?? fiveQ)?.capturedAt
+                capturedAt: (weekQ ?? fiveQ)?.capturedAt,
+                resetAt7d: weekQ?.resetAt,
+                resetAt5h: fiveQ?.resetAt
             ))
         }
 
@@ -843,7 +847,9 @@ struct NotchQuotaSummary: Equatable {
                 remaining5h: rem5h,
                 resetText: reset,
                 tint: Brand.color(plan.brand),
-                capturedAt: (weekQ ?? fiveQ)?.capturedAt
+                capturedAt: (weekQ ?? fiveQ)?.capturedAt,
+                resetAt7d: weekQ?.resetAt,
+                resetAt5h: fiveQ?.resetAt
             ))
         }
 
@@ -864,6 +870,7 @@ struct NotchQuotaSummary: Equatable {
                 let avg7 = r7s.isEmpty ? nil : Int(round(Double(r7s.reduce(0, +)) / Double(r7s.count)))
                 let avg5 = r5s.isEmpty ? nil : Int(round(Double(r5s.reduce(0, +)) / Double(r5s.count)))
                 let nextReset = vmClaude.compactMap { $0.sevenDay }.filter { !$0.isExpired(now: now) }.compactMap(\.resetsAt).min()
+                let nextReset5h = vmClaude.compactMap { $0.fiveHour }.filter { !$0.isExpired(now: now) }.compactMap(\.resetsAt).min()
                 let maxCaptured = vmClaude.map(\.capturedAt).filter { $0 > 0 }.max()
                 pools.append(NotchPoolQuota(
                     id: "vm2api:claude",
@@ -873,7 +880,9 @@ struct NotchQuotaSummary: Equatable {
                     remaining5h: avg5,
                     resetText: NotchPlainText.countdownChinese(to: nextReset, now: now) ?? "",
                     tint: Brand.color("Claude"),
-                    capturedAt: maxCaptured
+                    capturedAt: maxCaptured,
+                    resetAt7d: nextReset,
+                    resetAt5h: nextReset5h
                 ))
             }
         }
@@ -1738,6 +1747,7 @@ struct NotchIssue: Identifiable, Equatable {
     var botAlertItem: OrcaPendingItem? = nil
     var orcaPendingItem: OrcaPendingItem? = nil
     var options: [String] = []
+    var dismissUntil: TimeInterval? = nil
 
     private static func isInternalToolBug(kind: String, options: [String], text: String) -> Bool {
         let lowerKind = kind.lowercased()
@@ -2016,12 +2026,14 @@ struct NotchIssue: Identifiable, Equatable {
                 return nil
             }()
             guard let win = checkWindow else { continue }
+            let winResetAt: TimeInterval? = (win.idSuffix == "7d") ? (pool.resetAt7d ?? pool.resetAt5h) : (pool.resetAt5h ?? pool.resetAt7d)
+            let cycleDismissUntil = winResetAt.map { $0 + 120 }
             if win.pct == 0 {
                 let resetMsg = pool.resetText.isEmpty
                     ? L("当前已无可用额度，请先改用其他可用模型池。", "Quota exhausted; switch to another pool.")
                     : L("当前已无可用额度，预计 \(pool.resetText) 后重置。", "Exhausted; resets in \(pool.resetText).")
                 out.append(NotchIssue(
-                    id: "quota-empty:\(pool.id):\(win.idSuffix):\(pool.resetText)",
+                    id: "quota-empty:\(pool.id):\(win.idSuffix)",
                     severity: .critical,
                     priorityRank: 2,
                     categoryLabel: L("额度用完", "Exhausted"),
@@ -2032,14 +2044,15 @@ struct NotchIssue: Identifiable, Equatable {
                     sinceAt: pool.capturedAt,
                     timeNote: pool.resetText.isEmpty ? nil : L("\(pool.resetText) 后重置", "Resets in \(pool.resetText)"),
                     actionLabel: L("查看额度", "View Quotas"),
-                    action: .openTab(.quotas)
+                    action: .openTab(.quotas),
+                    dismissUntil: cycleDismissUntil
                 ))
             } else if win.pct <= 15 {
                 let resetMsg = pool.resetText.isEmpty
                     ? L("余量偏低，建议留意切换模型池。", "Low remaining quota; consider switching pools.")
                     : L("余量偏低，预计 \(pool.resetText) 后重置。", "Low remaining quota; resets in \(pool.resetText).")
                 out.append(NotchIssue(
-                    id: "quota-low:\(pool.id):\(win.idSuffix):\(pool.resetText)",
+                    id: "quota-low:\(pool.id):\(win.idSuffix)",
                     severity: .warning,
                     priorityRank: 3,
                     categoryLabel: L("额度紧张", "Low Quota"),
@@ -2050,7 +2063,8 @@ struct NotchIssue: Identifiable, Equatable {
                     sinceAt: pool.capturedAt,
                     timeNote: pool.resetText.isEmpty ? nil : L("\(pool.resetText) 后重置", "Resets in \(pool.resetText)"),
                     actionLabel: L("查看额度", "View Quotas"),
-                    action: .openTab(.quotas)
+                    action: .openTab(.quotas),
+                    dismissUntil: cycleDismissUntil
                 ))
             }
         }
@@ -2133,8 +2147,9 @@ struct NotchIssue: Identifiable, Equatable {
             let isAlert = health.status == .alert
             let headline = isAlert ? L("模型检查发现异常", "Model check alert") : L("模型检查有提醒", "Model checks need attention")
             let titleText = NotchPlainText.sanitize(health.headline, maxLen: 140)
+            let stableFindingTs = Int(health.findings.map(\.timestamp).max() ?? 0)
             out.append(NotchIssue(
-                id: "health:\(health.status.rawValue):\(Int(latestTs ?? 0))",
+                id: "health:\(health.status.rawValue):\(stableFindingTs)",
                 severity: .warning,
                 priorityRank: 4,
                 categoryLabel: isAlert ? L("模型异常", "Model Alert") : L("模型提醒", "Model Check"),
@@ -2352,7 +2367,10 @@ final class NotchHUDController: NSObject {
     private var openDashboardAction: ((String?) -> Void)?
     private var onQuitAction: (() -> Void)?
     private var onCleanOrphansAction: (() -> Void)?
+    static let dismissedIssuesDefaultsKey = "vg.notch.dismissedIssues.v1"
+
     private var onRefreshHealthAction: ((@escaping (NerfReport) -> Void) -> Void)?
+    private var dismissedIssueExpiries: [String: TimeInterval] = [:]
     private var started = false
 
     private override init() { super.init() }
@@ -2492,6 +2510,10 @@ final class NotchHUDController: NSObject {
         ) { [weak self] _ in
             self?.reconcileAllPanels()
         }
+
+        let startNow = Date().timeIntervalSince1970
+        dismissedIssueExpiries = Self.loadDismissedExpiries(now: startNow)
+        state.dismissedIssueIDs = Self.activeDismissedIDs(from: dismissedIssueExpiries, now: startNow)
 
         syncActiveScreenTimer()
         registerHotkeys()
@@ -2657,15 +2679,56 @@ final class NotchHUDController: NSObject {
         }
     }
 
+    static func dismissExpiry(for issue: NotchIssue, now: TimeInterval) -> TimeInterval {
+        if let until = issue.dismissUntil, until > now {
+            return until
+        }
+        if issue.id.hasPrefix("quota-empty:") || issue.id.hasPrefix("quota-low:") {
+            return now + (issue.id.hasSuffix(":5h") ? 5 * 3600 : 24 * 3600)
+        }
+        return now + 24 * 3600
+    }
+
+    static func activeDismissedIDs(from expiries: [String: TimeInterval], now: TimeInterval) -> Set<String> {
+        Set(expiries.filter { $0.value > now }.keys)
+    }
+
+    static func loadDismissedExpiries(defaults: UserDefaults = .standard, now: TimeInterval = Date().timeIntervalSince1970) -> [String: TimeInterval] {
+        guard let raw = defaults.dictionary(forKey: dismissedIssuesDefaultsKey) else { return [:] }
+        var out: [String: TimeInterval] = [:]
+        for (k, v) in raw {
+            let ts: TimeInterval? = (v as? NSNumber)?.doubleValue ?? (v as? Double)
+            if let ts, ts.isFinite, ts > now {
+                out[k] = ts
+            }
+        }
+        return out
+    }
+
+    static func saveDismissedExpiries(_ expiries: [String: TimeInterval], defaults: UserDefaults = .standard, now: TimeInterval = Date().timeIntervalSince1970) {
+        let pruned = expiries.filter { $0.value.isFinite && $0.value > now }
+        if pruned.isEmpty {
+            defaults.removeObject(forKey: dismissedIssuesDefaultsKey)
+        } else {
+            defaults.set(pruned, forKey: dismissedIssuesDefaultsKey)
+        }
+    }
+
     func dismissLocalIssue(_ issue: NotchIssue) {
-        state.dismissedIssueIDs.insert(issue.id)
-        rebuildIssues()
+        let now = Date().timeIntervalSince1970
+        dismissedIssueExpiries[issue.id] = Self.dismissExpiry(for: issue, now: now)
+        Self.saveDismissedExpiries(dismissedIssueExpiries, now: now)
+        state.dismissedIssueIDs = Self.activeDismissedIDs(from: dismissedIssueExpiries, now: now)
+        rebuildIssues(now: now)
         reconcileAllPanels()
     }
 
     func restoreDismissedIssue(_ issue: NotchIssue) {
-        state.dismissedIssueIDs.remove(issue.id)
-        rebuildIssues()
+        let now = Date().timeIntervalSince1970
+        dismissedIssueExpiries.removeValue(forKey: issue.id)
+        Self.saveDismissedExpiries(dismissedIssueExpiries, now: now)
+        state.dismissedIssueIDs = Self.activeDismissedIDs(from: dismissedIssueExpiries, now: now)
+        rebuildIssues(now: now)
         reconcileAllPanels()
     }
 
@@ -3144,6 +3207,17 @@ final class NotchHUDController: NSObject {
     }
 
     func rebuildIssues(now: TimeInterval = Date().timeIntervalSince1970) {
+        if !dismissedIssueExpiries.isEmpty {
+            let active = dismissedIssueExpiries.filter { $0.value > now }
+            if active.count != dismissedIssueExpiries.count {
+                dismissedIssueExpiries = active
+                Self.saveDismissedExpiries(active, now: now)
+            }
+            let activeIDs = Set(active.keys)
+            if state.dismissedIssueIDs != activeIDs {
+                state.dismissedIssueIDs = activeIDs
+            }
+        }
         let paused = NotchHoldReader.load()
         if state.pausedProjects != paused {
             state.pausedProjects = paused

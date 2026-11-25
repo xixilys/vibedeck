@@ -3154,11 +3154,11 @@ if CommandLine.arguments.contains("--selftest") {
 
         let groupedPaused = NotchIssue.collectGrouped(
             orca: snap, quota: quota, mainline: mbRoot, health: nerf, unconfirmedLogins: logins,
-            pausedProjects: pausedMap, dismissedIDs: ["quota-empty:plan:Antigravity:3p:7d:2d"], now: nowTS
+            pausedProjects: pausedMap, dismissedIDs: ["quota-empty:plan:Antigravity:3p:7d"], now: nowTS
         )
         precondition(!groupedPaused.active.contains { $0.projectOrSource == "DiagRTL" }, "paused DiagRTL must not rank in active issues")
         precondition(groupedPaused.paused.contains { $0.projectOrSource == "DiagRTL" }, "paused DiagRTL goes to paused list")
-        precondition(groupedPaused.acknowledged.contains { $0.id == "quota-empty:plan:Antigravity:3p:7d:2d" }, "dismissed issue moves to acknowledged list")
+        precondition(groupedPaused.acknowledged.contains { $0.id == "quota-empty:plan:Antigravity:3p:7d" }, "dismissed issue moves to acknowledged list")
 
         let capAck = NotchHUDController.capsuleSummary(
             issues: [], acknowledgedCount: groupedPaused.acknowledged.count, hasInitialScan: true, orca: snap, quota: quota, config: NotchConfig.shared
@@ -3558,6 +3558,56 @@ if CommandLine.arguments.contains("--selftest") {
         }
         NotchConfig.shared.fontScale = 1.45
         precondition(abs(UITheme.fontScale - 1.45) < 0.001, "NotchConfig.fontScale must sync to UITheme.fontScale")
+
+        // 5g) Quota issue dismissal stability across countdown ticks and UserDefaults persistence until reset
+        let resetAt = nowTS + 24_300
+        let poolTick1 = NotchPoolQuota(
+            id: "plan:Antigravity:3p", shortName: "Agy·3P", fullName: "Antigravity 三方",
+            remaining7d: 0, remaining5h: 100, resetText: "6 小时 45 分钟", tint: .red,
+            capturedAt: nowTS, resetAt7d: resetAt, resetAt5h: nowTS + 18_000
+        )
+        let poolTick2 = NotchPoolQuota(
+            id: "plan:Antigravity:3p", shortName: "Agy·3P", fullName: "Antigravity 三方",
+            remaining7d: 0, remaining5h: 100, resetText: "6 小时 44 分钟", tint: .red,
+            capturedAt: nowTS + 60, resetAt7d: resetAt, resetAt5h: nowTS + 18_000
+        )
+        let poolTick3 = NotchPoolQuota(
+            id: "plan:Antigravity:3p", shortName: "Agy·3P", fullName: "Antigravity 三方",
+            remaining7d: 0, remaining5h: 100, resetText: "5 小时 45 分钟", tint: .red,
+            capturedAt: nowTS + 3_600, resetAt7d: resetAt, resetAt5h: nowTS + 18_000
+        )
+        let qSum1 = NotchQuotaSummary(overallRemainingPct: 50, tightestPool: poolTick1, pools: [poolTick1])
+        let qSum2 = NotchQuotaSummary(overallRemainingPct: 50, tightestPool: poolTick2, pools: [poolTick2])
+        let qSum3 = NotchQuotaSummary(overallRemainingPct: 50, tightestPool: poolTick3, pools: [poolTick3])
+        let qGrp1 = NotchIssue.collectGrouped(orca: OrcaSnapshot(), quota: qSum1, mainline: nil, health: NerfReport(), unconfirmedLogins: [], now: nowTS)
+        let qGrp2NoAck = NotchIssue.collectGrouped(orca: OrcaSnapshot(), quota: qSum2, mainline: nil, health: NerfReport(), unconfirmedLogins: [], now: nowTS + 60)
+        let qGrp3NoAck = NotchIssue.collectGrouped(orca: OrcaSnapshot(), quota: qSum3, mainline: nil, health: NerfReport(), unconfirmedLogins: [], now: nowTS + 3_600)
+        precondition(qGrp1.problems.count == 1 && qGrp2NoAck.problems.count == 1 && qGrp3NoAck.problems.count == 1)
+        let qIssue1 = qGrp1.problems[0]
+        precondition(qIssue1.id == "quota-empty:plan:Antigravity:3p:7d")
+        precondition(qGrp2NoAck.problems[0].id == qIssue1.id && qGrp3NoAck.problems[0].id == qIssue1.id, "countdown change must not change quota issue id")
+        precondition(qIssue1.dismissUntil == resetAt + 120)
+
+        let qExpiries = [qIssue1.id: NotchHUDController.dismissExpiry(for: qIssue1, now: nowTS)]
+        let ackAt60 = NotchHUDController.activeDismissedIDs(from: qExpiries, now: nowTS + 60)
+        let qGrp2Ack = NotchIssue.collectGrouped(orca: OrcaSnapshot(), quota: qSum2, mainline: nil, health: NerfReport(), unconfirmedLogins: [], dismissedIDs: ackAt60, now: nowTS + 60)
+        precondition(qGrp2Ack.problems.isEmpty && qGrp2Ack.acknowledged.map(\.id) == [qIssue1.id], "dismissed quota alert stays acknowledged when countdown ticks")
+        let ackBeforeReset = NotchHUDController.activeDismissedIDs(from: qExpiries, now: nowTS + 24_000)
+        let qGrp3Ack = NotchIssue.collectGrouped(orca: OrcaSnapshot(), quota: qSum3, mainline: nil, health: NerfReport(), unconfirmedLogins: [], dismissedIDs: ackBeforeReset, now: nowTS + 24_000)
+        precondition(qGrp3Ack.problems.isEmpty && qGrp3Ack.acknowledged.count == 1)
+        precondition(NotchHUDController.activeDismissedIDs(from: qExpiries, now: nowTS + 24_500).isEmpty, "expired dismissal clears after reset window")
+
+        let suiteName = "vibedeck.selftest.dismiss.\(UUID().uuidString)"
+        if let testDefaults = UserDefaults(suiteName: suiteName) {
+            defer { testDefaults.removePersistentDomain(forName: suiteName) }
+            NotchHUDController.saveDismissedExpiries(
+                [qIssue1.id: resetAt + 120, "stale:old": nowTS - 10],
+                defaults: testDefaults,
+                now: nowTS
+            )
+            let loaded = NotchHUDController.loadDismissedExpiries(defaults: testDefaults, now: nowTS)
+            precondition(loaded[qIssue1.id] == resetAt + 120 && loaded["stale:old"] == nil, "persisted dismissals keep active entries and prune expired ones")
+        }
     }
 
     print("新增纯函数、Tab 迁移、Agy/Orca/NotchHUD 自测通过")
