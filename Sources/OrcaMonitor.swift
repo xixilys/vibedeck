@@ -91,6 +91,9 @@ struct AgentStatusItem: Identifiable, Equatable {
     var environment: String?
     var updatedAt: TimeInterval
     var expiresAt: TimeInterval?
+    /// False when the report carried no usable `updated_at` and `updatedAt` fell back to the parse time;
+    /// such a timestamp must never count as "progress newer than an alert".
+    var updatedAtReported: Bool = true
 }
 
 /// Plain-Chinese per-project summary pushed by `vibe-report project` (`hud-projects.json`).
@@ -114,6 +117,9 @@ struct AgentProjectSummary: Identifiable, Equatable {
     var environment: String?
     var updatedAt: TimeInterval
     var expiresAt: TimeInterval?
+    /// False when the report carried no usable `updated_at` and `updatedAt` fell back to the parse time;
+    /// such a timestamp must never count as "progress newer than an alert".
+    var updatedAtReported: Bool = true
 }
 
 struct OrcaPendingItem: Identifiable, Equatable {
@@ -3184,7 +3190,8 @@ extension OrcaMonitor {
                 worktreeId: str(t, "worktree_id"),
                 environment: str(t, "environment"),
                 updatedAt: num(raw, "updated_at") ?? now,
-                expiresAt: expires
+                expiresAt: expires,
+                updatedAtReported: num(raw, "updated_at") != nil
             ))
         }
         return out.sorted { $0.updatedAt > $1.updatedAt }
@@ -3250,7 +3257,8 @@ extension OrcaMonitor {
                 worktreeId: str(t, "worktree_id"),
                 environment: str(t, "environment"),
                 updatedAt: num(raw, "updated_at") ?? now,
-                expiresAt: expires
+                expiresAt: expires,
+                updatedAtReported: num(raw, "updated_at") != nil
             ))
         }
         return out.sorted { $0.updatedAt > $1.updatedAt }

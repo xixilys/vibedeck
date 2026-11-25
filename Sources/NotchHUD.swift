@@ -1774,6 +1774,37 @@ struct NotchIssue: Identifiable, Equatable {
         )
     }
 
+    /// Project-level fold of a stale `blocked` bot alert after the project moved on to a different lane
+    /// (different `dedup_key` / `jobStem`, so the same-stem rule cannot catch it).
+    ///
+    /// Folds only when ALL hold:
+    /// - the alert has a real `created_at` (> 0);
+    /// - the project's newest `vibe-report project` summary (hud-projects.json) says `active` with an empty
+    ///   `blocker` — a `blocked` / `waiting` / `paused` / `idle` summary, or no summary at all, never folds;
+    /// - some progress evidence for the same canonical project key is STRICTLY newer than the alert:
+    ///   that summary's own reported `updated_at`, a running lane status's reported `updated_at`
+    ///   (hud-status.json), or a running task's `startedAt`.
+    /// Fallback timestamps (missing `updated_at` → parse time) are ignored, and equal timestamps keep the alert.
+    /// Owner-paused projects are handled earlier (folded under 「已暂停」) and never reach this check; decision /
+    /// options alerts are excluded by the caller.
+    static func projectProgressSupersedesBlocked(projectKey pKey: String, alertCreatedAt: TimeInterval, orca: OrcaSnapshot) -> Bool {
+        guard !pKey.isEmpty, alertCreatedAt.isFinite, alertCreatedAt > 0 else { return false }
+        let summaries = orca.agentProjects.filter { OrcaMonitor.canonicalProjectKey($0.project) == pKey }
+        guard let summary = summaries.max(by: { $0.updatedAt < $1.updatedAt }),
+              summary.statusKind.lowercased() == "active",
+              summary.status == .running,
+              summary.blocker.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        if summary.updatedAtReported && summary.updatedAt > alertCreatedAt { return true }
+        if orca.agentStatuses.contains(where: { st in
+            st.state == .running && st.updatedAtReported && st.updatedAt > alertCreatedAt
+                && OrcaMonitor.canonicalProjectKey(st.project) == pKey
+        }) { return true }
+        return orca.tasks.contains { t in
+            guard t.status == .running, let started = t.startedAt, started > alertCreatedAt else { return false }
+            return OrcaMonitor.canonicalProjectKey(t.project) == pKey
+        }
+    }
+
     static func collect(
         orca: OrcaSnapshot,
         quota: NotchQuotaSummary,
@@ -1855,6 +1886,10 @@ struct NotchIssue: Identifiable, Equatable {
                 }) {
                     continue
                 }
+            }
+            if !isDecision && info.options.isEmpty && lowerKind == "blocked"
+                && projectProgressSupersedesBlocked(projectKey: pKey, alertCreatedAt: info.createdAt, orca: orca) {
+                continue
             }
             if !pKey.isEmpty { coveredUrgentProjects.insert(pKey) }
             let combined = item.title + " " + item.preview

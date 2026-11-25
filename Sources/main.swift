@@ -3528,6 +3528,146 @@ if CommandLine.arguments.contains("--selftest") {
         let retryGrouped = NotchIssue.collectGrouped(orca: retrySnap, quota: NotchQuotaSummary(), mainline: nil, health: NerfReport(), unconfirmedLogins: [], now: nowTS)
         precondition(retryGrouped.problems.isEmpty && retryGrouped.decisions.count == 1, "live retry supersedes stale blocked alert but keeps discuss decision")
 
+        // 5e2) Project-level fold: project back to `active` with progress strictly newer than an old `blocked`
+        // alert of a DIFFERENT dedup_key / jobStem folds it; decisions, newer/equal blocks, non-active, paused and
+        // missing-timestamp cases keep it.
+        do {
+            func fAlert(_ id: String, key: String, kind: String = "blocked", at: TimeInterval, options: [String] = [], project: String = "SpliceKV") -> OrcaPendingItem {
+                let info = BotAlertInfo(
+                    dedupKey: key, source: "agy", sourceLabel: "AGY", urgent: true, badge: "卡住",
+                    createdAt: at, expiresAt: nil, stickyPillSec: 0, target: BotAlertTarget(kind: "orca_pane"),
+                    kind: kind, project: project, options: options
+                )
+                return OrcaPendingItem(id: "bot:\(id)", kind: .botAlert, title: "\(project) 旧方向卡住 \(id)", subtitle: "\(project) · AGY",
+                                       preview: "等待旧方向数据", updatedAt: at, botAlert: info)
+            }
+            func fProject(_ kind: String, at: TimeInterval, reported: Bool = true, blocker: String = "", project: String = "SpliceKV") -> AgentProjectSummary {
+                let status: TaskStatus = kind == "blocked" ? .blocked : (["waiting", "paused", "idle"].contains(kind) ? .waiting : .running)
+                return AgentProjectSummary(
+                    id: project.lowercased(), project: OrcaMonitor.canonicalProjectName(project), status: status, statusKind: kind,
+                    doing: "新方向三路并行推进", result: "", blocker: blocker, nextStep: "", source: "AGY", host: .mac,
+                    pid: nil, filePath: nil, cwd: nil, terminalHandle: nil, paneKey: nil, worktreeId: nil, environment: nil,
+                    updatedAt: at, expiresAt: nil, updatedAtReported: reported
+                )
+            }
+            func fLane(_ lane: String, state: TaskStatus = .running, at: TimeInterval, reported: Bool = true) -> AgentStatusItem {
+                AgentStatusItem(
+                    id: "splicekv:\(lane)", project: "SpliceKV", lane: lane, state: state, summary: "新 lane 推进中", progress: "",
+                    source: "AGY", model: "", host: .mac, pid: nil, filePath: nil, cwd: nil, terminalHandle: nil, paneKey: nil,
+                    worktreeId: nil, environment: nil, updatedAt: at, expiresAt: nil, updatedAtReported: reported
+                )
+            }
+            func fTask(_ title: String, started: TimeInterval?, status: TaskStatus = .running) -> MonitoredTask {
+                MonitoredTask(
+                    id: "agy-job:SpliceKV:\(title)", host: .mac, hostLabel: "Mac", source: .agyJob, status: status,
+                    project: "SpliceKV", title: title, agentOrModel: "python", phaseText: "running", logTail: "",
+                    startedAt: started, lastActivityAt: nowTS - 5, pid: nil, rssMB: nil, cwd: nil, logPath: nil,
+                    terminalHandle: nil, worktreeId: nil, paneKey: nil, environment: nil, commandPreview: nil
+                )
+            }
+            func grouped(_ pending: [OrcaPendingItem], projects: [AgentProjectSummary] = [], lanes: [AgentStatusItem] = [],
+                         tasks: [MonitoredTask] = [], paused: [String: String] = [:]) -> NotchIssueGroup {
+                var s = OrcaSnapshot(); s.reachable = true
+                s.pending = pending; s.agentProjects = projects; s.agentStatuses = lanes; s.tasks = tasks
+                return NotchIssue.collectGrouped(orca: s, quota: NotchQuotaSummary(), mainline: nil, health: NerfReport(),
+                                                 unconfirmedLogins: [], pausedProjects: paused, now: nowTS)
+            }
+            let tOld = nowTS - 7200
+            let threeOld = [
+                fAlert("o1", key: "skv-sol-pregpu-audit-r7", at: tOld),
+                fAlert("o2", key: "skv-struct-colab-run", at: tOld + 60),
+                fAlert("o3", key: "skv-liveness-old-lane", at: tOld + 120),
+            ]
+            let activeNow = fProject("active", at: nowTS - 600)
+
+            // Real-world shape: three old blocked alerts with distinct dedup_keys + project switched back to active.
+            let g1 = grouped(threeOld + [fAlert("d1", key: "skv-discuss-next", kind: "discuss", at: tOld, options: ["A", "B"])],
+                             projects: [activeNow])
+            precondition(g1.problems.isEmpty, "active project with newer progress folds stale cross-lane blocked alerts")
+            precondition(g1.decisions.map(\.id) == ["bot:d1"], "discuss decision is never folded by project progress")
+
+            // `blocked` alert that carries options is a decision and stays.
+            let g2 = grouped([fAlert("bo", key: "skv-pick-route", at: tOld, options: ["继续", "回退"])], projects: [activeNow])
+            precondition(g2.decisions.map(\.id) == ["bot:bo"], "blocked-with-options decision survives project progress")
+            let g2b = grouped([fAlert("dc", key: "skv-dec", kind: "decision", at: tOld)], projects: [activeNow])
+            precondition(g2b.decisions.map(\.id) == ["bot:dc"], "decision kind survives project progress")
+
+            // A block raised after (or at the same instant as) the latest progress is a real new block.
+            let gNewer = grouped([fAlert("nb", key: "skv-new-lane-gpu", at: nowTS - 300)], projects: [activeNow],
+                                 lanes: [fLane("clean-evict-gpu", at: nowTS - 900)], tasks: [fTask("skv-other", started: nowTS - 1000)])
+            precondition(gNewer.problems.map(\.id) == ["bot:nb"], "blocked newer than every progress signal stays")
+            let gEqual = grouped([fAlert("eq", key: "skv-eq", at: nowTS - 600)], projects: [activeNow])
+            precondition(gEqual.problems.map(\.id) == ["bot:eq"], "equal timestamps keep the blocked alert")
+            let gMixed = grouped(threeOld + [fAlert("nb", key: "skv-new-lane-gpu", at: nowTS - 300)], projects: [activeNow])
+            precondition(gMixed.problems.map(\.id) == ["bot:nb"], "old blocks fold while the fresh block stays")
+
+            // Non-active project summaries, or a reported blocker, never fold.
+            for kind in ["blocked", "waiting", "paused", "idle"] {
+                let g = grouped([threeOld[0]], projects: [fProject(kind, at: nowTS - 60)], tasks: [fTask("skv-new", started: nowTS - 60)])
+                precondition(g.problems.map(\.id) == ["bot:o1"], "\(kind) project summary must not fold the blocked alert")
+            }
+            let gBlocker = grouped([threeOld[0]], projects: [fProject("active", at: nowTS - 60, blocker: "等 GPU 队列")])
+            precondition(gBlocker.problems.map(\.id) == ["bot:o1"], "active summary that still reports a blocker keeps the alert")
+            // No project summary at all: running tasks alone do not prove the project switched back to active.
+            let gNoSummary = grouped([threeOld[0]], lanes: [fLane("new-lane", at: nowTS - 60)], tasks: [fTask("skv-new", started: nowTS - 60)])
+            precondition(gNoSummary.problems.map(\.id) == ["bot:o1"], "no project summary -> no project-level fold")
+            // Newest summary wins: an older active summary does not override a newer blocked one.
+            let gNewestWins = grouped([threeOld[0]], projects: [fProject("active", at: nowTS - 900), fProject("blocked", at: nowTS - 60)])
+            precondition(gNewestWins.problems.map(\.id) == ["bot:o1"], "newest project summary decides active-ness")
+
+            // Owner-paused project (hold.json): folded under 「已暂停」, never treated as active progress.
+            let gPaused = grouped([threeOld[0]], projects: [activeNow], paused: [OrcaMonitor.canonicalProjectKey("SpliceKV"): "主人暂停"])
+            precondition(gPaused.problems.isEmpty && gPaused.paused.map(\.id) == ["bot:o1"], "paused project keeps the alert in the paused group")
+
+            // Evidence other than the summary's own timestamp: running lane report, or a task started after the alert.
+            let staleSummary = fProject("active", at: tOld - 60)
+            precondition(grouped([threeOld[0]], projects: [staleSummary]).problems.map(\.id) == ["bot:o1"], "active summary older than the alert alone is not enough")
+            precondition(grouped([threeOld[0]], projects: [staleSummary], lanes: [fLane("clean-evict-gpu", at: nowTS - 120)]).problems.isEmpty,
+                         "running lane report newer than the alert folds it")
+            precondition(grouped([threeOld[0]], projects: [staleSummary], lanes: [fLane("hw-mmu-rtl", state: .done, at: nowTS - 120)]).problems.map(\.id) == ["bot:o1"],
+                         "a done lane is not active progress")
+            precondition(grouped([threeOld[0]], projects: [staleSummary], tasks: [fTask("skv-new-gpu", started: nowTS - 120)]).problems.isEmpty,
+                         "running task started after the alert folds it")
+            precondition(grouped([threeOld[0]], projects: [staleSummary], tasks: [fTask("skv-new-gpu", started: nil)]).problems.map(\.id) == ["bot:o1"],
+                         "task without startedAt is not evidence")
+            precondition(grouped([threeOld[0]], projects: [staleSummary], tasks: [fTask("skv-new-gpu", started: nowTS - 120, status: .blocked)]).problems.map(\.id) == ["bot:o1"],
+                         "blocked task is not active progress")
+
+            // Missing / unusable timestamps stay conservative.
+            precondition(grouped([threeOld[0]], projects: [fProject("active", at: nowTS, reported: false)]).problems.map(\.id) == ["bot:o1"],
+                         "summary without reported updated_at is not evidence")
+            precondition(grouped([threeOld[0]], projects: [staleSummary], lanes: [fLane("x", at: nowTS, reported: false)]).problems.map(\.id) == ["bot:o1"],
+                         "lane without reported updated_at is not evidence")
+            precondition(grouped([fAlert("z0", key: "skv-zero", at: 0)], projects: [activeNow]).problems.map(\.id) == ["bot:z0"],
+                         "alert with no created_at is never folded")
+            let projNoTS = try! JSONSerialization.data(withJSONObject: ["version": 1, "items": [["id": "splicekv", "project": "SpliceKV", "status": "active"]]])
+            let parsedNoTS = OrcaMonitor.parseAgentProjects(data: projNoTS, now: nowTS)
+            precondition(parsedNoTS.count == 1 && parsedNoTS[0].updatedAtReported == false && parsedNoTS[0].updatedAt == nowTS)
+            precondition(grouped([threeOld[0]], projects: parsedNoTS).problems.map(\.id) == ["bot:o1"], "parsed summary lacking updated_at never folds")
+            let projTS = try! JSONSerialization.data(withJSONObject: ["version": 1, "items": [["id": "splicekv", "project": "SpliceKV", "status": "active", "updated_at": nowTS - 60]]])
+            let parsedTS = OrcaMonitor.parseAgentProjects(data: projTS, now: nowTS)
+            precondition(parsedTS.first?.updatedAtReported == true)
+            precondition(grouped(threeOld, projects: parsedTS).problems.isEmpty, "parsed active summary with updated_at folds stale blocks")
+            let laneNoTS = try! JSONSerialization.data(withJSONObject: ["version": 1, "items": [["id": "splicekv:l", "project": "SpliceKV", "lane": "l", "state": "running"]]])
+            precondition(OrcaMonitor.parseAgentStatuses(data: laneNoTS, now: nowTS).first?.updatedAtReported == false)
+
+            // Scope: other projects' progress and non-blocked kinds are untouched; name aliases resolve like elsewhere.
+            precondition(grouped([threeOld[0]], projects: [fProject("active", at: nowTS - 60, project: "DSE-RSI")]).problems.map(\.id) == ["bot:o1"],
+                         "another project's progress never folds this project's block")
+            precondition(grouped([fAlert("er", key: "skv-err", kind: "error", at: tOld)], projects: [activeNow]).problems.map(\.id) == ["bot:er"],
+                         "error alerts are not folded by project-level progress")
+            precondition(grouped([fAlert("al", key: "skv-alias", at: tOld, project: "splicekv")], projects: [activeNow]).problems.isEmpty,
+                         "project alias normalises to the same canonical key")
+
+            // Same-jobStem rule still works on its own (no project summary needed) and alongside the new rule.
+            let sameStem = fAlert("ss", key: "skv-struct-r1-colab-run", at: tOld)
+            precondition(grouped([sameStem], tasks: [fTask("skv-struct-r1-colab-l4-resume", started: nowTS - 60)]).problems.isEmpty,
+                         "same-jobStem retry still folds without a project summary")
+            precondition(grouped([sameStem], projects: [fProject("waiting", at: nowTS - 60)],
+                                 tasks: [fTask("skv-struct-r1-colab-l4-resume", started: nowTS - 60)]).problems.isEmpty,
+                         "same-jobStem rule is independent of the project-level gate")
+        }
+
         let skvBlockIssue = NotchIssue(
             id: "test-skv-blk", severity: .critical, priorityRank: 1, isDecision: false,
             categoryLabel: "卡住", projectOrSource: "SpliceKV",
