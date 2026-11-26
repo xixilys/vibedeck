@@ -1285,6 +1285,7 @@ _DAEMON_CMD_TOKENS = (
     "daemon-entry.js", "orca-daemon-scope-watch", "dsh web", "codex app-server",
     "app-server proxy", "runner.listener", "runnerservice.js", "paseo",
     "c2c.js serve", "devspace serve", "memguard.sh", "mcp-proxy", "mcp/server.mjs",
+    "mcp-server", "hq --server-dir", "/hq-server",
     "agent-comms", "cloudflared", "sshfs", "esbuild --service", "unattended-upgrade",
     "vibedeck-collector",
 )
@@ -1351,6 +1352,10 @@ def _parse_proc_stat(stat_text, clk_tck=100, btime=None):
         return None
     try:
         ppid = int(rest[1])
+        try:
+            tty_nr = int(rest[4])
+        except (ValueError, IndexError):
+            tty_nr = 0
         utime = int(rest[11])
         stime = int(rest[12])
         starttime = int(rest[19])
@@ -1361,6 +1366,7 @@ def _parse_proc_stat(stat_text, clk_tck=100, btime=None):
     return {
         "state": rest[0],
         "ppid": ppid,
+        "tty_nr": tty_nr,
         "cpu_s": round((utime + stime) / hz, 1),
         "started_at": started_at,
     }
@@ -1455,6 +1461,16 @@ def _workspace_label(cwd):
     clean = cwd.rstrip("/")
     if not clean:
         return "/"
+    if "/arr-wt/" in clean:
+        tail = clean.split("/arr-wt/", 1)[1]
+        parts = [p for p in tail.split("/") if p]
+        if parts:
+            return parts[0]
+    if "/arr-e2e-bench/" in clean:
+        tail = clean.split("/arr-e2e-bench/", 1)[1]
+        parts = [p for p in tail.split("/") if p]
+        if parts and not parts[0].startswith("arr_home") and parts[0] not in ("three_arm_eval", "holdouts"):
+            return parts[0]
     for marker in ("/workspaces/", "/wsl-scratch/", "/projects/"):
         if marker in clean:
             tail = clean.split(marker, 1)[1]
@@ -1463,15 +1479,120 @@ def _workspace_label(cwd):
                 return parts[0] + "/" + parts[1]
             if parts:
                 return parts[0]
-    return os.path.basename(clean) or clean
+    if "/project/" in clean:
+        tail = clean.split("/project/", 1)[1]
+        parts = [p for p in tail.split("/") if p and not p.startswith(".")]
+        if parts:
+            return parts[0]
+    base = os.path.basename(clean) or clean
+    return "" if base.startswith(".") and len(base) > 1 else base
+
+def _is_interactive_agent_tui(kind, argv):
+    args = argv[1:] if len(argv) > 1 else []
+    if kind == "codex":
+        opt_with_val = frozenset((
+            "-c", "--config", "-m", "--model", "-C", "--cd", "-p", "--profile",
+            "-s", "--sandbox", "-a", "--ask-for-approval", "--add-dir",
+            "--output-schema", "--color", "-i", "--image"
+        ))
+        i = 0
+        limit = min(len(args), 32)
+        while i < limit:
+            tok = args[i]
+            low = tok.lower()
+            if low in ("-q", "--quiet", "--prompt") or low.startswith("--prompt="):
+                return False
+            if tok in opt_with_val:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            if low in ("exec", "e", "apply"):
+                return False
+            break
+        return True
+    if kind == "claude":
+        if any(a in ("-p", "--print") or a.startswith("-p=") or a.startswith("--print=") for a in args[:24]):
+            return False
+        return True
+    if kind == "agy":
+        if any(a == "--prompt-interactive" or a.startswith("--prompt-interactive=") for a in args[:24]):
+            return True
+        if any(a in ("-p", "--print") or a.startswith("-p=") or a.startswith("--print=") or a == "--output-format" or a.startswith("--output-format=") for a in args[:24]):
+            return False
+        return True
+    return False
+
+def _has_orca_context(pid, procs, proc_root="/proc"):
+    p = procs.get(pid)
+    if p:
+        cmd = p.get("cmd") or ""
+        if any(tok in cmd for tok in ("ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY", "ORCA_WORKSPACE_ID")):
+            return True
+        cur = p.get("ppid") or 0
+        depth = 0
+        while cur > 1 and cur in procs and depth < 10:
+            acmd = procs[cur].get("cmd") or ""
+            if "daemon-entry.js" in acmd or "orcad" in acmd or ".orca-remote/" in acmd:
+                return True
+            cur = procs[cur].get("ppid") or 0
+            depth += 1
+    try:
+        with open(os.path.join(proc_root, str(pid), "environ"), "rb") as fh:
+            env_bytes = fh.read(131072)
+        if b"ORCA_TERMINAL_HANDLE=" in env_bytes or b"ORCA_PANE_KEY=" in env_bytes or b"ORCA_WORKSPACE_ID=" in env_bytes:
+            return True
+    except OSError:
+        pass
+    return False
+
+def _extract_target_dir(argv):
+    flags = ("-C", "--cwd", "--repo-path", "--workdir", "--project-dir")
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        for fl in flags:
+            if tok == fl and i + 1 < len(argv):
+                cand = argv[i + 1].strip().strip('"\'')
+                if cand.startswith("/"):
+                    return cand
+            elif tok.startswith(fl + "="):
+                cand = tok.split("=", 1)[1].strip().strip('"\'')
+                if cand.startswith("/"):
+                    return cand
+        i += 1
+    return ""
+
+def _extract_script_project_dir(argv):
+    val_flags = frozenset(("-m", "-W", "-X", "-c"))
+    markers = ("/arr-wt/", "/arr-e2e-bench/", "/workspaces/", "/project/", "/projects/")
+    i = 1
+    while i < min(len(argv), 10):
+        a = argv[i]
+        if not a:
+            i += 1
+            continue
+        if a in val_flags:
+            i += 2
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        if a.startswith("/") and any(m in a for m in markers):
+            return a
+        i += 1
+    return ""
 
 def _is_wsl_daemon_cmd(cmd_lower, argv):
+    head_tokens = [a for a in (argv or [])[:10] if a and " " not in a and "\n" not in a and len(a) <= 120]
+    head_lower = " ".join(head_tokens).lower()
     for tok in _DAEMON_CMD_TOKENS:
-        if tok in cmd_lower:
+        if tok in head_lower:
             return True
     if argv:
         base0 = os.path.basename(argv[0]).lower()
-        if base0.startswith("python") and "--tasks" in argv:
+        if base0.startswith("python") and "--tasks" in argv[:6]:
             return True
         if base0 == "sshd":
             return True
@@ -1484,7 +1605,7 @@ def _classify_wsl_proc(argv, cwd):
     cmd_lower = cmd.lower()
     if _is_wsl_daemon_cmd(cmd_lower, argv):
         return None
-    for arg in argv:
+    for arg in argv[:8]:
         m = re.search(r"/agydisp/([^/]+)\.sh$", arg)
         if m:
             return {"kind": "agydisp", "agent": "agydisp", "tag": m.group(1), "script": arg}
@@ -1492,23 +1613,33 @@ def _classify_wsl_proc(argv, cwd):
     if base0 == "claude" or argv[0].endswith("/claude"):
         return {"kind": "claude", "agent": "claude"}
     if base0 == "codex" or argv[0].endswith("/codex"):
-        if "app-server" not in cmd_lower:
+        if "app-server" not in " ".join(argv[:6]).lower():
             return {"kind": "codex", "agent": "codex"}
+        return None
+    if base0 == "agy" or argv[0].endswith("/agy"):
+        if not _is_interactive_agent_tui("agy", argv):
+            return {"kind": "agy", "agent": "agy"}
         return None
     if base0 == "dsh" or argv[0].endswith("/dsh"):
         head = [x.lower() for x in argv[1:3]]
         if "web" not in head and "mcp" not in head:
             return {"kind": "dsh", "agent": "dsh"}
         return None
-    if "multipool_swarm.py" in cmd_lower:
+    if "multipool_swarm.py" in " ".join(argv[:6]).lower():
         return {"kind": "swarm", "agent": "swarm"}
     if base0 in ("pytest", "cargo") or (base0.startswith("python") and len(argv) >= 3 and argv[1] == "-m" and argv[2] == "pytest"):
-        return {"kind": "runner", "agent": "pytest" if "pytest" in cmd_lower else base0}
-    if base0 == "node" and len(argv) >= 2 and (os.path.basename(argv[1]).lower() == "dsh" or argv[1].endswith("/bin/dsh")):
-        head = [x.lower() for x in argv[2:4]]
-        if "web" not in head and "mcp" not in head:
-            return {"kind": "dsh", "agent": "dsh"}
-        return None
+        return {"kind": "runner", "agent": "pytest" if "pytest" in " ".join(argv[:4]).lower() else base0}
+    if base0 == "node" and len(argv) >= 2:
+        arg1_base = os.path.basename(argv[1]).lower()
+        if arg1_base == "dsh" or argv[1].endswith("/bin/dsh"):
+            head = [x.lower() for x in argv[2:4]]
+            if "web" not in head and "mcp" not in head:
+                return {"kind": "dsh", "agent": "dsh"}
+            return None
+        if arg1_base == "agy" or argv[1].endswith("/bin/agy"):
+            if not _is_interactive_agent_tui("agy", argv[1:]):
+                return {"kind": "agy", "agent": "agy"}
+            return None
     if base0 in ("python", "python3", "node", "cargo"):
         if any(m in cmd for m in _WORKSPACE_MARKER_TOKENS) or any(m in (cwd or "") for m in _WORKSPACE_MARKER_TOKENS):
             return {"kind": "runner", "agent": base0}
@@ -1608,6 +1739,7 @@ def _collect_wsl_proc_tasks(now, proc_root="/proc", scratch_root="/mnt/wsl/wsl-s
         procs[pid] = {
             "pid": pid,
             "ppid": pstat["ppid"],
+            "tty_nr": pstat.get("tty_nr", 0),
             "argv": argv,
             "cmd": cmd,
             "cwd": cwd,
@@ -1617,6 +1749,23 @@ def _collect_wsl_proc_tasks(now, proc_root="/proc", scratch_root="/mnt/wsl/wsl-s
             "cls": cls,
         }
         children[pstat["ppid"]].append(pid)
+
+    try:
+        with open(_LANE_CPU_CACHE, "r", encoding="utf-8") as fh:
+            _prev_cpu_doc = json.load(fh)
+        _prev_cpu_t = float(_prev_cpu_doc.get("t") or 0)
+        _prev_cpu_map = _prev_cpu_doc.get("cpu") or {}
+    except (OSError, ValueError, TypeError, AttributeError):
+        _prev_cpu_t, _prev_cpu_map = 0.0, {}
+    _prev_cpu_dt = now - _prev_cpu_t if _prev_cpu_t else 0.0
+
+    def _recent_cpu_pct(pid, p):
+        old = _prev_cpu_map.get(str(pid))
+        if old and _prev_cpu_dt > 0.5 and old[1] == p["started_at"]:
+            return max(0.0, (p["cpu_s"] - old[0]) / _prev_cpu_dt * 100.0)
+        if p["started_at"]:
+            return p["cpu_s"] / max(1.0, now - p["started_at"]) * 100.0
+        return 0.0
 
     candidates = set(pid for pid, p in procs.items() if p["cls"] is not None)
     roots = []
@@ -1633,7 +1782,7 @@ def _collect_wsl_proc_tasks(now, proc_root="/proc", scratch_root="/mnt/wsl/wsl-s
         if not has_cand_ancestor:
             roots.append(pid)
 
-    priority = {"claude": 0, "codex": 1, "swarm": 2, "dsh": 3, "agydisp": 4, "runner": 5}
+    priority = {"claude": 0, "codex": 1, "agy": 2, "swarm": 3, "dsh": 4, "agydisp": 5, "runner": 6}
     tasks = []
     active_tags = set()
 
@@ -1665,29 +1814,52 @@ def _collect_wsl_proc_tasks(now, proc_root="/proc", scratch_root="/mnt/wsl/wsl-s
         model, effort = _extract_model_and_effort(primary["argv"])
         cwd = primary["cwd"] or procs[root_pid]["cwd"]
 
-        # Deepest non-shell, non-daemon, non-trivial descendant below primary for child_step
-        child_step = ""
-        descendants = [
-            p for p in tree_pids
-            if p != primary_pid and p != root_pid
-            and os.path.basename(procs[p]["argv"][0]).lower() not in _TRIVIAL_CHILD_BASES
-            and not _is_wsl_daemon_cmd(procs[p]["cmd"].lower(), procs[p]["argv"])
-        ]
-        # Prefer actual leaf/working executables over intermediate shells or agydisp wrapper
-        non_shell_desc = [
-            p for p in descendants
-            if os.path.basename(procs[p]["argv"][0]).lower() not in _SHELL_BASES
-            and (procs[p]["cls"] or {}).get("kind") != "agydisp"
-        ]
-        step_pool = non_shell_desc if non_shell_desc else [
-            p for p in descendants if (procs[p]["cls"] or {}).get("kind") != "agydisp"
-        ]
-        if step_pool:
+        def _compute_child_step(p_id):
+            descendants = [
+                p for p in tree_pids
+                if p != p_id and p != root_pid
+                and os.path.basename(procs[p]["argv"][0]).lower() not in _TRIVIAL_CHILD_BASES
+                and not _is_wsl_daemon_cmd(procs[p]["cmd"].lower(), procs[p]["argv"])
+            ]
+            non_shell_desc = [
+                p for p in descendants
+                if os.path.basename(procs[p]["argv"][0]).lower() not in _SHELL_BASES
+                and (procs[p]["cls"] or {}).get("kind") != "agydisp"
+            ]
+            step_pool = non_shell_desc if non_shell_desc else [
+                p for p in descendants if (procs[p]["cls"] or {}).get("kind") != "agydisp"
+            ]
+            if not step_pool:
+                return ""
             step_pool.sort(key=lambda p: (depths.get(p, 0), p), reverse=True)
             ch = procs[step_pool[0]]
             ch_short = _shorten_cmd(ch["argv"], 58)
             ch_elapsed = _format_step_duration(now - ch["started_at"]) if ch["started_at"] else ""
-            child_step = ("%s (%s)" % (ch_short, ch_elapsed)) if ch_elapsed else ch_short
+            return ("%s (%s)" % (ch_short, ch_elapsed)) if ch_elapsed else ch_short
+
+        child_step = _compute_child_step(primary_pid)
+
+        # Skip interactive Orca-managed TUIs (unless a headless candidate descendant is active) and idle TTY prompts.
+        if agy_proc is None and _is_interactive_agent_tui(p_cls["kind"], primary["argv"]):
+            headless_desc = [
+                p for p in tree_pids
+                if p != primary_pid and procs[p]["cls"] is not None
+                and not _is_interactive_agent_tui(procs[p]["cls"]["kind"], procs[p]["argv"])
+            ]
+            if headless_desc:
+                headless_desc.sort(key=lambda p: (priority.get(procs[p]["cls"]["kind"], 9), depths.get(p, 9), p))
+                primary_pid = headless_desc[0]
+                primary = procs[primary_pid]
+                p_cls = primary["cls"]
+                model, effort = _extract_model_and_effort(primary["argv"])
+                cwd = primary["cwd"] or procs[root_pid]["cwd"]
+                child_step = _compute_child_step(primary_pid)
+            elif _has_orca_context(primary_pid, procs, proc_root=proc_root):
+                continue
+            elif primary.get("tty_nr", 0) != 0 and not child_step:
+                age_s = (now - started_at) if started_at is not None else 0.0
+                if age_s >= 30.0 and _recent_cpu_pct(primary_pid, primary) < 1.0:
+                    continue
 
         out_bytes = 0
         last_output_at = started_at
@@ -1733,7 +1905,16 @@ def _collect_wsl_proc_tasks(now, proc_root="/proc", scratch_root="/mnt/wsl/wsl-s
                 last_output_at = best_ts
             log_tail = _read_tail_lines(out_file) or _read_tail_lines(err_file)
 
-        project = _workspace_label(cwd) or (os.path.basename(os.path.dirname(os.path.dirname(agy_proc["cls"]["script"]))) if agy_proc else "wsl")
+        target_dir = _extract_target_dir(primary["argv"]) or (_extract_target_dir(procs[root_pid]["argv"]) if primary_pid != root_pid else "")
+        if target_dir:
+            cwd = target_dir
+        project_path = cwd
+        if not target_dir and p_cls["kind"] == "runner":
+            script_dir = _extract_script_project_dir(primary["argv"])
+            if script_dir:
+                project_path = script_dir
+
+        project = _workspace_label(project_path) or _workspace_label(cwd) or (os.path.basename(os.path.dirname(os.path.dirname(agy_proc["cls"]["script"]))) if agy_proc else "wsl")
         title = "%s · %s" % (agent_name, project)
         if p_cls["kind"] == "agydisp":
             kind = "agydisp"
@@ -1896,6 +2077,9 @@ def _group_wsl_lanes(procs, children, tasks, now, cpu_cache_path=None):
             "rss_mb": p["rss_mb"] or 0.0,
             "started_at": round(p["started_at"], 1) if p["started_at"] else None,
         })
+    for pid, p in procs.items():
+        if p.get("cls") is not None:
+            cur_cpu.setdefault(str(pid), [p["cpu_s"], p["started_at"]])
     try:
         tmp = cpu_cache_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -3506,6 +3690,72 @@ def _tasks_selftest(tmp):
         os.path.expanduser = old_expand
     lines = captured_out.getvalue().splitlines()
     assert json.loads(lines[-1])["__ok__"] is True and "__tasks__" in json.loads(lines[0])
+
+    # Regression tests: filter idle Orca-managed / idle TTY interactive TUIs, keep headless codex/agy,
+    # resolve -C / --repo-path / /arr-wt/<proj>, and ignore mcp-server children in child_step.
+    troot2 = os.path.join(tmp, "tasks-fx2")
+    proc2 = os.path.join(troot2, "proc")
+    home2 = os.path.join(troot2, "home")
+    scratch2 = os.path.join(troot2, "scratch")
+    cache2 = os.path.join(troot2, "sched-cache2.json")
+    for d in (proc2, home2, scratch2):
+        os.makedirs(d, exist_ok=True)
+    with open(os.path.join(proc2, "stat"), "w") as fh:
+        fh.write("cpu 0 0 0 0\nbtime 1795400000\n")
+    with open(os.path.join(proc2, "meminfo"), "w") as fh:
+        fh.write("MemTotal:       49152000 kB\nMemAvailable:   33554432 kB\n")
+    with open(os.path.join(proc2, "loadavg"), "w") as fh:
+        fh.write("0.50 0.40 0.30 1/500 103\n")
+
+    def mkproc2(pid, ppid, comm, argv, tty_nr=0, utime=0, stime=0, start_s=100, cwd_target=home2, env_bytes=b""):
+        pd = os.path.join(proc2, str(pid))
+        os.makedirs(pd, exist_ok=True)
+        with open(os.path.join(pd, "cmdline"), "wb") as fh:
+            fh.write(b"\0".join(a.encode("utf-8") for a in argv) + b"\0")
+        fields = ["S", str(ppid), "0", "0", str(tty_nr)] + ["0"] * 6 + [str(utime), str(stime)] + ["0"] * 6 + [str(int(start_s * clk_tck)), "0"]
+        with open(os.path.join(pd, "stat"), "w") as fh:
+            fh.write("%d (%s) %s\n" % (pid, comm, " ".join(fields)))
+        with open(os.path.join(pd, "status"), "w") as fh:
+            fh.write("Name:\t%s\nVmRSS:\t102400 kB\n" % comm)
+        if cwd_target:
+            os.symlink(cwd_target, os.path.join(pd, "cwd"))
+        if env_bytes:
+            with open(os.path.join(pd, "environ"), "wb") as fh:
+                fh.write(env_bytes)
+
+    os.makedirs(os.path.join(troot2, "orca", "workspaces", "dse-harness", "gulper"), exist_ok=True)
+    gulper_dir = os.path.join(troot2, "orca", "workspaces", "dse-harness", "gulper")
+    # 1) Idle Orca-managed interactive codex with mcp/server.mjs child -> must NOT appear
+    mkproc2(301, 1, "codex", ["codex", "--no-daemon", "-c", "ORCA_TERMINAL_HANDLE=term_1", "--dangerously-bypass-approvals-and-sandbox"], tty_nr=34821, utime=200, stime=100, start_s=100, cwd_target=gulper_dir)
+    mkproc2(302, 301, "node", ["node", "./mcp/server.mjs"], start_s=101, cwd_target=gulper_dir)
+    # 2) Idle non-Orca interactive claude on TTY (age > 30s, ~0% CPU) -> must NOT appear
+    mkproc2(303, 1, "claude", ["claude", "--dangerously-skip-permissions"], tty_nr=34822, utime=10, stime=0, start_s=100, cwd_target=gulper_dir)
+    # 3) Interactive agy (--prompt-interactive) -> must NOT appear
+    mkproc2(304, 1, "agy", ["agy", "--model", "gemini-4-carbon", "--prompt-interactive", "hi"], tty_nr=34823, utime=50, stime=10, start_s=100, cwd_target=gulper_dir)
+    # 4) Headless codex exec -C /mnt/wsl/dse-dev/work/arr-wt/shared_sys/goal-x/wf_1/shared_sys/hyp_1 with mcp-server child -> MUST appear as shared_sys and exclude mcp-server from child_step
+    mkproc2(305, 1, "codex", ["codex", "exec", "-m", "gpt-6.2-sol", "-C", "/mnt/wsl/dse-dev/work/arr-wt/shared_sys/goal-x/wf_1/shared_sys/hyp_1"], tty_nr=0, utime=500, stime=100, start_s=700, cwd_target=home2)
+    mkproc2(306, 305, "node", ["node", "/home/xixilys/.gemini/config/plugins/agy-fast/dist/mcp-server.mjs"], start_s=701, cwd_target=home2)
+    # 5) Headless agy -> MUST appear
+    mkproc2(307, 1, "agy", ["agy", "--model", "gemini-4-hydrogen-high", "--output-format", "json", "-p=WORKFLOW"], tty_nr=0, utime=300, stime=50, start_s=710, cwd_target=gulper_dir)
+    # 6) python3 runner launched from gulper with --repo-path .../arr-e2e-bench/hetero_dag_opt -> project == hetero_dag_opt
+    mkproc2(308, 1, "python3", ["python3", "/home/xixilys/project/arr-hq/scripts/run_3arm_comparison.py", "--repo-path", "/mnt/wsl/dse-dev/work/arr-e2e-bench/hetero_dag_opt"], tty_nr=0, utime=200, stime=20, start_s=720, cwd_target=gulper_dir)
+    # 7) Multi-flag codex exec with prompt mentioning mcp-server -> MUST appear (not treated as TUI or daemon)
+    mkproc2(309, 1, "codex", ["codex", "-m", "gpt-6.2-sol", "-c", "model_reasoning_effort=high", "-C", "/mnt/wsl/dse-dev/work/arr-wt/dse/arr/dse/hyp_1", "exec", "Fix mcp-server startup"], tty_nr=0, utime=100, stime=20, start_s=730, cwd_target=home2)
+
+    saved_lane_cache2, _LANE_CPU_CACHE = _LANE_CPU_CACHE, os.path.join(troot2, "lane-cpu2.json")
+    try:
+        res_fx2 = collect_tasks(home2, now=now_ts, proc_root=proc2, scratch_root=scratch2, cache_path=cache2)
+    finally:
+        _LANE_CPU_CACHE = saved_lane_cache2
+    ids_fx2 = {t["id"]: t for t in res_fx2["tasks"]}
+    assert "wsl-proc:301" not in ids_fx2, "idle Orca codex must be excluded"
+    assert "wsl-proc:303" not in ids_fx2, "idle TTY claude must be excluded"
+    assert "wsl-proc:304" not in ids_fx2, "interactive agy must be excluded"
+    assert "wsl-proc:305" in ids_fx2 and ids_fx2["wsl-proc:305"]["project"] == "shared_sys", ids_fx2.get("wsl-proc:305")
+    assert "mcp-server" not in ids_fx2["wsl-proc:305"]["child_step"], ids_fx2["wsl-proc:305"]
+    assert "wsl-proc:307" in ids_fx2 and ids_fx2["wsl-proc:307"]["agent"] == "agy", ids_fx2.get("wsl-proc:307")
+    assert "wsl-proc:308" in ids_fx2 and ids_fx2["wsl-proc:308"]["project"] == "hetero_dag_opt", ids_fx2.get("wsl-proc:308")
+    assert "wsl-proc:309" in ids_fx2 and ids_fx2["wsl-proc:309"]["project"] == "dse", ids_fx2.get("wsl-proc:309")
 
 def main(argv):
     parser = argparse.ArgumentParser(description="VibeDeck remote opencode usage collector")

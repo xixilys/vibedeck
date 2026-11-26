@@ -1680,6 +1680,22 @@ enum NotchPlainText {
                 let cleanLane = plainOwnerText(task.title, maxLen: 24)
                 return cleanLane.isEmpty ? L("后台推进任务", "Background lane") : cleanLane
             case .orcaAgent, .orcaWorker:
+                let split = ProjectRegistry.parseSplitLabel(task.title)
+                let rawLabel = (split.right?.isEmpty == false ? split.right! : task.title).trimmingCharacters(in: .whitespacesAndNewlines)
+                let low = rawLabel.lowercased()
+                let genericTokens: Set<String> = ["", "agy", "claude", "codex", "agent", "worker", "zsh", "-zsh", "bash", "-bash", "sh", "-sh", "terminal", "主会话", "会话"]
+                let isOpaqueID = low.hasPrefix("task_") || low.hasPrefix("ctx_") || low.hasPrefix("structworker_") || low.hasPrefix("w_") || low.hasPrefix("disp_")
+                let projKey = OrcaMonitor.canonicalProjectKey(task.project)
+                let labelKey = OrcaMonitor.canonicalProjectKey(rawLabel)
+                if !genericTokens.contains(low),
+                   !isOpaqueID,
+                   !OrcaMonitor.isRawUserQuestion(rawLabel),
+                   labelKey != projKey {
+                    let clean = plainOwnerText(rawLabel, maxLen: 18)
+                    if !clean.isEmpty && clean != task.project {
+                        return clean
+                    }
+                }
                 return L("交互会话", "Agent session")
             }
         }()
@@ -3137,9 +3153,11 @@ final class NotchHUDController: NSObject {
             }
 
             let status: TaskStatus = {
+                let mbIsTrulyActive = (mb?.statusKind == "active")
+                    && ((mb?.activeAgents ?? 0) > 0 || (mb?.laneList.contains(where: { $0.status == "running" }) ?? false))
                 if blocked != nil || agentProj?.status == .blocked || mb?.statusKind == "blocked" { return .blocked }
-                if !cardRunning.isEmpty || agentProj?.status == .running || mb?.statusKind == "active" { return .running }
-                if agentProj?.status == .waiting || mb?.statusKind == "waiting" || mb?.statusKind == "owner" { return .waiting }
+                if !cardRunning.isEmpty || agentProj?.status == .running || mbIsTrulyActive { return .running }
+                if agentProj?.status == .waiting || mb?.statusKind == "waiting" || mb?.statusKind == "owner" || (mb?.statusKind == "active" && !mbIsTrulyActive) { return .waiting }
                 return current.first?.status ?? ts.first?.status ?? .waiting
             }()
             let agentProjSummary: String? = agentProj.flatMap { ap in

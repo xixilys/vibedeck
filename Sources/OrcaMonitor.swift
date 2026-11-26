@@ -1295,32 +1295,35 @@ final class OrcaMonitor: ObservableObject {
     }
 
     private static func stripProjectPrefix(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let idx = trimmed.lastIndex(where: { $0 == "｜" || $0 == "|" }) {
-            let suffix = trimmed[trimmed.index(after: idx)...].trimmingCharacters(in: .whitespacesAndNewlines)
-            if !suffix.isEmpty { return suffix }
-        }
-        return trimmed
+        ProjectRegistry.parseSplitLabel(raw).preferred
     }
 
     private static func compactProjectToken(_ raw: String) -> String {
         ProjectRegistry.compactToken(raw)
     }
 
-    private static func canonicalProjectInfo(_ raw: String, repo: String? = nil, hint: String? = nil, cwd: String? = nil) -> (key: String, name: String) {
-        ProjectRegistry.shared.resolve(raw, repo: repo, hint: hint, cwd: cwd, stripPrefix: stripProjectPrefix)
+    private static func canonicalProjectInfo(_ raw: String, repo: String? = nil, hint: String? = nil, cwd: String? = nil, title: String? = nil) -> (key: String, name: String) {
+        ProjectRegistry.shared.resolve(raw, repo: repo, hint: hint, cwd: cwd, title: title, stripPrefix: stripProjectPrefix)
     }
 
-    static func canonicalProjectKey(_ raw: String, repo: String? = nil, hint: String? = nil, cwd: String? = nil) -> String {
-        canonicalProjectInfo(raw, repo: repo, hint: hint, cwd: cwd).key
+    static func canonicalProjectKey(_ raw: String, repo: String? = nil, hint: String? = nil, cwd: String? = nil, title: String? = nil) -> String {
+        canonicalProjectInfo(raw, repo: repo, hint: hint, cwd: cwd, title: title).key
     }
 
-    static func canonicalProjectName(_ raw: String, repo: String? = nil, hint: String? = nil, cwd: String? = nil) -> String {
-        canonicalProjectInfo(raw, repo: repo, hint: hint, cwd: cwd).name
+    static func canonicalProjectName(_ raw: String, repo: String? = nil, hint: String? = nil, cwd: String? = nil, title: String? = nil) -> String {
+        canonicalProjectInfo(raw, repo: repo, hint: hint, cwd: cwd, title: title).name
     }
 
     static func isResidentBotProject(_ raw: String) -> Bool {
         ProjectRegistry.shared.isResidentBot(raw, stripPrefix: stripProjectPrefix)
+    }
+
+    static func isResidentBotTask(_ task: MonitoredTask) -> Bool {
+        let raw = task.project.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return false }
+        if isResidentBotProject(raw) { return true }
+        let cname = canonicalProjectName(raw)
+        return !cname.isEmpty && isResidentBotProject(cname)
     }
 
     private static let trailingDurationRegex = try? NSRegularExpression(pattern: #"\s*\(\s*((?:\d+\s*[hms])+(?:\s*\d+\s*[hms])*|刚刚)\s*\)\s*$"#)
@@ -1810,12 +1813,32 @@ final class OrcaMonitor: ObservableObject {
         }
     }
 
+    static func parseWorktreeMeta(_ data: Data?) -> [String: (displayName: String, repo: String)] {
+        guard let data,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (root["ok"] as? Bool) == true,
+              let res = root["result"] as? [String: Any],
+              let worktrees = res["worktrees"] as? [[String: Any]] else { return [:] }
+        var out: [String: (displayName: String, repo: String)] = [:]
+        for wt in worktrees {
+            guard let wid = wt["worktreeId"] as? String, !wid.isEmpty else { continue }
+            let disp = (wt["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let repo = (wt["repo"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            out[wid] = (disp, repo)
+            if let pathPart = wid.components(separatedBy: "::").last, !pathPart.isEmpty, out[pathPart] == nil {
+                out[pathPart] = (disp, repo)
+            }
+        }
+        return out
+    }
+
     static func parseWorkers(
         _ data: Data?,
         host: TaskHost,
         hostLabel: String,
         environment: String?,
         terminalsByHandle: [String: OrcaTerminalInfo] = [:],
+        worktreeMetaById: [String: (displayName: String, repo: String)] = [:],
         now: TimeInterval
     ) -> (active: [MonitoredTask], recent: [MonitoredTask]) {
         guard let data,
@@ -1826,9 +1849,11 @@ final class OrcaMonitor: ObservableObject {
 
         var active: [MonitoredTask] = []
         var recent: [MonitoredTask] = []
-        let settledStates: Set<String> = ["succeeded", "failed", "abandoned", "stopped", "cancelled", "done", "completed"]
+        let settledStates: Set<String> = ["succeeded", "failed", "abandoned", "stopped", "cancelled", "done", "completed", "timed_out"]
         let activeStates: Set<String> = ["ready", "running", "starting", "dispatched", "working", "alive", "in_progress", "blocked", "waiting"]
         let liveLiveness: Set<String> = ["live", "running", "alive", "starting"]
+        let deadLiveness: Set<String> = ["exited", "dead", "stopped", "terminated"]
+        let deadTerminalStates: Set<String> = ["released", "closed", "exited"]
 
         func dedupPhase(_ rawTokens: [String]) -> String {
             var seen = Set<String>()
@@ -1848,18 +1873,27 @@ final class OrcaMonitor: ObservableObject {
             let state = ((w["state"] as? String) ?? "").lowercased()
             let outcome = ((w["outcome"] as? String) ?? "").lowercased()
             let liveness = ((w["liveness"] as? String) ?? "").lowercased()
+            let terminalState = ((w["terminalState"] as? String) ?? "").lowercased()
             let attention = (w["attention"] as? [String]) ?? []
             let agentLabel = (w["agent"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Worker"
             let workspaceRaw = (w["workspace"] as? String) ?? ""
             let wsPath = workspaceRaw.components(separatedBy: "::").last ?? workspaceRaw
-            let project = URL(fileURLWithPath: wsPath).lastPathComponent.isEmpty ? workspaceRaw : URL(fileURLWithPath: wsPath).lastPathComponent
+            let wtMeta = worktreeMetaById[workspaceRaw] ?? worktreeMetaById[wsPath]
+            let repoHint = (wtMeta?.repo.isEmpty == false ? wtMeta?.repo : nil) ?? ProjectRegistry.repoFromWorkspacePath(wsPath)
+            let rawName = (wtMeta?.displayName.isEmpty == false ? wtMeta?.displayName : nil)
+                ?? repoHint
+                ?? (URL(fileURLWithPath: wsPath).lastPathComponent.isEmpty ? workspaceRaw : URL(fileURLWithPath: wsPath).lastPathComponent)
+            let taskId = (w["taskId"] as? String) ?? dispatchId
+            let project = Self.canonicalProjectName(rawName, repo: repoHint, hint: wsPath, cwd: wsPath, title: taskId)
             let termHandle = w["terminal"] as? String
             let term = termHandle.flatMap { terminalsByHandle[$0] }
-            let taskId = (w["taskId"] as? String) ?? dispatchId
             let startedAt = normalizeEpoch(w["startedAt"]) ?? normalizeEpoch(w["createdAt"])
             let updatedAt = normalizeEpoch(w["updatedAt"]) ?? startedAt
 
             let isLive = !settledStates.contains(state)
+                && !settledStates.contains(outcome)
+                && !deadLiveness.contains(liveness)
+                && !deadTerminalStates.contains(terminalState)
                 && (liveLiveness.contains(liveness) || activeStates.contains(state) || outcome == "in_progress")
 
             if isLive {
@@ -2497,7 +2531,7 @@ final class OrcaMonitor: ObservableObject {
             let term = termByPane[agent.paneKey]
             let tailLines = (term?.preview ?? "").split(separator: "\n", omittingEmptySubsequences: true).suffix(5).joined(separator: "\n")
             let termCwd = (term?.worktreePath.isEmpty == false) ? term?.worktreePath : nil
-            let projName = Self.canonicalProjectName(agent.workspace, repo: agent.repo, cwd: termCwd)
+            let projName = Self.canonicalProjectName(agent.workspace, repo: agent.repo, cwd: termCwd, title: agent.title)
             let cleanTitle = agent.title.isEmpty ? (agent.repo.isEmpty ? projName : agent.repo) : agent.title
             tasks.append(MonitoredTask(
                 id: "orca-mac:\(agent.id)",
@@ -2533,10 +2567,51 @@ final class OrcaMonitor: ObservableObject {
             ))
         }
 
+        func baseAgentFamily(_ s: String) -> String {
+            let low = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if low.contains("claude") { return "claude" }
+            if low.contains("codex") || low.contains("gpt") { return "codex" }
+            if low.contains("antigravity") || low.contains("agy") { return "antigravity" }
+            return low.split(separator: "/").first.map(String.init) ?? low
+        }
+        var consumedAgentIDsByHost: [TaskHost: Set<String>] = [:]
+        func isDuplicateWorker(_ w: MonitoredTask, against existing: [MonitoredTask]) -> Bool {
+            if let th = w.terminalHandle, !th.isEmpty, existing.contains(where: { $0.terminalHandle == th }) {
+                return true
+            }
+            if let pk = w.paneKey, !pk.isEmpty, existing.contains(where: { $0.paneKey == pk }) {
+                return true
+            }
+            guard let wid = w.worktreeId, !wid.isEmpty else { return false }
+            let wFam = baseAgentFamily(w.agentOrModel)
+            let consumed = consumedAgentIDsByHost[w.host] ?? []
+            if let matched = existing.first(where: { e in
+                guard (e.source == .orcaAgent || e.source == .wslAgent),
+                      !consumed.contains(e.id),
+                      e.worktreeId == wid,
+                      baseAgentFamily(e.agentOrModel) == wFam else { return false }
+                let isStructuredAgent = (e.terminalHandle == nil || (e.paneKey ?? "").hasPrefix("structured-agent-session-"))
+                return isStructuredAgent
+            }) {
+                consumedAgentIDsByHost[w.host, default: []].insert(matched.id)
+                return true
+            }
+            return false
+        }
+
         let termByHandle = Dictionary(localTerminals.map { ($0.handle, $0) }, uniquingKeysWith: { a, _ in a })
-        let knownHandles = Set(tasks.compactMap(\.terminalHandle))
-        let localWorkers = parseWorkers(localWorkersJSON, host: .mac, hostLabel: "Mac", environment: nil, terminalsByHandle: termByHandle, now: now)
-        for w in localWorkers.active where w.terminalHandle.map({ !knownHandles.contains($0) }) ?? true {
+        let localWorktreeMeta = Self.parseWorktreeMeta(localWorktreesJSON)
+        let localWorkers = parseWorkers(
+            localWorkersJSON,
+            host: .mac,
+            hostLabel: "Mac",
+            environment: nil,
+            terminalsByHandle: termByHandle,
+            worktreeMetaById: localWorktreeMeta,
+            now: now
+        )
+        let macSnapshotBeforeWorkers = tasks.filter { $0.host == .mac }
+        for w in localWorkers.active where !isDuplicateWorker(w, against: macSnapshotBeforeWorkers) {
             tasks.append(w)
         }
         recent.append(contentsOf: localWorkers.recent)
@@ -2544,7 +2619,7 @@ final class OrcaMonitor: ObservableObject {
         // WSL Orca agents + workers
         if wslOrcaSnap.reachable {
             for agent in wslOrcaSnap.running {
-                let wslProj = Self.canonicalProjectName(agent.workspace, repo: agent.repo)
+                let wslProj = Self.canonicalProjectName(agent.workspace, repo: agent.repo, title: agent.title)
                 tasks.append(MonitoredTask(
                     id: "orca-wsl:\(agent.id)",
                     host: .wsl,
@@ -2578,8 +2653,19 @@ final class OrcaMonitor: ObservableObject {
                     commandPreview: nil
                 ))
             }
-            let wslWorkers = parseWorkers(wslOrcaWorkersJSON, host: .wsl, hostLabel: "WSL", environment: "wsl", now: now)
-            tasks.append(contentsOf: wslWorkers.active)
+            let wslWorktreeMeta = Self.parseWorktreeMeta(wslOrcaWorktreesJSON)
+            let wslWorkers = parseWorkers(
+                wslOrcaWorkersJSON,
+                host: .wsl,
+                hostLabel: "WSL",
+                environment: "wsl",
+                worktreeMetaById: wslWorktreeMeta,
+                now: now
+            )
+            let wslSnapshotBeforeWorkers = tasks.filter { $0.host == .wsl }
+            for w in wslWorkers.active where !isDuplicateWorker(w, against: wslSnapshotBeforeWorkers) {
+                tasks.append(w)
+            }
             recent.append(contentsOf: wslWorkers.recent)
         }
 
@@ -2599,12 +2685,30 @@ final class OrcaMonitor: ObservableObject {
                     if let lastLine = item.logTail.split(separator: "\n").last {
                         return compactText(String(lastLine), limit: 90)
                     }
-                    return item.outBytes > 0
-                        ? L("输出 \(item.outBytes) B", "Output \(item.outBytes) B")
-                        : L("等待首段输出", "Awaiting output")
+                    if item.outBytes > 0 {
+                        return L("输出 \(item.outBytes) B", "Output \(item.outBytes) B")
+                    }
+                    if item.logPath != nil {
+                        return L("等待首段输出", "Awaiting output")
+                    }
+                    let agentLow = item.agent.lowercased()
+                    if ["claude", "codex", "dsh", "agy"].contains(where: { agentLow.contains($0) }) {
+                        return L("模型处理中", "Model processing")
+                    }
+                    if !item.command.isEmpty {
+                        return Self.friendlySubprocessPhase(item.command)
+                    }
+                    return L("后台任务运行中", "Background task running")
                 }()
                 let hintStr = [item.cwd, item.childStep, item.command].joined(separator: " ")
-                let projName = Self.canonicalProjectName(item.project.isEmpty ? hLabel : item.project, hint: hintStr, cwd: item.cwd)
+                let useCwdForProj = item.project.isEmpty
+                    || ProjectRegistry.isGenericProjectToken(item.project)
+                    || item.cwd.lowercased().contains(item.project.lowercased())
+                let projName = Self.canonicalProjectName(
+                    item.project.isEmpty ? hLabel : item.project,
+                    hint: hintStr,
+                    cwd: useCwdForProj ? item.cwd : nil
+                )
                 tasks.append(MonitoredTask(
                     id: "ssh:\(host):\(item.id)",
                     host: tHost,
@@ -2857,12 +2961,47 @@ final class OrcaMonitor: ObservableObject {
             if ra != rb { return ra < rb }
             return a.updatedAt > b.updatedAt
         }
+        snap.collectors = Self.reconcileCollectorCounts(collectors: snap.collectors, tasks: snap.tasks)
         if !remoteStatuses.isEmpty || !remoteProjects.isEmpty {
             return Self.withBotAlertsAndStatuses(
                 snap, alerts: [], statuses: remoteStatuses, projectSummaries: remoteProjects, now: now
             )
         }
         return snap
+    }
+
+    static func reconcileCollectorCounts(collectors: [CollectorHealth], tasks: [MonitoredTask]) -> [CollectorHealth] {
+        let live = tasks.filter { $0.status == .running && !isResidentBotTask($0) }
+        return collectors.map { col in
+            guard col.reachable else { return col }
+            var updated = col
+            switch col.id {
+            case "mac-orca":
+                updated.activeCount = live.filter {
+                    $0.host == .mac && ($0.source == .orcaAgent || $0.source == .orcaWorker || $0.source == .agentReport)
+                }.count
+            case "agy-rounds":
+                updated.activeCount = live.filter {
+                    $0.source == .agyRound || $0.source == .agyJob || $0.source == .swarm
+                }.count
+            case "wsl-orca":
+                updated.activeCount = live.filter {
+                    $0.host == .wsl && ($0.source == .orcaWorker || $0.id.hasPrefix("orca-wsl:"))
+                }.count
+            case "wsl-tasks":
+                updated.activeCount = live.filter {
+                    $0.host == .wsl && ($0.id.hasPrefix("ssh:wsl:") || $0.source == .wslSched || ($0.source == .agentReport && !$0.id.hasPrefix("orca-wsl:")))
+                }.count
+            default:
+                if col.id.hasPrefix("remote-") {
+                    let h = String(col.id.dropFirst("remote-".count))
+                    updated.activeCount = live.filter {
+                        $0.host == .remote && ($0.id.hasPrefix("ssh:\(h):") || $0.id.hasPrefix("sched:\(h):"))
+                    }.count
+                }
+            }
+            return updated
+        }
     }
 
     /// Same payload as `boardInputsJSON()`, fetched synchronously (for `--debug-board`).
@@ -3332,7 +3471,7 @@ extension OrcaMonitor {
                         if t.id == "report:\(st.id)" { return true }
                         guard t.status == .running || t.status == .blocked else { return false }
                         if let spid = st.pid, let tpid = t.pid, spid == tpid { return true }
-                        if st.pid == nil {
+                        if st.pid == nil || t.pid == nil {
                             if !stPane.isEmpty, t.paneKey == stPane { return true }
                             if !stTerm.isEmpty, t.terminalHandle == stTerm { return true }
                         }
@@ -3341,8 +3480,16 @@ extension OrcaMonitor {
                         return tTitle == stLane || (!stStem.isEmpty && Self.jobStem(t.title).lowercased() == stStem)
                     }) {
                         if enrichedTaskIDs.insert(out.tasks[idx].id).inserted {
+                            let existingAt = out.tasks[idx].lastActivityAt ?? 0
+                            let isFresh = st.updatedAtReported ? (st.updatedAt >= existingAt - 5) : (existingAt == 0)
                             if !phase.isEmpty { out.tasks[idx].phaseText = phase }
-                            out.tasks[idx].lastActivityAt = max(out.tasks[idx].lastActivityAt ?? 0, st.updatedAt)
+                            if isFresh && !st.project.isEmpty && !ProjectRegistry.isGenericProjectToken(st.project) && !Self.isResidentBotProject(st.project) {
+                                out.tasks[idx].project = st.project
+                            }
+                            if isFresh, let stCwd = st.cwd, !stCwd.isEmpty {
+                                out.tasks[idx].cwd = stCwd
+                            }
+                            out.tasks[idx].lastActivityAt = max(existingAt, st.updatedAt)
                             if out.tasks[idx].logPath == nil, let fp = st.filePath, !fp.isEmpty { out.tasks[idx].logPath = fp }
                             if out.tasks[idx].terminalHandle == nil, let th = st.terminalHandle, !th.isEmpty { out.tasks[idx].terminalHandle = th }
                             if out.tasks[idx].worktreeId == nil, let wid = st.worktreeId, !wid.isEmpty { out.tasks[idx].worktreeId = wid }
@@ -3400,6 +3547,7 @@ extension OrcaMonitor {
             }
             out.agentProjects = mergedByProjKey.values.sorted { $0.updatedAt > $1.updatedAt }
         }
+        out.collectors = Self.reconcileCollectorCounts(collectors: out.collectors, tasks: out.tasks)
         return out
     }
 

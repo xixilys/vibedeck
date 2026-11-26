@@ -28,6 +28,15 @@ final class ProjectRegistry {
     private static let genericRawTokens: Set<String> = [
         "", "xixilys", "wsl", "remote", "localhost", "mac", "其他", "other", "general"
     ]
+    private static let genericCategoryPrefixes: Set<String> = [
+        "科研", "开发", "测试", "实验", "项目", "工作", "杂项", "日常", "工具", "文档", "运维", "临时",
+        "总控台", "主控台",
+        "research", "dev", "development", "test", "work", "project", "misc", "general", "ops", "admin"
+    ]
+    private static let genericStagePrefixes: [String] = [
+        "phase", "step", "stage", "wave", "round", "sprint", "第"
+    ]
+    private static let decorativePrefixChars = CharacterSet(charactersIn: "★☆•●◆▪·").union(.whitespacesAndNewlines)
 
     private let lock = NSLock()
     private var cachedURL: URL?
@@ -47,6 +56,126 @@ final class ProjectRegistry {
 
     static func compactToken(_ raw: String) -> String {
         raw.lowercased().filter { $0 != " " && $0 != "\t" && $0 != "-" && $0 != "_" && $0 != "·" && $0 != "/" }
+    }
+
+    private static func stripLeadingDecorations(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while let first = s.unicodeScalars.first, decorativePrefixChars.contains(first) {
+            s.unicodeScalars.removeFirst()
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Split `<project>｜<task>` (default) vs legacy `<category>｜<project>` (when left side is a generic category).
+    static func parseSplitLabel(_ raw: String) -> (preferred: String, secondary: String?, left: String?, right: String?) {
+        let cleaned = stripLeadingDecorations(raw)
+        guard !cleaned.isEmpty else { return ("", nil, nil, nil) }
+        guard let idx = cleaned.firstIndex(where: { $0 == "｜" || $0 == "|" }) else {
+            return (cleaned, nil, cleaned, nil)
+        }
+        let left = stripLeadingDecorations(String(cleaned[..<idx]))
+        let right = cleaned[cleaned.index(after: idx)...].trimmingCharacters(in: .whitespacesAndNewlines)
+        if left.isEmpty {
+            return (right, nil, nil, right.isEmpty ? nil : right)
+        }
+        if right.isEmpty {
+            return (left, nil, left, nil)
+        }
+        if genericCategoryPrefixes.contains(left.lowercased()) {
+            return (right, left, left, right)
+        }
+        return (left, right, left, right)
+    }
+
+    private static func isGenericStageLabel(_ low: String) -> Bool {
+        if low.hasPrefix("第") {
+            let rest = low.dropFirst()
+            if let first = rest.first, first.isNumber || "一二三四五六七八九十百".contains(first) || rest.hasPrefix(" ") {
+                return true
+            }
+        }
+        for pref in genericStagePrefixes where pref != "第" && low.hasPrefix(pref) {
+            let tail = low.dropFirst(pref.count)
+            if tail.isEmpty { return true }
+            if let ch = tail.first, ch.isNumber || ch == " " || ch == "-" || ch == "_" {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Extract explicit `<Project>｜<Task>` tag from a session/task title, rejecting categories, shell pipes, sentences, and multi-project headers.
+    static func extractExplicitTitleProject(_ title: String?, in snap: Snapshot? = nil) -> String? {
+        guard let title else { return nil }
+        let cleaned = stripLeadingDecorations(title)
+        guard let idx = cleaned.firstIndex(where: { $0 == "｜" || $0 == "|" }) else { return nil }
+        let sep = cleaned[idx]
+        let left = stripLeadingDecorations(String(cleaned[..<idx]))
+        let right = stripLeadingDecorations(String(cleaned[cleaned.index(after: idx)...]))
+        guard !left.isEmpty, !right.isEmpty else { return nil }
+
+        let cand: String
+        if genericCategoryPrefixes.contains(left.lowercased()) {
+            cand = right
+        } else {
+            cand = left
+        }
+        guard cand.count <= 32 else { return nil }
+        let low = cand.lowercased()
+        if genericCategoryPrefixes.contains(low) || genericRawTokens.contains(low) { return nil }
+        if isGenericStageLabel(low) { return nil }
+        if cand.hasPrefix(">") || cand.hasPrefix("❯") || cand.hasPrefix("➜") { return nil }
+        let forbiddenChars = CharacterSet(charactersIn: "＋+、/,，？?。！!：:")
+        if cand.rangeOfCharacter(from: forbiddenChars) != nil { return nil }
+        // Guard ASCII `|` against shell pipes / option bars like `"pytest -q | head -n 20"` or `"Option A | Option B"`.
+        if sep == "|" {
+            let hasWhitespace = cand.rangeOfCharacter(from: .whitespacesAndNewlines) != nil
+            if cand.contains(" -") || (hasWhitespace && (snap == nil || matchProject(cand, in: snap!) == nil)) {
+                return nil
+            }
+        }
+        return cand
+    }
+
+    /// Infer repository/project token from structured workspace paths (most specific marker first).
+    static func repoFromWorkspacePath(_ path: String?) -> String? {
+        guard let path = path?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else { return nil }
+        let parts = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        for (i, seg) in parts.enumerated() where seg.lowercased() == "arr-wt" && i + 1 < parts.count {
+            return parts[i + 1]
+        }
+        for (i, seg) in parts.enumerated() where seg.lowercased() == "arr-e2e-bench" && i + 1 < parts.count {
+            let next = parts[i + 1]
+            if !next.hasPrefix("arr_home") && next != "three_arm_eval" && next != "holdouts" {
+                return next
+            }
+        }
+        for (i, seg) in parts.enumerated() where seg.lowercased() == "workspaces" && i + 1 < parts.count {
+            let next = parts[i + 1]
+            if next.lowercased() == "repo", i + 2 < parts.count {
+                return parts[i + 2]
+            }
+            return next
+        }
+        for (i, seg) in parts.enumerated() {
+            let low = seg.lowercased()
+            if (low == "project" || low == "projects"), i + 1 < parts.count {
+                let next = parts[i + 1]
+                if !next.hasPrefix(".") {
+                    return next
+                }
+            }
+        }
+        return nil
+    }
+
+    static func isGenericProjectToken(_ raw: String) -> Bool {
+        genericRawTokens.contains(raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    private static func fallbackKey(_ name: String) -> String {
+        let tok = compactToken(name)
+        return tok.isEmpty ? name.lowercased() : tok
     }
 
     static func parse(data: Data?) -> Snapshot {
@@ -164,44 +293,88 @@ final class ProjectRegistry {
         return nil
     }
 
+    private static func matchProject(_ candidate: String, in snap: Snapshot) -> (key: String, name: String)? {
+        let tok = Self.compactToken(candidate)
+        let low = candidate.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !tok.isEmpty || !low.isEmpty else { return nil }
+        for proj in snap.projects {
+            if tok == Self.compactToken(proj.key)
+                || tok == Self.compactToken(proj.name)
+                || proj.aliases.contains(where: { Self.compactToken($0) == tok })
+                || proj.prefixes.contains(where: { low.hasPrefix($0) }) {
+                return (proj.key, proj.name)
+            }
+        }
+        return nil
+    }
+
     func resolve(
         _ raw: String,
         repo: String? = nil,
         hint: String? = nil,
         cwd: String? = nil,
+        title: String? = nil,
         stripPrefix: (String) -> String,
         snapshot: Snapshot? = nil
     ) -> (key: String, name: String) {
         let snap = snapshot ?? currentSnapshot()
-        var candidates: [String] = []
-        if let r = repo?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty, r != "." {
-            candidates.append(r)
-            candidates.append(stripPrefix(r))
-        }
-        let strippedRaw = stripPrefix(raw)
-        if !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            candidates.append(raw)
-            candidates.append(strippedRaw)
+
+        // 1) Explicit `<Project>｜<Task>` in session/task title overrides borrowed workspaces/repos.
+        if let titleProj = Self.extractExplicitTitleProject(title, in: snap) {
+            if let matched = Self.matchProject(titleProj, in: snap) {
+                return matched
+            }
+            return (Self.fallbackKey(titleProj), titleProj)
         }
 
-        for candidate in candidates {
-            let tok = Self.compactToken(candidate)
-            let low = candidate.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            for proj in snap.projects {
-                if tok == Self.compactToken(proj.key)
-                    || tok == Self.compactToken(proj.name)
-                    || proj.aliases.contains(where: { Self.compactToken($0) == tok })
-                    || proj.prefixes.contains(where: { low.hasPrefix($0) }) {
-                    return (proj.key, proj.name)
+        // 2) Registry match on parsed workspace/repo/path candidates.
+        let split = Self.parseSplitLabel(raw)
+        var candidates: [String] = []
+        func appendCandidate(_ s: String?) {
+            guard let t = s?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return }
+            if !candidates.contains(t) { candidates.append(t) }
+        }
+        let prefHasCombo = split.preferred.contains("＋") || split.preferred.contains("+")
+        if !split.preferred.isEmpty && !prefHasCombo {
+            appendCandidate(split.preferred)
+            if split.preferred.contains("/") {
+                let segs = split.preferred.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+                if let first = segs.first {
+                    if first.lowercased() == "repo", segs.count >= 2 {
+                        appendCandidate(segs[1])
+                    } else {
+                        appendCandidate(first)
+                    }
                 }
             }
         }
+        appendCandidate(split.secondary)
+        let trimmedRaw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedRaw.isEmpty && !trimmedRaw.contains("＋") && !trimmedRaw.contains("+") {
+            appendCandidate(trimmedRaw)
+        }
+        if let r = repo?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !r.isEmpty, r != ".", r.lowercased() != "repo" {
+            appendCandidate(r)
+            appendCandidate(Self.parseSplitLabel(r).preferred)
+        }
+        if let pathRepo = Self.repoFromWorkspacePath(cwd) {
+            appendCandidate(pathRepo)
+        }
 
+        for candidate in candidates {
+            if let matched = Self.matchProject(candidate, in: snap) {
+                return matched
+            }
+        }
+
+        // 3) Per-repo `.vibedeck.json` marker.
         if let marker = Self.readRepoMarker(cwd: cwd) {
             return marker
         }
 
-        if let hint, !hint.isEmpty, Self.genericRawTokens.contains(strippedRaw.lowercased()) {
+        // 4) Path hints when raw label is generic.
+        if let hint, !hint.isEmpty, Self.isGenericProjectToken(split.preferred) {
             let lowHint = hint.lowercased()
             for proj in snap.projects {
                 if proj.pathHints.contains(where: { lowHint.contains($0) }) {
@@ -210,14 +383,32 @@ final class ProjectRegistry {
             }
         }
 
-        if !strippedRaw.isEmpty {
-            return (strippedRaw.lowercased(), strippedRaw)
-        }
-        if let r = repo?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty, r != "." {
-            let sr = stripPrefix(r)
-            return (sr.lowercased(), sr)
-        }
-        return ("", "")
+        // 5) Clean normalized fallback.
+        let cleanPreferred: String? = {
+            guard !split.preferred.isEmpty,
+                  !Self.isGenericProjectToken(split.preferred),
+                  !prefHasCombo else { return nil }
+            if split.preferred.contains("/") {
+                let segs = split.preferred.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+                if let first = segs.first {
+                    return (first.lowercased() == "repo" && segs.count >= 2) ? segs[1] : first
+                }
+            }
+            return split.preferred
+        }()
+        let cleanRepo: String? = {
+            guard let r = repo?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !r.isEmpty, r != ".", r.lowercased() != "repo",
+                  !Self.isGenericProjectToken(r) else { return nil }
+            let p = Self.parseSplitLabel(r).preferred
+            return p.isEmpty ? nil : p
+        }()
+        let chosen = cleanPreferred
+            ?? cleanRepo
+            ?? Self.repoFromWorkspacePath(cwd)
+            ?? (split.preferred.isEmpty ? trimmedRaw : split.preferred)
+        guard !chosen.isEmpty else { return ("", "") }
+        return (Self.fallbackKey(chosen), chosen)
     }
 
     func isResidentBot(
@@ -226,10 +417,15 @@ final class ProjectRegistry {
         snapshot: Snapshot? = nil
     ) -> Bool {
         let snap = snapshot ?? currentSnapshot()
+        let split = Self.parseSplitLabel(raw)
         let stripped = stripPrefix(raw).trimmingCharacters(in: .whitespacesAndNewlines)
-        let compact = Self.compactToken(stripped)
-        let fullCompact = Self.compactToken(raw)
+        let tokens = [
+            Self.compactToken(raw),
+            Self.compactToken(stripped),
+            Self.compactToken(split.preferred),
+            split.left.map(Self.compactToken) ?? ""
+        ].filter { !$0.isEmpty }
         let blocked = Self.builtInIgnoredBots.union(snap.ignoredBots)
-        return blocked.contains(compact) || blocked.contains(fullCompact)
+        return tokens.contains { blocked.contains($0) }
     }
 }

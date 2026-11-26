@@ -321,10 +321,30 @@ def read_jobs(jobs_dir, now):
     return out
 
 
+_GENERIC_CATEGORY_PREFIXES = frozenset((
+    "科研", "开发", "测试", "实验", "项目", "工作", "杂项", "日常", "工具", "文档", "运维", "临时",
+    "总控台", "主控台", "research", "dev", "development", "test", "work", "project", "misc",
+    "general", "ops", "admin",
+))
+
+
 def canonical_project_name(raw):
-    stem = (raw or "").strip()
+    stem = re.sub(r"^[★☆•●◆▪·\s]+", "", (raw or "").strip()).strip()
     if not stem:
         return ""
+    split_pos = [i for i in (stem.find("｜"), stem.find("|")) if i >= 0]
+    if split_pos:
+        idx = min(split_pos)
+        left = re.sub(r"^[★☆•●◆▪·\s]+", "", stem[:idx]).strip()
+        right = re.sub(r"^[★☆•●◆▪·\s]+", "", stem[idx + 1:]).strip()
+        if not left:
+            stem = right
+        elif not right:
+            stem = left
+        elif left.lower() in _GENERIC_CATEGORY_PREFIXES:
+            stem = right
+        else:
+            stem = left
     tok = _compact_token(stem)
     low = stem.lower()
     for proj in load_project_registry():
@@ -1120,11 +1140,11 @@ def build_board(agy_projects, inputs, now):
         if shell.get("source_kind") == "agy_ops":
             if shell.get("pending_count"):
                 kind = "owner"
-            elif counts["running"] or board.get("status_kind") == "active":
+            elif counts["running"]:
                 kind = "active"
             elif counts["failed"]:
                 kind = "blocked"
-            elif counts["review"] or counts["waiting"]:
+            elif counts["review"] or counts["waiting"] or board.get("status_kind") == "active":
                 kind = "waiting"
             else:
                 kind = "idle"
@@ -1479,6 +1499,8 @@ def selftest():
         try:
             assert canonical_project_name("psim") == "PhotonSim"
             assert canonical_project_name("psim-w12") == "PhotonSim"
+            assert canonical_project_name("Web AI Hub｜修复与内嵌浏览器（已装）") == "Web AI Hub"
+            assert canonical_project_name("★ 总控台｜小雪") == "小雪"
             assert pkey("psim") == "photonsim"
             out_ext = collect(tools, qq, cache, now=now, ps_text="", ops_dir=ops_dir, shared_dir=shared_dir)
             psim_proj = next(p for p in out_ext["projects"] if p["name"] == "PhotonSim")

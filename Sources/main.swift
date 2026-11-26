@@ -3748,6 +3748,72 @@ if CommandLine.arguments.contains("--selftest") {
             let loaded = NotchHUDController.loadDismissedExpiries(defaults: testDefaults, now: nowTS)
             precondition(loaded[qIssue1.id] == resetAt + 120 && loaded["stale:old"] == nil, "persisted dismissals keep active entries and prune expired ones")
         }
+
+        // 5h) Project split-label parsing, explicit title override, worker dedup/exited exclusion,
+        // agent-report project re-attribution, footer/top reconciliation, and stale HANDOFF status gating.
+        precondition(OrcaMonitor.canonicalProjectName("Web AI Hub｜修复与内嵌浏览器（已装）", repo: "web-ai-hub") == "Web AI Hub")
+        precondition(OrcaMonitor.canonicalProjectKey("Web AI Hub｜修复与内嵌浏览器（已装）", repo: "web-ai-hub") == OrcaMonitor.canonicalProjectKey("web-ai-hub"))
+        precondition(OrcaMonitor.isResidentBotProject("★ 总控台｜小雪"))
+        precondition(OrcaMonitor.isResidentBotProject("小雪｜常驻助手"))
+        precondition(OrcaMonitor.canonicalProjectName("★ DSE＋SpliceKV｜主会话", repo: "dse_harness", title: "DGT｜依赖图架构探索") == "DGT")
+        precondition(OrcaMonitor.canonicalProjectName("★ DSE＋SpliceKV｜主会话", repo: "dse_harness", title: "AGY｜上下文与编排模型修复") == "AGY")
+        precondition(OrcaMonitor.canonicalProjectName("Swarm mac session collaboration", repo: "dse-harness", title: "hetero_dag｜Gen1负向假说验证") == "hetero_dag")
+        precondition(OrcaMonitor.canonicalProjectName("★ DSE＋SpliceKV｜主会话", repo: "dse_harness", title: "pytest -q | head -n 20") == "DSE-RSI", "ASCII shell pipe must not override repo")
+        precondition(OrcaMonitor.canonicalProjectName("★ DSE＋SpliceKV｜主会话", repo: "dse_harness", title: "WaveNet｜声学建模") == "WaveNet", "WaveNet must not be blocked by stage prefix guard")
+        precondition(!OrcaMonitor.isResidentBotProject("RealProj｜WSL"), "RealProj｜WSL must not match resident bot on right side")
+        precondition(ProjectRegistry.repoFromWorkspacePath("/Volumes/remote/project/orca/workspaces/vibedeck/wt1") == "vibedeck")
+
+        let borrowedAgentsJSON = """
+        {"ok":true,"result":{"agents":[
+          {"orcaSessionId":"s_dgt","agent":"antigravity","state":"working","worktreeId":"e9::/tmp/dse-rsi","paneKey":"tab_shared:pane_dgt","workspace":"★ DSE＋SpliceKV｜主会话","repo":"dse_harness","title":"DGT｜依赖图架构探索","updatedAt":1795701500000},
+          {"orcaSessionId":"s_web","agent":"claude","state":"working","worktreeId":"w_web::/Users/xixilys/orca/workspaces/web-ai-hub/larvacean","paneKey":"structured-agent-session-s_web:leaf_1","workspace":"Web AI Hub｜修复与内嵌浏览器（已装）","repo":"web-ai-hub","title":"Web AI Hub｜修复内嵌登录","updatedAt":1795701600000}
+        ]}}
+        """.data(using: .utf8)
+        let borrowedWTJSON = """
+        {"ok":true,"result":{"worktrees":[
+          {"worktreeId":"w_web::/Users/xixilys/orca/workspaces/web-ai-hub/larvacean","displayName":"Web AI Hub｜修复与内嵌浏览器（已装）","repo":"web-ai-hub","agents":[]}
+        ]}}
+        """.data(using: .utf8)
+        let mixedWorkersJSON = """
+        {"ok":true,"result":{"workers":[
+          {"dispatchId":"w_dup_struct","taskId":"task_dup","state":"ready","outcome":"in_progress","liveness":"live","agent":"claude/sonnet","terminal":"structworker_123","terminalState":"active","workspace":"w_web::/Users/xixilys/orca/workspaces/web-ai-hub/larvacean"},
+          {"dispatchId":"w_settled_outcome","taskId":"task_done","state":"ready","outcome":"succeeded","liveness":"unverifiable","agent":"codex","terminal":"structworker_456","terminalState":"retained","workspace":"w_web::/Users/xixilys/orca/workspaces/web-ai-hub/larvacean"},
+          {"dispatchId":"w_exited_ghost","taskId":"task_ghost","state":"ready","outcome":"in_progress","liveness":"exited","agent":"codex","terminal":"structworker_999","terminalState":"retained","workspace":"o_ota::/Volumes/remote/orca/workspaces/ota_counter/wolffish"}
+        ]}}
+        """.data(using: .utf8)
+        let mixedMerged = OrcaMonitor.mergeSnapshot(
+            localAgentsJSON: borrowedAgentsJSON, localWorktreesJSON: borrowedWTJSON, localInboxJSON: nil,
+            localTerminals: [], localWorkersJSON: mixedWorkersJSON, macLatencyMs: 5, macUpdatedAt: nowTS, agyScan: nil,
+            wslOrcaAgentsJSON: nil, wslOrcaWorktreesJSON: nil, wslOrcaInboxJSON: nil, wslOrcaWorkersJSON: nil,
+            wslOrcaLatencyMs: nil, wslOrcaUpdatedAt: nil, wslOrcaError: nil, hasWSLEnvironment: false,
+            remoteProbes: [:], remoteErrors: [:], remoteUpdatedAt: [:], dismissed: [:], now: nowTS
+        )
+        precondition(mixedMerged.tasks.count == 2, "structured worker must dedup and exited worker must be dropped, got \(mixedMerged.tasks.count)")
+        precondition(mixedMerged.tasks.contains { $0.project == "DGT" } && mixedMerged.tasks.contains { $0.project == "Web AI Hub" })
+        precondition(!mixedMerged.tasks.contains { $0.project == "larvacean" || $0.project == "wolffish" })
+
+        let dgtReport = AgentStatusItem(
+            id: "dgt:boost", project: "DGT", lane: "boost-theory", state: .running,
+            summary: "推演中", progress: "1/3", source: "AGY", model: "", host: .mac,
+            pid: nil, filePath: nil, cwd: "/Volumes/remote/project/DGT",
+            terminalHandle: nil, paneKey: "tab_shared:pane_dgt", worktreeId: nil, environment: nil,
+            updatedAt: nowTS, expiresAt: nowTS + 300
+        )
+        let reattributed = OrcaMonitor.withBotAlertsAndStatuses(mixedMerged, alerts: [], statuses: [dgtReport], now: nowTS)
+        let liveReattributed = NotchHUDController.liveRunningTasks(from: reattributed)
+        let collectorSum = reattributed.collectors.filter(\.reachable).map(\.activeCount).reduce(0, +)
+        precondition(collectorSum == liveReattributed.count, "footer collector counts must equal top running count")
+
+        let dgtTask = liveReattributed.first(where: { $0.project == "DGT" })!
+        let plainDgt = NotchPlainText.plainRunningTaskTitle(dgtTask)
+        precondition(plainDgt.label == "依赖图架构探索", "expected concise task label, got \(plainDgt.label)")
+
+        let staleActiveMBJSON = """
+        {"generated_at":1800000000,"board":[{"key":"dsersi","name":"DSE-RSI","status_kind":"active","worktree_count":1,"lane_count":0,"active_agents":0,"model_mix":[],"counts":{},"lanes":[],"shell":{"name":"DSE-RSI","status_kind":"active","board":{"now":"旧单测收尾","status":"推进中","status_kind":"active","progress_at":1799990000}}}]}
+        """.data(using: .utf8)!
+        let staleActiveMB = try! MainlineMonitor.decodeRoot(staleActiveMBJSON)
+        let staleCards = NotchHUDController.projectCards(from: OrcaSnapshot(), runningTasks: [], mainline: staleActiveMB, pausedProjects: [:])
+        precondition(staleCards.first?.status == .waiting, "0 running tasks & 0 activeAgents must not render green running from static HANDOFF")
     }
 
     print("新增纯函数、Tab 迁移、Agy/Orca/NotchHUD 自测通过")
