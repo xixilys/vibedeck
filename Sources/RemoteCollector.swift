@@ -641,6 +641,7 @@ enum RemoteCollector {
         var line: String
         var category: String
         var question: String
+        var source: String = ""
     }
 
     struct RemoteSchedSummary: Equatable {
@@ -665,6 +666,8 @@ enum RemoteCollector {
         /// Raw `lanes` (processes grouped by work directory) and sched `active_runs`, forwarded as-is to the lane board.
         var lanesJSON: Data? = nil
         var schedRunsJSON: Data? = nil
+        /// ARR-HQ summary folded into the sched block by the collector (nil when ARR-HQ is not installed).
+        var arrHQJSON: Data? = nil
         var laneCount: Int = 0
         var laneProcCount: Int = 0
     }
@@ -771,7 +774,8 @@ enum RemoteCollector {
                 project: (a["project"] as? String) ?? "",
                 line: (a["line"] as? String) ?? "",
                 category: (a["category"] as? String) ?? "",
-                question: (a["question"] as? String) ?? ""
+                question: (a["question"] as? String) ?? "",
+                source: (a["source"] as? String) ?? ""
             )
         }
         let warnings = (rawSched["warnings"] as? [String]) ?? []
@@ -799,6 +803,7 @@ enum RemoteCollector {
             sched: sched,
             lanesJSON: try? JSONSerialization.data(withJSONObject: rawLanes),
             schedRunsJSON: try? JSONSerialization.data(withJSONObject: rawRuns),
+            arrHQJSON: (rawSched["arr_hq"] as? [String: Any]).flatMap { try? JSONSerialization.data(withJSONObject: $0) },
             laneCount: rawLanes.count,
             laneProcCount: rawLanes.reduce(0) { $0 + ((($1["proc_count"] as? NSNumber)?.intValue) ?? 0) }
         )

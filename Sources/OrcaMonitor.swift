@@ -362,6 +362,7 @@ final class OrcaMonitor: ObservableObject {
             "wsl_workers": result(rc.wslWorkerData, "workers"),
             "wsl_lanes": raw(wslProbe?.lanesJSON),
             "sched_runs": raw(wslProbe?.schedRunsJSON),
+            "arr_hq": wslProbe?.arrHQJSON.flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? NSNull(),
         ]
         return (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
     }
@@ -1848,7 +1849,8 @@ final class OrcaMonitor: ObservableObject {
                     id: pid,
                     kind: .approval,
                     title: [ask.project, ask.line].filter { !$0.isEmpty }.joined(separator: " · "),
-                    subtitle: "sched · \(ask.category.isEmpty ? "ask" : ask.category)",
+                    subtitle: (ask.source == "arr-hq" ? L("ARR-HQ 等你定", "ARR-HQ asks") : L("调度器等你定", "Scheduler asks"))
+                        + (ask.category.isEmpty ? "" : " · \(ask.category)"),
                     preview: compactText(ask.question),
                     worktreeId: nil,
                     paneKey: nil,
@@ -2230,6 +2232,7 @@ final class OrcaMonitor: ObservableObject {
             "mac_worktrees": result(wt, "worktrees"), "mac_workers": result(wk, "workers"),
             "wsl_worktrees": result(wwt, "worktrees"), "wsl_workers": result(wwk, "workers"),
             "wsl_lanes": raw(probe?.lanesJSON), "sched_runs": raw(probe?.schedRunsJSON),
+            "arr_hq": probe?.arrHQJSON.flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? NSNull(),
         ]
         return (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
     }

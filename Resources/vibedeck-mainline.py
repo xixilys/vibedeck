@@ -604,6 +604,48 @@ def wsl_lane_row(lane, project_hint=""):
                     detail={"wsl_lane": lane, "path": lane.get("path")})
 
 
+PROJECT_ALIASES = {"dgt": "diagrtl"}
+ARR_STEPS = (("PROPOSE", "提出研究假设"), ("DESIGN_REVIEW", "实验设计评审"), ("CODE", "写代码"),
+             ("CPU_GATE", "CPU 仿真门槛检查"), ("IMPL_REVIEW", "代码实现评审"), ("EXP_SCREEN", "实验初筛"),
+             ("EXP_CONFIRM", "实验复核"), ("RESULT_REVIEW", "实验结果评审"), ("BLIND_AUDIT", "跨模型盲审"),
+             ("RECONCILE", "合并各方结论"), ("DEC:EVIDENCE_UPDATE", "研究负责人根据新证据调整方向"),
+             ("DEC:DIRECTOR_ADJUDICATION", "研究负责人裁决分歧"), ("DEC:INITIAL_PLANNING", "研究负责人定初始计划"),
+             ("DEC:FAIL_GATE", "研究负责人处理没过的门槛"), ("DEC:HUMAN_GUIDANCE", "研究负责人落实主人的指示"),
+             ("DEC:", "研究负责人做决定"))
+
+
+def arr_lane(run, wl=None):
+    """One ARR-HQ run (automatic research loop on WSL) as a lane, in plain words."""
+    title = str(run.get("title") or "")
+    step = title.split(" · ", 1)[0].strip()
+    step_text = next((zh for code, zh in ARR_STEPS if step.upper().startswith(code)), step or "运行中")
+    model = model_label(run.get("agent"), run.get("model"))
+    agent = (run.get("agent") or "").lower()
+    agents = [model] if model else ([] if agent in ("arr-hq", "", "deterministic") else [run.get("agent")])
+    effort = run.get("effort") or ""
+    attempt = re.search(r"\ba(\d+)\b", run.get("child_step") or "")
+    parts = []
+    if attempt and int(attempt.group(1)) > 1:
+        parts.append("第 %s 次尝试" % attempt.group(1))
+    if effort:
+        parts.append("思考强度 %s" % effort)
+    if not agents:
+        parts.append("自动脚本，不用模型")
+    if run.get("log_tail"):
+        parts.append("最新输出：" + _plain(run["log_tail"], 120))
+    doing = "，".join(parts) or "进行中"
+    status = (run.get("status") or "running").lower()
+    st, st_text = ("running", "跑着") if status == "running" else (("failed", "失败") if status == "failed" else ("review", "完成待验收"))
+    note = "ARR-HQ 自动科研的一步：%s\n原始步骤名：%s（%s）" % (step_text, title or "—", run.get("child_step") or "—")
+    detail = {"note": note, "cmd": run.get("command") or "", "cwd": run.get("cwd") or "",
+              "path": (wl or {}).get("path") or run.get("worktree") or run.get("cwd") or "", "log": run.get("log_path") or None}
+    if wl:
+        detail["wsl_lane"] = wl
+    return new_lane(id="arr:" + str(run.get("id")), kind="arr", host="wsl", name=step_text,
+                    subtitle="ARR-HQ 自动科研", agents=agents, doing=doing, started_at=run.get("started_at"),
+                    last_activity_at=run.get("last_output_at"), status=st, status_text=st_text, detail=detail)
+
+
 def build_board(agy_projects, inputs, now):
     """Group every parallel lane under a project. Inputs come from VibeDeck (already-fetched Orca/WSL JSON)."""
     projects = {}
@@ -705,31 +747,48 @@ def build_board(agy_projects, inputs, now):
                     consumed_wsl.add(lp)
             p["lanes"].append(job_lane(ap["name"], j, wl, now))
 
-    # WSL work directories not already shown as a worktree or a job
-    for path, lane in wsl_lanes.items():
-        if path in consumed_wsl:
-            continue
-        repo = repo_of(path)
-        if not repo:
-            root = os.path.basename(lane.get("root") or "")
-            stem = pkey(re.sub(r"[-_](dev|work|tmp)$", "", root))
-            repo = next((k for k in order if stem and (k.startswith(stem) or stem.startswith(k))), "") or OTHER_WSL
-            target = projects[repo] if repo in projects else proj(repo)
-        else:
-            target = proj(repo)
-        target["lanes"].append(wsl_lane_row(lane))
+    def project_for(name):
+        """A board project for a short project name from WSL (sched / ARR-HQ), by alias then prefix."""
+        stem = pkey(re.sub(r"[-_](be|fe|eval|dev|work|tmp)$", "", name or ""))
+        stem = PROJECT_ALIASES.get(stem, stem)
+        key = next((k for k in order if stem and (k.startswith(stem) or stem.startswith(k))), "")
+        return projects[key] if key else None
 
+    # Scheduler and ARR-HQ runs; an ARR-HQ run takes over the WSL work directory of its own task
     for run in inputs.get("sched_runs") or []:
         if not isinstance(run, dict):
             continue
-        stem = pkey(re.sub(r"[-_](be|fe|eval)$", "", run.get("project") or ""))
-        key = next((k for k in order if stem and (k.startswith(stem) or stem.startswith(k))), "")
-        target = projects[key] if key else proj(run.get("project") or "sched")
+        target = project_for(run.get("project")) or proj(run.get("project") or "sched")
+        if (run.get("kind") or "") == "arr-hq":
+            wl = None
+            tid = str(run.get("id") or "").split(":", 1)[-1]
+            for path, lane in wsl_lanes.items():
+                base = re.sub(r"_a\d+_[0-9a-f]+$|_a\d+$", "", os.path.basename(path))
+                if path not in consumed_wsl and base and tid and (tid.startswith(base) or base.startswith(tid)):
+                    wl = lane
+                    consumed_wsl.add(path)
+                    break
+            target["lanes"].append(arr_lane(run, wl))
+            continue
         target["lanes"].append(new_lane(id="sched:" + str(run.get("id")), kind="sched", host="wsl",
                                         name=_plain(run.get("title") or run.get("id"), 80), subtitle="调度器",
                                         agents=[model_label(run.get("agent"), run.get("model")) or run.get("agent") or ""],
                                         doing=_plain(run.get("child_step") or "", 160), started_at=run.get("started_at"),
                                         status="running", status_text="跑着", detail={"sched": run}))
+
+    # WSL work directories not already shown as a worktree, a job or an ARR-HQ run
+    for path, lane in wsl_lanes.items():
+        if path in consumed_wsl:
+            continue
+        repo = repo_of(path)
+        if repo:
+            target = proj(repo)
+        elif lane.get("project"):
+            target = project_for(lane["project"]) or proj(lane["project"])
+        else:
+            root = os.path.basename(lane.get("root") or "")
+            target = project_for(root) or proj(OTHER_WSL)
+        target["lanes"].append(wsl_lane_row(lane))
 
     out = []
     rank = {"running": 0, "waiting": 1, "review": 2, "failed": 3, "idle": 4}
@@ -922,6 +981,7 @@ def collect(tools=DEFAULT_TOOLS, qq_dir=DEFAULT_QQ, cache_path=DEFAULT_CACHE, no
         "projects": projects,
         "board": board,
         "qq": qq_bridge(qq_dir, now, ps_text),
+        "arr_hq": (inputs or {}).get("arr_hq") if isinstance((inputs or {}).get("arr_hq"), dict) else None,
     }
 
 
@@ -1018,6 +1078,25 @@ def selftest():
         assert parse_progress_time("无", now) is None
         assert status_kind("卡住（等 GPU）") == "blocked" and status_kind("等主人") == "owner"
         assert top_items(["- 暂无", "- 无。"]) == []
+        # ARR-HQ: alias dgt -> DiagRTL, a run takes its own work directory, other ARR dirs go by project tag
+        ab = build_board([{"name": "DiagRTL"}, {"name": "SpliceKV"}], {
+            "sched_runs": [{"id": "arr-hq:tsk-hyp_1-code-a2-ab", "kind": "arr-hq", "agent": "claude", "model": "claude-sonnet-5-5",
+                            "effort": "medium", "project": "dgt", "title": "CODE · x", "child_step": "CODE a2", "status": "running",
+                            "started_at": now - 60},
+                           {"id": "arr-hq:tsk-g-cpu_gate-a1-cd", "kind": "arr-hq", "agent": "arr-hq", "model": "",
+                            "project": "splicekv", "title": "CPU_GATE · g", "child_step": "CPU_GATE a1", "status": "running"}],
+            "wsl_lanes": [{"path": "/mnt/wsl/d/work/arr-wt-scratch/dgt/tsk-hyp_1-code-a2-ab_a2_ff", "name": "tsk-hyp_1-code-a2-ab_a2_ff",
+                           "root": "/mnt/wsl/d", "project": "dgt", "proc_count": 2},
+                          {"path": "/mnt/wsl/d/work/arr-wt/splicekv/arr/splicekv/goal-s", "name": "goal-s", "root": "/mnt/wsl/d",
+                           "project": "splicekv", "proc_count": 1}]}, now)
+        byname = {p["name"]: p for p in ab}
+        dl = byname["DiagRTL"]["lanes"]
+        assert len(dl) == 1 and dl[0]["kind"] == "arr" and dl[0]["name"] == "写代码" and dl[0]["agents"] == ["Sonnet"], dl
+        assert dl[0]["detail"]["path"].endswith("_a2_ff") and "第 2 次尝试" in dl[0]["doing"], dl[0]
+        sl = sorted(l["kind"] for l in byname["SpliceKV"]["lanes"])
+        assert sl == ["arr", "wsl"], byname["SpliceKV"]["lanes"]
+        assert next(l for l in byname["SpliceKV"]["lanes"] if l["kind"] == "arr")["agents"] == []
+        assert "dgt" not in [p["key"] for p in ab]
     print("mainline selftest ok")
 
 

@@ -1824,10 +1824,15 @@ def _collect_wsl_proc_tasks(now, proc_root="/proc", scratch_root="/mnt/wsl/wsl-s
     return tasks, recent_tasks, hub_info, lanes
 
 _LANE_RES = (
+    # ARR-HQ worktrees: arr-wt/<project>/arr/<project>/<goal|hyp>, arr-wt-{scratch,ro}/<project>/<task>
+    re.compile(r"(/mnt/wsl/[^/]+/work/arr-wt/[^/]+/arr/[^/]+/[^/]+)"),
+    re.compile(r"(/mnt/wsl/[^/]+/work/arr-wt-(?:scratch|ro)/[^/]+/[^/]+)"),
+    re.compile(r"(/mnt/wsl/[^/]+/work/arr-sandboxes/[^/]+)"),
     re.compile(r"(/mnt/wsl/[^/]+/work/[^/]+)"),
     re.compile(r"(/(?:home/[^/]+|root)/orca/workspaces/[^/]+/[^/]+)"),
     re.compile(r"(/home/[^/]+/\.sched/(?:work|runs|worktrees)/[^/]+)"),
 )
+_ARR_LANE_PROJECT = re.compile(r"/work/arr-(?:wt|wt-scratch|wt-ro|sandboxes)/([^/]+)")
 _LANE_CPU_CACHE = "/tmp/vibedeck-lane-cpu.json"
 
 def _lane_of(text):
@@ -1919,6 +1924,7 @@ def _group_wsl_lanes(procs, children, tasks, now, cpu_cache_path=None):
             "path": path,
             "name": os.path.basename(path),
             "root": path.split("/work/")[0] if "/work/" in path else os.path.dirname(path),
+            "project": (_ARR_LANE_PROJECT.search(path).group(1) if _ARR_LANE_PROJECT.search(path) else ""),
             "proc_count": len(rows),
             "cpu_pct": round(sum(r["cpu_pct"] for r in rows), 1),
             "rss_mb": round(sum(r["rss_mb"] or 0 for r in rows), 1),
@@ -2083,11 +2089,121 @@ def _collect_sched_summary(home, now, cache_path="/tmp/vibedeck-sched-summary-ca
             pass
     return summary
 
+ARR_HQ_FRESH_S = 120
+_ARR_BLOCK_TEXT = (("BLOCKED_REVIEW_QUORUM", "评审凑不齐人数，卡住了"), ("BLOCKED_INFRA", "机器或服务出问题，卡住了"),
+                   ("BLOCKED_ENV", "运行环境出问题，卡住了"), ("BLOCKED_QUOTA", "模型额度不够，卡住了"),
+                   ("BLOCKED_POLICY", "被规则拦下，卡住了"))
+
+def _collect_arr_hq(home, now):
+    """ARR-HQ exports ~/.arr-hq/vibedeck_state.json (runs already in the sched row shape).
+    Returns None when ARR-HQ is not installed; runs are only trusted while the snapshot is fresh."""
+    path = os.path.join(home, ".arr-hq", "vibedeck_state.json")
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    doc = _read_json_bounded([path], 2 * 1024 * 1024)
+    if not isinstance(doc, dict):
+        return {"present": True, "fresh": False, "warnings": ["ARR-HQ 状态文件读不出来"]}
+    sampled = doc.get("sampled_at")
+    ref = float(sampled) if isinstance(sampled, (int, float)) else float(st.st_mtime)
+    age = max(0, int(now - ref))
+    hub_alive = doc.get("hub_alive") is True
+    fresh = age <= ARR_HQ_FRESH_S
+    warnings = []
+    if not fresh:
+        warnings.append("ARR-HQ 状态已 %d 分钟没更新，运行项不再显示" % max(1, age // 60))
+    elif not hub_alive:
+        warnings.append("ARR-HQ 控制器没在运行")
+    for w in doc.get("warnings") or []:
+        if isinstance(w, str) and w:
+            plain = w
+            for code, zh in _ARR_BLOCK_TEXT:
+                if code in plain:
+                    plain = plain.replace(code, "%s（%s）" % (zh, code))
+                    break
+            warnings.append("ARR-HQ " + plain[:160])
+
+    def rows(key, limit):
+        out = []
+        for r in doc.get(key) or []:
+            if isinstance(r, dict) and r.get("id"):
+                r = dict(r)
+                r.setdefault("kind", "arr-hq")
+                out.append(r)
+        return out[:limit]
+
+    goals = doc.get("goals_efficiency") if isinstance(doc.get("goals_efficiency"), dict) else {}
+    active_goals = sorted(g for g, v in goals.items() if isinstance(v, dict) and str(v.get("status") or "").upper() == "ACTIVE")
+    asks = []
+    for a in doc.get("open_asks") or []:
+        if isinstance(a, dict) and a.get("id"):
+            asks.append({"id": str(a["id"]), "project": str(a.get("project") or ""), "line": str(a.get("line") or ""),
+                         "category": str(a.get("category") or ""), "question": str(a.get("question") or "")[:240],
+                         "source": "arr-hq"})
+    return {
+        "present": True,
+        "fresh": fresh,
+        "hub_alive": hub_alive,
+        "state_age_s": age,
+        "budget_text": str(doc.get("budget_text") or "") or None,
+        "active_goals": active_goals,
+        "active_runs": rows("active_runs", 24) if fresh else [],
+        "recent_runs": rows("recent_runs", 8) if fresh else [],
+        "open_asks": asks[:8],
+        "warnings": warnings[:8],
+    }
+
+def _merge_arr_hq(sched, arr):
+    """Fold ARR-HQ into the sched block VibeDeck already reads; the sched hub's own fields stay as they are."""
+    if not arr:
+        return sched
+    out = dict(sched or {})
+    if not out.get("present"):
+        out["present"] = True
+        out["hub_alive"] = bool(arr.get("hub_alive"))
+        out["state_age_s"] = arr.get("state_age_s")
+    out["active_runs"] = list(out.get("active_runs") or []) + list(arr.get("active_runs") or [])
+    recent = list(out.get("recent_runs") or []) + list(arr.get("recent_runs") or [])
+    recent.sort(key=lambda x: x.get("last_output_at") or 0, reverse=True)
+    out["recent_runs"] = recent[:8]
+    out["open_asks"] = list(out.get("open_asks") or []) + list(arr.get("open_asks") or [])
+    out["warnings"] = (list(arr.get("warnings") or []) + list(out.get("warnings") or []))[:12]
+    out["arr_hq"] = {k: arr.get(k) for k in ("present", "fresh", "hub_alive", "state_age_s", "budget_text", "active_goals")}
+    out["arr_hq"]["active_runs"] = len(arr.get("active_runs") or [])
+    out["arr_hq"]["warnings"] = list(arr.get("warnings") or [])
+    return out
+
+def _absorb_arr_processes(tasks, runs):
+    """An agent process running inside an ARR-HQ task worktree is that ARR-HQ run, not a second task:
+    hand its pid / memory / real cwd to the run and drop it from the process task list."""
+    by_tid = {}
+    for r in runs:
+        if r.get("kind") == "arr-hq":
+            by_tid[str(r.get("id") or "").split(":", 1)[-1]] = r
+    if not by_tid:
+        return tasks
+    kept = []
+    for t in tasks:
+        lane = _lane_of(t.get("cwd") or "") or ""
+        base = re.sub(r"_a\d+_[0-9a-f]+$|_a\d+$", "", os.path.basename(lane)) if _ARR_LANE_PROJECT.search(lane) else ""
+        run = next((r for tid, r in by_tid.items() if base and (tid.startswith(base) or base.startswith(tid))), None)
+        if run is None:
+            kept.append(t)
+            continue
+        for k in ("pid", "rss_mb", "log_path", "log_tail", "out_bytes"):
+            if t.get(k) and not run.get(k):
+                run[k] = t[k]
+        run["worktree"] = t.get("cwd") or ""
+    return kept
+
 def collect_tasks(home, now=None, proc_root="/proc", scratch_root="/mnt/wsl/wsl-scratch", cache_path="/tmp/vibedeck-sched-summary-cache.json"):
     ts_now = time.time() if now is None else float(now)
     vitals = _collect_host_vitals(home, proc_root=proc_root, scratch_root=scratch_root)
     tasks, recent_tasks, hub_info, lanes = _collect_wsl_proc_tasks(ts_now, proc_root=proc_root, scratch_root=scratch_root)
     sched = _collect_sched_summary(home, ts_now, cache_path=cache_path, hub_info=hub_info)
+    sched = _merge_arr_hq(sched, _collect_arr_hq(home, ts_now))
+    tasks = _absorb_arr_processes(tasks, sched.get("active_runs") or [])
     return {
         "sampled_at": round(ts_now, 1),
         "host_vitals": vitals,
@@ -3440,6 +3556,39 @@ def _tasks_selftest(tmp):
     assert os.path.exists(cache_path)
     res2 = collect_tasks(home_dir, now=now_ts + 5, proc_root=proc_root, scratch_root=scratch_root, cache_path=cache_path)
     assert res2["sched"]["open_asks"] == sched["open_asks"] and res2["sched"]["hub_alive"]
+    assert "arr_hq" not in res2["sched"]  # no ~/.arr-hq: nothing merged
+    # ARR-HQ snapshot is folded into the sched block, only while fresh
+    arr_dir = os.path.join(home_dir, ".arr-hq")
+    os.makedirs(arr_dir, exist_ok=True)
+    arr_doc = {"present": True, "hub_alive": True, "sampled_at": now_ts - 10, "budget_text": "ARR-HQ: 3目标在跑",
+               "active_runs": [{"id": "arr-hq:t1", "kind": "arr-hq", "agent": "claude", "model": "claude-sonnet-5-5",
+                                "project": "dgt", "title": "CODE · x", "cwd": "/mnt/wsl/dse-dev/DGT", "status": "running",
+                                "started_at": now_ts - 60}],
+               "recent_runs": [{"id": "arr-hq:t0", "status": "failed", "last_output_at": now_ts - 30}],
+               "open_asks": [{"id": "ask-arr", "project": "dse", "question": "A (推荐): go"}],
+               "warnings": ["dse goal-dse-closeout: BLOCKED_ENV"],
+               "goals_efficiency": {"goal-a": {"status": "ACTIVE"}, "goal-b": {"status": "ARCHIVED"}}}
+    with open(os.path.join(arr_dir, "vibedeck_state.json"), "w") as fh:
+        json.dump(arr_doc, fh)
+    res3 = collect_tasks(home_dir, now=now_ts + 5, proc_root=proc_root, scratch_root=scratch_root, cache_path=cache_path)
+    s3 = res3["sched"]
+    assert [r["id"] for r in s3["active_runs"]] == [sched["active_runs"][0]["id"], "arr-hq:t1"], s3["active_runs"]
+    assert s3["hub_alive"] and s3["arr_hq"]["fresh"] and s3["arr_hq"]["active_goals"] == ["goal-a"]
+    assert any(a["id"] == "ask-arr" and a["source"] == "arr-hq" for a in s3["open_asks"])
+    assert s3["warnings"][0] == "ARR-HQ dse goal-dse-closeout: 运行环境出问题，卡住了（BLOCKED_ENV）", s3["warnings"]
+    assert any(r["id"] == "arr-hq:t0" for r in s3["recent_runs"])
+    res4 = collect_tasks(home_dir, now=now_ts + 600, proc_root=proc_root, scratch_root=scratch_root, cache_path=cache_path)
+    s4 = res4["sched"]
+    assert not any(r["id"].startswith("arr-hq:") for r in s4["active_runs"]) and not s4["arr_hq"]["fresh"]
+    assert "没更新" in s4["warnings"][0], s4["warnings"]
+    os.remove(os.path.join(arr_dir, "vibedeck_state.json"))
+    tk = [{"id": "p1", "cwd": "/mnt/wsl/d/work/arr-wt-scratch/dgt/tsk-1-code-a2-ab_a2_ff", "pid": 7, "rss_mb": 300.0},
+          {"id": "p2", "cwd": "/home/u/orca/workspaces/r/w", "pid": 8}]
+    rn = [{"id": "arr-hq:tsk-1-code-a2-ab", "kind": "arr-hq"}]
+    assert [t["id"] for t in _absorb_arr_processes(tk, rn)] == ["p2"] and rn[0]["pid"] == 7 and rn[0]["worktree"].endswith("_ff")
+    assert _lane_of("/mnt/wsl/dse-dev/work/arr-wt/dgt/arr/dgt/hyp_1/src/x.py") == "/mnt/wsl/dse-dev/work/arr-wt/dgt/arr/dgt/hyp_1"
+    assert _lane_of("/mnt/wsl/dse-dev/work/arr-wt-scratch/dse/tsk-1_a1/x") == "/mnt/wsl/dse-dev/work/arr-wt-scratch/dse/tsk-1_a1"
+    assert _ARR_LANE_PROJECT.search("/mnt/wsl/dse-dev/work/arr-wt/dgt/arr/dgt/hyp_1").group(1) == "dgt"
     captured_out = io.StringIO()
     old_expand = os.path.expanduser
     old_collect_tasks = globals()["collect_tasks"]

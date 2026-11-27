@@ -155,6 +155,7 @@ struct MBLane: Decodable, Equatable, Identifiable {
         case "swarm": return L("蜂群", "Swarm")
         case "wsl": return L("WSL 工作目录", "WSL work dir")
         case "sched": return L("调度器任务", "Scheduler run")
+        case "arr": return L("ARR-HQ 自动科研", "ARR-HQ research step")
         default: return kind
         }
     }
@@ -191,15 +192,29 @@ struct MBQQ: Decodable, Equatable {
     var lastInboundAt: Double?
 }
 
+/// ARR-HQ (automatic research loop on WSL), as summarised by the WSL collector.
+struct MBArr: Decodable, Equatable {
+    var present: Bool?
+    var fresh: Bool?
+    var hubAlive: Bool?
+    var stateAgeS: Int?
+    var budgetText: String?
+    var activeGoals: [String]?
+    var activeRuns: Int?
+    var warnings: [String]?
+}
+
 struct MBRoot: Decodable, Equatable {
     var generatedAt: Double
     var toolsPresent: Bool?
     var board: [MBLossy<MBProject>]
     var qq: MBQQ?
+    var arrHq: MBLossy<MBArr>?
 
     var projects: [MBProject] { board.compactMap(\.value) }
+    var arr: MBArr? { arrHq?.value }
 
-    static func == (a: MBRoot, b: MBRoot) -> Bool { a.projects == b.projects && a.qq == b.qq }
+    static func == (a: MBRoot, b: MBRoot) -> Bool { a.projects == b.projects && a.qq == b.qq && a.arr == b.arr }
 }
 
 struct MBLaneExtra: Decodable, Equatable {
@@ -514,6 +529,7 @@ struct MainlineBoardView: View {
                             "Gemini usage of the agy round shells today at Google's official API prices; background jobs' own models are not included."))
             }
             qqChip(now: now)
+            arrChip()
             Spacer(minLength: 4)
             Button { monitor.refreshNow(); OrcaMonitor.shared.refreshNow(includeRemote: true) } label: {
                 Label(L("刷新", "Refresh"), systemImage: "arrow.clockwise")
@@ -545,6 +561,30 @@ struct MainlineBoardView: View {
                 Text(text).font(.system(size: 11)).foregroundStyle(MBStyle.ink2)
             }
             .help(qq.lastInboundAt.map { L("最近一次收到 QQ 消息：", "Last QQ message received: ") + MBFormat.ago($0, now: now) } ?? "")
+        }
+    }
+
+    @ViewBuilder
+    private func arrChip() -> some View {
+        if let a = monitor.root?.arr, a.present == true {
+            let goals = a.activeGoals?.count ?? 0
+            let runs = a.activeRuns ?? 0
+            let problems = (a.warnings ?? []).filter { !$0.contains("没更新") && !$0.contains("没在运行") }
+            let (text, color): (String, Color) = {
+                if a.fresh != true {
+                    return (L("ARR-HQ 状态 \(MBFormat.elapsed(Double(a.stateAgeS ?? 0))) 没更新", "ARR-HQ stale for \(MBFormat.elapsed(Double(a.stateAgeS ?? 0)))"), Color(red: 1.0, green: 0.45, blue: 0.40))
+                }
+                if a.hubAlive != true { return (L("ARR-HQ 控制器没在运行", "ARR-HQ controller down"), Color(red: 1.0, green: 0.45, blue: 0.40)) }
+                let base = L("ARR-HQ 自动科研：\(goals) 个目标、\(runs) 步在跑", "ARR-HQ: \(goals) goals, \(runs) steps running")
+                if !problems.isEmpty { return (base + L(" · \(problems.count) 个问题", " · \(problems.count) issues"), Color(red: 1.0, green: 0.82, blue: 0.30)) }
+                return (base, Color(red: 0.32, green: 0.86, blue: 0.52))
+            }()
+            HStack(spacing: 4) {
+                Circle().fill(color).frame(width: 7, height: 7)
+                Text(text).font(.system(size: 11)).foregroundStyle(MBStyle.ink2)
+            }
+            .help(([a.budgetText].compactMap { $0 } + (a.activeGoals ?? []).map { L("在跑的目标：", "Goal: ") + $0 } + (a.warnings ?? []))
+                .joined(separator: "\n"))
         }
     }
 
