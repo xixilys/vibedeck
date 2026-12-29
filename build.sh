@@ -16,10 +16,11 @@ rm -f "${OUTPUT_DIR}/${APP_NAME}" "${OUTPUT_DIR}/${APP_NAME}"-* "${OUTPUT_DIR}/V
 
 # 默认 Universal（Apple Silicon + Intel）；本地调试可 ARCHS=arm64 ./build.sh 只编一份
 ARCHS="${ARCHS:-arm64 x86_64}"
-for ARCH in ${ARCHS}; do
+build_arch() {
+    local ARCH="$1"
     echo "    - ${ARCH}"
     clang -O2 -target "${ARCH}-apple-macosx14.0" -c Sources/FanSMC.c -o "${OUTPUT_DIR}/FanSMC-${ARCH}.o"
-    swiftc -O -swift-version 5 \
+    swiftc -O -wmo -num-threads 4 -swift-version 5 \
         -target "${ARCH}-apple-macosx14.0" \
         -framework Cocoa \
         -framework SwiftUI \
@@ -75,7 +76,7 @@ for ARCH in ${ARCHS}; do
         Sources/main.swift \
         "${OUTPUT_DIR}/FanSMC-${ARCH}.o" \
         -o "${OUTPUT_DIR}/${APP_NAME}-${ARCH}"
-    swiftc -O -swift-version 5 \
+    swiftc -O -wmo -num-threads 4 -swift-version 5 \
         -target "${ARCH}-apple-macosx14.0" \
         -framework Foundation -framework IOKit -framework Security \
         -import-objc-header Sources/FanSMC.h \
@@ -83,7 +84,22 @@ for ARCH in ${ARCHS}; do
         FanHelper/SelfTest.swift FanHelper/main.swift \
         "${OUTPUT_DIR}/FanSMC-${ARCH}.o" \
         -o "${OUTPUT_DIR}/VibeDeckFanHelper-${ARCH}"
+}
+
+# 各架构互不依赖，并行编译；函数在 && / || / if 里会失去 set -e，所以放进独立子 shell 再逐个 wait
+PIDS=()
+for ARCH in ${ARCHS}; do
+    ( build_arch "${ARCH}" ) &
+    PIDS+=("$!")
 done
+BUILD_FAILED=0
+for PID in "${PIDS[@]}"; do
+    wait "${PID}" || BUILD_FAILED=1
+done
+if [ "${BUILD_FAILED}" -ne 0 ]; then
+    echo "==> 编译失败" >&2
+    exit 1
+fi
 lipo -create "${OUTPUT_DIR}/${APP_NAME}"-* -output "${OUTPUT_DIR}/${APP_NAME}"
 lipo -create "${OUTPUT_DIR}/VibeDeckFanHelper"-* -output "${OUTPUT_DIR}/VibeDeckFanHelper"
 rm -f "${OUTPUT_DIR}/${APP_NAME}"-* "${OUTPUT_DIR}/VibeDeckFanHelper"-* "${OUTPUT_DIR}"/FanSMC-*.o
