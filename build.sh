@@ -20,7 +20,7 @@ build_arch() {
     local ARCH="$1"
     echo "    - ${ARCH}"
     clang -O2 -target "${ARCH}-apple-macosx14.0" -c Sources/FanSMC.c -o "${OUTPUT_DIR}/FanSMC-${ARCH}.o"
-    swiftc -O -wmo -swift-version 5 \
+    swiftc -O -wmo -num-threads 4 -swift-version 5 \
         -target "${ARCH}-apple-macosx14.0" \
         -framework Cocoa \
         -framework SwiftUI \
@@ -76,7 +76,7 @@ build_arch() {
         Sources/main.swift \
         "${OUTPUT_DIR}/FanSMC-${ARCH}.o" \
         -o "${OUTPUT_DIR}/${APP_NAME}-${ARCH}"
-    swiftc -O -wmo -swift-version 5 \
+    swiftc -O -wmo -num-threads 4 -swift-version 5 \
         -target "${ARCH}-apple-macosx14.0" \
         -framework Foundation -framework IOKit -framework Security \
         -import-objc-header Sources/FanSMC.h \
